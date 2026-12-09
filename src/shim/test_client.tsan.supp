@@ -1,0 +1,5 @@
+# Real upstream picotls data race in pinned h2o-zig: ptls_log_point_maybe_active
+# in deps/picotls/include/picotls.h reads shared log-point state without a lock
+# or atomic while another thread updates it under a mutex. Suppressed here only
+# until the upstream h2o-zig pin is patched.
+race:ptls_log_point_maybe_active

@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).artifact("h2o-evloop");
     const test_step = b.step("test", "Test native callbacks and fixed-slot lifetime");
-    const native_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "fixed_retention", "route_path", "socket_write_completion", "tls_cleanup", "tls_key_exchange", "proxy_lifecycle" };
+    const native_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "fixed_retention", "route_path", "socket_write_completion", "tls_cleanup", "tls_key_exchange", "proxy_lifecycle", "client" };
     for (native_tests) |test_name| {
         const run_test = addNativeTest(b, test_h2o, optimize, test_name, false);
         test_step.dependOn(&run_test.step);
@@ -92,8 +92,9 @@ pub fn build(b: *std.Build) void {
     const tsan_step = b.step("test-tsan", "Run the native tests that use several threads under ThreadSanitizer (Linux x86-64)");
     const host = b.graph.host.result;
     if (host.os.tag == .linux and host.cpu.arch == .x86_64) {
-        // The proxy test checks races inside H2O's socket pools, so it links
-        // an H2O built with ThreadSanitizer. The other tests check the shim.
+        // The proxy and client tests check races inside H2O's socket pools,
+        // so they link an H2O built with ThreadSanitizer. The other tests
+        // check the shim.
         // The explicit option makes Zig build this H2O apart from test_h2o.
         const tsan_h2o = b.dependency("h2o-zig", .{
             .target = b.graph.host,
@@ -101,9 +102,10 @@ pub fn build(b: *std.Build) void {
             .@"use-aegis" = false,
         }).artifact("h2o-evloop");
         tsan_h2o.root_module.sanitize_thread = true;
-        const threaded_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "route_path", "proxy_lifecycle" };
+        const threaded_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "route_path", "proxy_lifecycle", "client" };
         for (threaded_tests) |test_name| {
-            const h2o = if (std.mem.eql(u8, test_name, "proxy_lifecycle")) tsan_h2o else test_h2o;
+            const pools = std.mem.eql(u8, test_name, "proxy_lifecycle") or std.mem.eql(u8, test_name, "client");
+            const h2o = if (pools) tsan_h2o else test_h2o;
             const run_test = addNativeTest(b, h2o, optimize, test_name, true);
             if (h2o == tsan_h2o) {
                 const suppressions = b.fmt("../src/shim/test_{s}.tsan.supp", .{test_name});
@@ -234,7 +236,7 @@ fn buildShimForTarget(b: *std.Build, target_config: TargetConfig, optimize: std.
         break :blk flags.toOwnedSlice(b.allocator) catch unreachable;
     };
 
-    for ([_][]const u8{ "shim.c", "route_path.c", "proxy.c" }) |source| {
+    for ([_][]const u8{ "shim.c", "route_path.c", "proxy.c", "client.c" }) |source| {
         shim.root_module.addCSourceFile(.{
             .file = b.path(b.fmt("../src/shim/{s}", .{source})),
             .flags = shim_cflags,

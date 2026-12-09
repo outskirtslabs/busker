@@ -1,0 +1,512 @@
+(ns ^:no-doc ol.busker.client-call
+  "The client calls of one worker, for [[ol.busker.client/request]].
+
+  A handler thread builds a [[ClientCall]], posts it to the worker of its
+  request and parks on the head future of the call. On the worker thread the
+  shim starts the call with `h2o_httpclient_connect` and reports the head,
+  the body answers and errors through upcalls. The upcalls run inside H2O
+  callbacks of the call, so they only complete futures and mark the call
+  finished. The worker frees the native call of a finished call later, at a
+  safe point: after a mailbox command, or at the start of a loop turn.
+
+  The cleanup of the parent request settles and frees every call of that
+  request. A worker is drained only when it holds no call.
+
+  The response body is an [[UpstreamBody]] input stream. The first read
+  claims it for the JVM. Each read that needs bytes asks the worker for one
+  answer of at most 64 KiB, so the JVM holds at most one chunk of a call.
+
+  ## Related Namespaces
+
+  - [[ol.busker.native.client]] calls the shim.
+  - [[ol.busker.callback-dispatch]] holds the registry of each worker.
+  - [[ol.busker.generation]] runs the mailbox commands."
+  (:require
+   [ol.busker.internal.protocols :as p]
+   [ol.busker.native.client :as native-client]
+   [ol.busker.worker-context :as worker-context]
+   [taoensso.trove :as trove])
+  (:import
+   [java.io IOException InputStream InterruptedIOException]
+   [java.util ArrayList HashMap Objects]
+   [java.util.concurrent CompletableFuture ConcurrentLinkedQueue ExecutionException]
+   [java.util.concurrent.atomic AtomicBoolean AtomicLong AtomicReference]
+   [java.util.concurrent.locks ReentrantLock]))
+
+(set! *warn-on-reflection* true)
+
+(def max-calls-per-request
+  "The most client calls that one request holds at once. A call counts from
+  its start until its body ends, fails or closes, or its request ends."
+  32)
+
+(def max-calls-per-worker
+  "The most client calls that the requests of one worker hold at once. H2O
+  stops reading a response once the `:max-buffer-size` of the `:proxy` map
+  is buffered, so this bounds the response bytes that a worker holds."
+  512)
+
+(definterface UpstreamBody
+  (callIdentity [])
+  (^java.util.concurrent.atomic.AtomicReference consumption [])
+  (contentLength []))
+
+(defrecord ClientCall
+           [worker registry ^long module-id ^long request-seq ^long id request
+            ^CompletableFuture head ^AtomicReference native_ ^AtomicReference read_
+            ^AtomicReference phase_ ^AtomicBoolean closed?_ ^AtomicReference terminal-error_])
+
+(defrecord Registry [^HashMap calls ^HashMap by-request ^ArrayList finished
+                     ^ConcurrentLinkedQueue pending-closes ^AtomicLong next-id callbacks-ptr])
+
+(defn- log-upcall-failure! [id ^Throwable t]
+  (try
+    (when (instance? InterruptedException t)
+      (.interrupt (Thread/currentThread)))
+    (trove/log! {:level :error :id id :error t})
+    (catch Throwable _ nil)))
+
+(defn- call-failure
+  (^IOException [call message]
+   (call-failure call message nil))
+  (^IOException [call message cause]
+   (IOException. (str "Client call to " (get-in call [:request :url]) " " message)
+                 ^Throwable cause)))
+
+(defn- finish!
+  "Marks `call` finished, so that the next safe point frees its native call."
+  [^Registry registry ^ClientCall call]
+  (when (.compareAndSet ^AtomicReference (:phase_ call) :started :finished)
+    (.add ^ArrayList (:finished registry) call)))
+
+(defn- settle!
+  "Fails the head and the pending read of `call` with `cause`. Completed
+  futures stay as they are."
+  [^ClientCall call ^Throwable cause]
+  (.completeExceptionally ^CompletableFuture (:head call) cause)
+  (when-let [^CompletableFuture read (.getAndSet ^AtomicReference (:read_ call) nil)]
+    (.completeExceptionally read cause)))
+
+(defn- release!
+  "Frees the native call of `call` and forgets it, once. Call it only at a
+  safe point on the worker thread."
+  [^Registry registry ^ClientCall call]
+  (when-not (identical? :released (.getAndSet ^AtomicReference (:phase_ call) :released))
+    (.remove ^HashMap (:calls registry) (:id call))
+    (let [^HashMap by-request (:by-request registry)
+          ^ArrayList calls (.get by-request (:request-seq call))]
+      (when calls
+        (.remove calls call)
+        (when (.isEmpty calls)
+          (.remove by-request (:request-seq call)))))
+    (when-let [ptr (.getAndSet ^AtomicReference (:native_ call) nil)]
+      (native-client/release! ptr))))
+
+(defn close!
+  "Settles `call` and frees its native call. Runs on the worker thread at a
+  safe point."
+  [^Registry registry ^ClientCall call]
+  (.set ^AtomicBoolean (:closed?_ call) true)
+  (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
+                    (call-failure call "closed")))
+  (release! registry call))
+
+(defn release-finished!
+  "Processes queued handler closes and frees the native calls of the finished
+  calls of `registry`. Runs at a safe point on the worker thread, outside
+  every H2O callback."
+  [^Registry registry]
+  (let [^ConcurrentLinkedQueue closes (:pending-closes registry)]
+    (loop []
+      (when-let [call (.poll closes)]
+        (close! registry call)
+        (recur))))
+  (let [^ArrayList finished (:finished registry)]
+    (when-not (.isEmpty finished)
+      (let [calls (vec finished)]
+        (.clear finished)
+        (run! #(release! registry %) calls)))))
+
+;;; Upcalls
+
+(defn- call-of ^ClientCall [^Registry registry id]
+  (.get ^HashMap (:calls registry) id))
+
+(declare upstream-body)
+
+(defn- header-map
+  "Returns the Ring headers of `pairs`. A repeated name gets a vector of its
+  values."
+  [pairs]
+  (reduce (fn [headers [name value]]
+            (let [old (get headers name)]
+              (assoc headers name (cond (nil? old) value
+                                        (vector? old) (conj old value)
+                                        :else [old value]))))
+          {}
+          pairs))
+
+(defn- on-head!
+  [registry id status _version headers-ptr headers-len content-length]
+  (try
+    (when-let [call (call-of registry id)]
+      (.complete ^CompletableFuture (:head call)
+                 {:status status
+                  :headers (header-map (native-client/read-headers headers-ptr headers-len))
+                  :body (upstream-body call (when-not (neg? (long content-length))
+                                              content-length))}))
+    (catch Throwable t
+      (log-upcall-failure! ::head-upcall-failed t))))
+
+(defn- on-body!
+  [registry id bytes-ptr len state error-ptr]
+  (try
+    (when-let [call (call-of registry id)]
+      (let [^CompletableFuture read (.getAndSet ^AtomicReference (:read_ call) nil)]
+        (condp = (long state)
+          native-client/body-data
+          (some-> read (.complete (native-client/copy-bytes bytes-ptr len)))
+
+          native-client/body-eof
+          (do (some-> read (.complete ::eof))
+              ;; Reading the response to EOF releases the call and cancels
+              ;; any still-in-flight request write on the native socket.
+              (finish! registry call))
+
+          (let [err (call-failure call (str "failed: " (native-client/c-string error-ptr)))]
+            (.compareAndSet ^AtomicReference (:terminal-error_ call) nil err)
+            (some-> read (.completeExceptionally err))
+            (finish! registry call)))))
+    (catch Throwable t
+      (log-upcall-failure! ::body-upcall-failed t))))
+
+(defn- on-error!
+  [registry id error-ptr]
+  (try
+    (when-let [call (call-of registry id)]
+      (.completeExceptionally ^CompletableFuture (:head call)
+                              (call-failure call (str "failed: " (native-client/c-string error-ptr))))
+      (finish! registry call))
+    (catch Throwable t
+      (log-upcall-failure! ::error-upcall-failed t))))
+
+(defn create-registry
+  "Creates the client call registry of one worker, with its upcall stubs in
+  `arena`."
+  [arena]
+  (let [registry (->Registry (HashMap.) (HashMap.) (ArrayList.) (ConcurrentLinkedQueue.) (AtomicLong. 0) nil)]
+    (assoc registry :callbacks-ptr
+           (native-client/create-callbacks arena
+                                           (partial on-head! registry)
+                                           (partial on-body! registry)
+                                           (partial on-error! registry)))))
+
+(defn idle?
+  "Returns true when `registry` holds no live call or pending close. Read it
+  on the worker thread, or after the worker thread ended."
+  [^Registry registry]
+  (and (.isEmpty ^HashMap (:calls registry))
+       (.isEmpty ^ConcurrentLinkedQueue (:pending-closes registry))))
+
+;;; Worker commands
+
+(defn- refusal
+  [call status]
+  (case status
+    :request-ended (call-failure call "failed: its request ended")
+    (ex-info (str "Client call refused: " (name status))
+             {:ol.busker.client/error status
+              :url (get-in call [:request :url])})))
+
+(defn- limit-error
+  [scope max]
+  (ex-info (str "Too many client calls " (if (= :request scope) "of one request" "of one worker")
+                ". Close the bodies of responses that the handler does not read.")
+           {:ol.busker.client/error :too-many-calls
+            :scope scope
+            :max max}))
+
+(defn- register!
+  [^Registry registry ^ClientCall call]
+  (.put ^HashMap (:calls registry) (:id call) call)
+  (let [^HashMap by-request (:by-request registry)
+        ^ArrayList calls (or (.get by-request (:request-seq call))
+                             (let [calls (ArrayList.)]
+                               (.put by-request (:request-seq call) calls)
+                               calls))]
+    (.add calls call)))
+
+(defn start!
+  "Starts `call` for the request whose native context is `req-ctx-ptr`, or
+  fails it when the call was closed, the request ended (nil), or a limit is
+  reached."
+  [^Registry registry ^ClientCall call req-ctx-ptr]
+  (let [^ArrayList siblings (.get ^HashMap (:by-request registry) (:request-seq call))]
+    (cond
+      (.get ^AtomicBoolean (:closed?_ call))
+      (do (settle! call (call-failure call "closed"))
+          (.set ^AtomicReference (:phase_ call) :released))
+
+      (nil? req-ctx-ptr)
+      (settle! call (refusal call :request-ended))
+
+      (and siblings (>= (.size siblings) (long max-calls-per-request)))
+      (settle! call (limit-error :request max-calls-per-request))
+
+      (>= (.size ^HashMap (:calls registry)) (long max-calls-per-worker))
+      (settle! call (limit-error :worker max-calls-per-worker))
+
+      :else
+      (do
+        (.set ^AtomicReference (:phase_ call) :started)
+        ;; Registered first: a connection that fails at once reports before
+        ;; the start returns.
+        (register! registry call)
+        (let [[ptr status] (try
+                             (native-client/start! req-ctx-ptr (:callbacks-ptr registry)
+                                                   (:id call) (:request call))
+                             (catch Throwable t
+                               (release! registry call)
+                               (settle! call t)
+                               [nil nil]))]
+          (cond
+            ptr (.set ^AtomicReference (:native_ call) ptr)
+            status (do (release! registry call)
+                       (settle! call (refusal call status)))))
+        (release-finished! registry)))))
+
+(defn read!
+  "Asks the shim for the next body answer of `call`, which completes `read`."
+  [^Registry registry ^ClientCall call ^CompletableFuture read]
+  (let [terminal-error (.get ^AtomicReference (:terminal-error_ call))]
+    (cond
+      (some? terminal-error)
+      (.completeExceptionally read terminal-error)
+
+      (.get ^AtomicBoolean (:closed?_ call))
+      (.completeExceptionally read (call-failure call "closed"))
+
+      :else
+      (if-let [ptr (when (identical? :started (.get ^AtomicReference (:phase_ call)))
+                     (.get ^AtomicReference (:native_ call)))]
+        (if (.compareAndSet ^AtomicReference (:read_ call) nil read)
+          (do
+            (native-client/read! ptr)
+            (release-finished! registry))
+          (.completeExceptionally read (IllegalStateException. "Another read is already in progress")))
+        (.completeExceptionally read (or (.get ^AtomicReference (:terminal-error_ call))
+                                         (call-failure call "ended")))))))
+
+(defn release-request!
+  "Settles and frees the calls of request `request-seq`, whose native cleanup
+  already cancelled them. Runs when the worker retires the request."
+  [^Registry registry request-seq]
+  (when-let [^ArrayList calls (.get ^HashMap (:by-request registry) request-seq)]
+    (doseq [call (vec calls)]
+      (settle! call (call-failure call "failed: its request ended"))
+      (release! registry call))))
+
+(defn fail-all!
+  "Settles every call of `registry` after the worker failed with `cause`. The
+  native calls stay, as the worker's context does."
+  [^Registry registry ^Throwable cause]
+  (doseq [call (vec (.values ^HashMap (:calls registry)))]
+    (settle! call (call-failure call "failed: its worker failed" cause))))
+
+(defn finish-registry!
+  "Settles the calls left after the worker stopped. A worker releases its
+  context only when it holds no call, so no native call is left to free."
+  [^Registry registry]
+  (doseq [call (vec (.values ^HashMap (:calls registry)))]
+    (settle! call (call-failure call "failed: its worker stopped")))
+  (.clear ^HashMap (:calls registry))
+  (.clear ^HashMap (:by-request registry))
+  (.clear ^ArrayList (:finished registry))
+  (.clear ^ConcurrentLinkedQueue (:pending-closes registry)))
+
+(defn discard!
+  "Settles the call of a client mailbox `command` that the worker dropped
+  because it stopped."
+  [[op call read]]
+  (let [cause (call-failure call "failed: its worker stopped")]
+    (case op
+      :h2o/client-start (settle! call cause)
+      :h2o/client-read (.completeExceptionally ^CompletableFuture read cause)
+      nil)))
+
+;;; Handler side
+
+(defn- send!
+  [^ClientCall call msg]
+  (when (= :closed (p/send-required-msg (:worker call) msg))
+    (throw (call-failure call "failed: its worker stopped"))))
+
+(defn- unwrap ^Throwable [^ExecutionException e]
+  (or (.getCause e) e))
+
+(defn new-call
+  "Returns a client call of request `request-seq` of the dispatch module
+  `module-id` on `worker`, with the encoded `request`."
+  [worker ^Registry registry module-id request-seq request]
+  (->ClientCall worker registry module-id request-seq
+                (.incrementAndGet ^AtomicLong (:next-id registry))
+                request (CompletableFuture.) (AtomicReference.) (AtomicReference.)
+                (AtomicReference. :new) (AtomicBoolean. false) (AtomicReference.)))
+
+(defn- close-call!
+  "Stops `call` from the handler side without blocking on mailbox capacity.
+  Marks the call closed, queues it for the worker's next safe point, and wakes
+  the worker."
+  [^ClientCall call]
+  (.set ^AtomicBoolean (:closed?_ call) true)
+  (if (identical? (worker-context/get-current-worker) (:worker call))
+    (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
+                          (call-failure call "closed")))
+        (finish! (:registry call) call))
+    (when-not (identical? :released (.get ^AtomicReference (:phase_ call)))
+      (.add ^ConcurrentLinkedQueue (:pending-closes (:registry call)) call)
+      (try (p/wake (:worker call)) (catch Throwable _ nil)))))
+
+(defn await-head!
+  "Posts `call` to its worker and parks until its response head. Returns the
+  Ring response, or throws the failure of the call."
+  [^ClientCall call]
+  (try
+    (send! call [:h2o/client-start call])
+    (.get ^CompletableFuture (:head call))
+    (catch ExecutionException e
+      (throw (unwrap e)))
+    (catch InterruptedException e
+      (close-call! call)
+      (throw e))))
+
+(defn- next-answer
+  "Asks the worker for the next body answer of `call` and parks for it:
+  bytes or `::eof`."
+  [^ClientCall call]
+  (when-let [^IOException err (.get ^AtomicReference (:terminal-error_ call))]
+    (throw err))
+  (let [answer (CompletableFuture.)]
+    (try
+      (send! call [:h2o/client-read call answer])
+      (.get answer)
+      (catch ExecutionException e
+        (let [cause (unwrap e)]
+          (throw (if (instance? IOException cause)
+                   cause
+                   (IOException. "Client call body failed" cause)))))
+      (catch InterruptedException _
+        (close-call! call)
+        (.interrupt (Thread/currentThread))
+        (throw (InterruptedIOException. "Client call body read interrupted"))))))
+
+(defn- claim-for-read!
+  [^AtomicReference consumption]
+  (loop []
+    (let [state (.get consumption)]
+      (case state
+        :jvm-stream nil
+        :unclaimed (when-not (.compareAndSet consumption :unclaimed :jvm-stream)
+                     (recur))
+        :closed (throw (IOException. "Stream closed"))
+        (throw (IOException. (str "The response body is " (name state))))))))
+
+(defn- upstream-body
+  "Returns the lazy body of `call`. Serializes concurrent readers with a lock
+  so at most one read is in flight on the worker at a time."
+  ^InputStream [^ClientCall call content-length]
+  (let [consumption (AtomicReference. :unclaimed)
+        read-lock (ReentrantLock.)
+        chunk (volatile! nil)
+        offset (volatile! 0)
+        ;; nil, ::eof or the IOException that every later read throws
+        end (volatile! nil)
+        read-into
+        (fn [^bytes dst ^long off ^long len]
+          (Objects/requireNonNull dst "dst")
+          (Objects/checkFromIndexSize (int off) (int len) (alength dst))
+          (if (zero? len)
+            0
+            (do
+              (try
+                (.lockInterruptibly read-lock)
+                (catch InterruptedException _
+                  (.interrupt (Thread/currentThread))
+                  (throw (InterruptedIOException. "Client call body read interrupted"))))
+              (try
+                (claim-for-read! consumption)
+                (loop []
+                  (let [^bytes current @chunk
+                        at (long @offset)
+                        end-state @end]
+                    (cond
+                      (and current (< at (alength current)))
+                      (let [n (min len (- (alength current) at))]
+                        (System/arraycopy current at dst off n)
+                        (vreset! offset (+ at n))
+                        n)
+
+                      (identical? ::eof end-state) -1
+                      (some? end-state) (throw ^IOException end-state)
+
+                      :else
+                      (let [answer (try
+                                     (next-answer call)
+                                     (catch IOException e
+                                       (vreset! end e)
+                                       (throw e)))]
+                        (if (identical? ::eof answer)
+                          (vreset! end ::eof)
+                          (do (vreset! chunk answer)
+                              (vreset! offset 0)))
+                        (recur)))))
+                (finally
+                  (.unlock read-lock))))))]
+    (proxy [InputStream UpstreamBody] []
+      (read
+        ([]
+         (let [b (byte-array 1)]
+           (if (neg? (long (read-into b 0 1)))
+             -1
+             (bit-and 0xff (aget b 0)))))
+        ([b]
+         (Objects/requireNonNull b "b")
+         (read-into b 0 (alength ^bytes b)))
+        ([b off len]
+         (read-into b off len)))
+      (available []
+        (if (.tryLock read-lock)
+          (try
+            (let [^bytes current @chunk]
+              (if (and current (#{:unclaimed :jvm-stream} (.get consumption)))
+                (- (alength current) (long @offset))
+                0))
+            (finally
+              (.unlock read-lock)))
+          0))
+      (close []
+        (loop []
+          (let [state (.get consumption)]
+            (when (#{:unclaimed :jvm-stream} state)
+              (if (.compareAndSet consumption state :closed)
+                (do (close-call! call)
+                    (when (.tryLock read-lock)
+                      (try
+                        (vreset! chunk nil)
+                        (finally
+                          (.unlock read-lock)))))
+                (recur))))))
+      (callIdentity []
+        {:worker (:worker call)
+         :module-id (:module-id call)
+         :request-seq (:request-seq call)
+         :client-id (:id call)})
+      (consumption [] consumption)
+      (contentLength [] content-length))))
+
+(defn content-length
+  "Returns the decoded Content-Length of the response whose body is `body`,
+  or nil when it is unknown or `body` is not an [[UpstreamBody]]."
+  [body]
+  (when (instance? UpstreamBody body)
+    (.contentLength ^UpstreamBody body)))

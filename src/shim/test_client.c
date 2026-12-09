@@ -1,0 +1,1089 @@
+/* Check client calls of client.c against small upstream servers on loopback:
+   responses and their headers, body reads with backpressure, deadlines,
+   errors, cancels, early responses, heap use over many calls, and calls on
+   several workers that share the global socket pool. */
+#include "client.c"
+#include "proxy.c"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <unistd.h>
+
+#define CHECK(condition)                                                       \
+  do {                                                                         \
+    if (!(condition)) {                                                        \
+      fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #condition);          \
+      exit(1);                                                                 \
+    }                                                                          \
+  } while (0)
+
+#include "test_heap.h"
+
+#define WARMUP_ROUNDS 16
+#define ROUNDS 200
+
+/* ---- upstream servers ---- */
+
+typedef enum {
+  /* Reads each request with its body, then writes the response */
+  UPSTREAM_RESPOND,
+  /* Reads and never answers */
+  UPSTREAM_SILENT,
+  /* Answers before it reads, then reads nothing until `drain` */
+  UPSTREAM_EARLY
+} upstream_mode_t;
+
+typedef struct {
+  int listen_fd;
+  uint16_t port;
+  upstream_mode_t mode;
+  const char *head;
+  size_t body_len;
+  atomic_int stop;
+  atomic_int drain;
+  atomic_int requests;
+  atomic_int connections;
+  pthread_t thread;
+  pthread_mutex_t mutex;
+  pthread_t conn_threads[64];
+  int conn_threads_len;
+  char last_request[4096];
+  size_t last_body_len;
+} upstream_t;
+
+typedef struct {
+  upstream_t *upstream;
+  int fd;
+} upstream_conn_t;
+
+static char body_byte(size_t i) { return (char)('a' + i % 26); }
+
+static int wait_readable(upstream_t *up, int fd) {
+  while (!atomic_load(&up->stop)) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int rc = poll(&p, 1, 20);
+    if (rc > 0)
+      return 1;
+  }
+  return 0;
+}
+
+static void write_all(int fd, const char *bytes, size_t len) {
+  while (len > 0) {
+    ssize_t n = send(fd, bytes, len, MSG_NOSIGNAL);
+    if (n <= 0)
+      return;
+    bytes += n;
+    len -= (size_t)n;
+  }
+}
+
+static void write_response(upstream_t *up, int fd) {
+  write_all(fd, up->head, strlen(up->head));
+  char chunk[16384];
+  for (size_t sent = 0; sent < up->body_len;) {
+    size_t n = up->body_len - sent < sizeof(chunk) ? up->body_len - sent
+                                                   : sizeof(chunk);
+    for (size_t i = 0; i < n; ++i)
+      chunk[i] = body_byte(sent + i);
+    write_all(fd, chunk, n);
+    sent += n;
+  }
+}
+
+static size_t request_content_length(const char *head) {
+  const char *p = strcasestr(head, "\r\ncontent-length:");
+  return p == NULL ? 0 : (size_t)strtoull(p + 17, NULL, 10);
+}
+
+/* Reads one request head into `buf` and its body. Returns 0 when the peer
+   closed. */
+static int read_request(upstream_t *up, int fd, char *buf, size_t cap) {
+  size_t len = 0;
+  char *end = NULL;
+  while (end == NULL) {
+    if (!wait_readable(up, fd) || len + 1 >= cap)
+      return 0;
+    ssize_t n = recv(fd, buf + len, cap - 1 - len, 0);
+    if (n <= 0)
+      return 0;
+    len += (size_t)n;
+    buf[len] = '\0';
+    end = strstr(buf, "\r\n\r\n");
+  }
+  size_t head_len = (size_t)(end + 4 - buf);
+  size_t body_len = request_content_length(buf);
+  size_t have = len - head_len;
+  char sink[16384];
+  while (have < body_len) {
+    if (!wait_readable(up, fd))
+      return 0;
+    ssize_t n = recv(fd, sink, sizeof(sink), 0);
+    if (n <= 0)
+      return 0;
+    have += (size_t)n;
+  }
+  pthread_mutex_lock(&up->mutex);
+  memcpy(up->last_request, buf, head_len);
+  up->last_request[head_len] = '\0';
+  up->last_body_len = body_len;
+  pthread_mutex_unlock(&up->mutex);
+  atomic_fetch_add(&up->requests, 1);
+  return 1;
+}
+
+static void *serve_connection(void *arg) {
+  upstream_conn_t *conn = arg;
+  upstream_t *up = conn->upstream;
+  char buf[8192];
+  if (up->mode == UPSTREAM_EARLY) {
+    write_response(up, conn->fd);
+    while (!atomic_load(&up->stop) && !atomic_load(&up->drain))
+      usleep(1000);
+    while (wait_readable(up, conn->fd) && recv(conn->fd, buf, sizeof(buf), 0) > 0)
+      ;
+  } else {
+    while (read_request(up, conn->fd, buf, sizeof(buf))) {
+      if (up->mode == UPSTREAM_RESPOND)
+        write_response(up, conn->fd);
+    }
+  }
+  close(conn->fd);
+  free(conn);
+  return NULL;
+}
+
+static void *accept_loop(void *arg) {
+  upstream_t *up = arg;
+  while (wait_readable(up, up->listen_fd)) {
+    int fd = accept(up->listen_fd, NULL, NULL);
+    if (fd < 0)
+      continue;
+    atomic_fetch_add(&up->connections, 1);
+    upstream_conn_t *conn = malloc(sizeof(*conn));
+    CHECK(conn != NULL);
+    *conn = (upstream_conn_t){.upstream = up, .fd = fd};
+    pthread_mutex_lock(&up->mutex);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, serve_connection, conn) == 0);
+    /* Only the upstream processes of the heap check take more connections,
+       and they end with a kill */
+    if (up->conn_threads_len < 64)
+      up->conn_threads[up->conn_threads_len++] = thread;
+    else
+      CHECK(pthread_detach(thread) == 0);
+    pthread_mutex_unlock(&up->mutex);
+  }
+  return NULL;
+}
+
+static int listen_loopback(uint16_t *port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  CHECK(listen(fd, 128) == 0);
+  socklen_t len = sizeof(addr);
+  CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+  *port = ntohs(addr.sin_port);
+  return fd;
+}
+
+static void start_upstream(upstream_t *up, upstream_mode_t mode,
+                           const char *head, size_t body_len) {
+  *up = (upstream_t){.mode = mode, .head = head, .body_len = body_len};
+  pthread_mutex_init(&up->mutex, NULL);
+  up->listen_fd = listen_loopback(&up->port);
+  CHECK(pthread_create(&up->thread, NULL, accept_loop, up) == 0);
+}
+
+/* Serves from a child process, so that the heap check sees only the heap of
+   the client calls. */
+static pid_t start_upstream_process(upstream_t *up, upstream_mode_t mode,
+                                    const char *head, size_t body_len) {
+  *up = (upstream_t){.mode = mode, .head = head, .body_len = body_len};
+  pthread_mutex_init(&up->mutex, NULL);
+  up->listen_fd = listen_loopback(&up->port);
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+#ifdef __linux__
+    /* Ends with the test, also when a check fails */
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+    accept_loop(up);
+    _exit(0);
+  }
+  return pid;
+}
+
+static void stop_upstream_process(upstream_t *up, pid_t pid) {
+  CHECK(kill(pid, SIGKILL) == 0);
+  CHECK(waitpid(pid, NULL, 0) == pid);
+  close(up->listen_fd);
+  pthread_mutex_destroy(&up->mutex);
+}
+
+static void stop_upstream(upstream_t *up) {
+  atomic_store(&up->stop, 1);
+  CHECK(pthread_join(up->thread, NULL) == 0);
+  close(up->listen_fd);
+  for (int i = 0; i < up->conn_threads_len; ++i)
+    CHECK(pthread_join(up->conn_threads[i], NULL) == 0);
+  pthread_mutex_destroy(&up->mutex);
+}
+
+/* ---- the worker ---- */
+
+static const clj_proxy_timeouts_t timeouts = {.connect_timeout = 5000,
+                                              .first_byte_timeout = 5000,
+                                              .io_timeout = 5000,
+                                              .keepalive_timeout = 2000,
+                                              .max_buffer_size = 65536};
+
+typedef struct {
+  h2o_globalconf_t conf;
+  h2o_context_t ctx;
+  h2o_loop_t *loop;
+  h2o_conn_t conn;
+  h2o_req_t req;
+  clj_req_ctx_t parent;
+} worker_t;
+
+static void init_conf(h2o_globalconf_t *conf) {
+  h2o_config_init(conf);
+  h2o_config_register_host(conf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+  SSL_CTX *ssl_ctx = clj_proxy_client_ssl_ctx_create(0, NULL);
+  CHECK(ssl_ctx != NULL);
+  clj_proxy_configure_global(conf, &timeouts, ssl_ctx);
+  clj_proxy_client_ssl_ctx_release(ssl_ctx);
+}
+
+static void init_parent(worker_t *w) {
+  w->conn = (h2o_conn_t){.ctx = &w->ctx};
+  w->req = (h2o_req_t){.conn = &w->conn};
+  w->parent = (clj_req_ctx_t){.req = &w->req};
+}
+
+static void start_worker(worker_t *w) {
+  init_conf(&w->conf);
+  w->loop = h2o_evloop_create();
+  h2o_context_init(&w->ctx, w->loop, &w->conf);
+  init_parent(w);
+}
+
+static void stop_worker(worker_t *w) {
+  CHECK(clj_proxy_context_dispose(&w->ctx) == 0);
+  h2o_evloop_destroy(w->loop);
+  h2o_config_dispose(&w->conf);
+}
+
+/* ---- calls and their events ---- */
+
+#define MAX_HEADERS 16
+
+typedef struct {
+  int heads;
+  int errors;
+  int ends;
+  int body_errors;
+  int answers;
+  int status;
+  uint64_t content_length;
+  size_t headers_len;
+  char header_names[MAX_HEADERS][32];
+  char header_values[MAX_HEADERS][32];
+  const char *error;
+  size_t body_bytes;
+  size_t largest_chunk;
+  int body_matches;
+} events_t;
+
+#define MAX_CALLS 64
+static events_t events[MAX_CALLS];
+
+static void record_head(uint64_t id, int32_t status, int32_t version,
+                        const clj_header_t *headers, size_t headers_len,
+                        uint64_t content_length) {
+  (void)version;
+  events_t *e = &events[id];
+  ++e->heads;
+  e->status = status;
+  e->content_length = content_length;
+  e->headers_len = headers_len;
+  e->body_matches = 1;
+  for (size_t i = 0; i < headers_len && i < MAX_HEADERS; ++i) {
+    snprintf(e->header_names[i], 32, "%.*s", (int)headers[i].name_len,
+             headers[i].name);
+    snprintf(e->header_values[i], 32, "%.*s", (int)headers[i].value_len,
+             headers[i].value);
+  }
+}
+
+static void record_body(uint64_t id, const char *bytes, size_t len,
+                        int32_t state, const char *error) {
+  events_t *e = &events[id];
+  ++e->answers;
+  switch (state) {
+  case CLJ_CLIENT_BODY_DATA:
+    CHECK(len > 0);
+    for (size_t i = 0; i < len; ++i)
+      if (bytes[i] != body_byte(e->body_bytes + i))
+        e->body_matches = 0;
+    e->body_bytes += len;
+    if (len > e->largest_chunk)
+      e->largest_chunk = len;
+    break;
+  case CLJ_CLIENT_BODY_EOF:
+    ++e->ends;
+    break;
+  default:
+    ++e->body_errors;
+    e->error = error;
+  }
+}
+
+static void record_error(uint64_t id, const char *error) {
+  ++events[id].errors;
+  events[id].error = error;
+}
+
+static const clj_client_callbacks_t callbacks = {
+    .on_head = record_head, .on_body = record_body, .on_error = record_error};
+
+static uint64_t next_id;
+
+static uint64_t fresh_id(void) {
+  uint64_t id = next_id++ % MAX_CALLS;
+  events[id] = (events_t){0};
+  return id;
+}
+
+typedef struct {
+  const char *method;
+  const char *body;
+  size_t body_len;
+  int has_body;
+  uint64_t timeout_ms;
+  const clj_header_t *headers;
+  size_t headers_len;
+} call_opts_t;
+
+static char *scratch_copy(const char *s, size_t len) {
+  char *copy = malloc(len + 1);
+  CHECK(copy != NULL);
+  memcpy(copy, s, len);
+  copy[len] = '\0';
+  return copy;
+}
+
+static void scratch_free(char *s, size_t len) {
+  memset(s, 'X', len);
+  free(s);
+}
+
+/* Passes the request in scratch memory that it overwrites after the start,
+   because the shim must copy every string. */
+static clj_client_req_t *start_call(worker_t *w, uint64_t id, const char *url,
+                                    call_opts_t opts) {
+  const char *method = opts.method != NULL ? opts.method : "GET";
+  size_t url_len = strlen(url), method_len = strlen(method);
+  char *url_copy = scratch_copy(url, url_len);
+  char *method_copy = scratch_copy(method, method_len);
+  char *body_copy =
+      opts.body != NULL ? scratch_copy(opts.body, opts.body_len) : NULL;
+  clj_header_t headers[MAX_HEADERS];
+  CHECK(opts.headers_len <= MAX_HEADERS);
+  for (size_t i = 0; i < opts.headers_len; ++i)
+    headers[i] = (clj_header_t){
+        .name = scratch_copy(opts.headers[i].name, opts.headers[i].name_len),
+        .name_len = opts.headers[i].name_len,
+        .value = scratch_copy(opts.headers[i].value, opts.headers[i].value_len),
+        .value_len = opts.headers[i].value_len};
+  clj_client_params_t params = {.id = id,
+                                .timeout_ms = opts.timeout_ms,
+                                .url = url_copy,
+                                .url_len = url_len,
+                                .method = method_copy,
+                                .method_len = method_len,
+                                .headers = headers,
+                                .headers_len = opts.headers_len,
+                                .body = body_copy,
+                                .body_len = opts.body_len,
+                                .has_body = opts.has_body};
+  int32_t status = -1;
+  clj_client_req_t *c = clj_client_start(&w->parent, &callbacks, &params,
+                                         &status);
+  CHECK(status == CLJ_CLIENT_OK);
+  CHECK(c != NULL);
+  scratch_free(url_copy, url_len);
+  scratch_free(method_copy, method_len);
+  if (body_copy != NULL)
+    scratch_free(body_copy, opts.body_len);
+  for (size_t i = 0; i < opts.headers_len; ++i) {
+    scratch_free((char *)headers[i].name, headers[i].name_len);
+    scratch_free((char *)headers[i].value, headers[i].value_len);
+  }
+  return c;
+}
+
+static void run_until(worker_t *w, const int *flag) {
+  for (int i = 0; *flag == 0; ++i) {
+    CHECK(i < 1000);
+    h2o_evloop_run(w->loop, 10);
+  }
+}
+
+static void run_for(worker_t *w, int millis) {
+  uint64_t until = h2o_now(w->loop) + (uint64_t)millis;
+  while (h2o_now(w->loop) < until)
+    h2o_evloop_run(w->loop, 5);
+}
+
+/* Reads the whole body, until the end or an error answers. */
+static void read_body(worker_t *w, clj_client_req_t *c, uint64_t id) {
+  events_t *e = &events[id];
+  while (e->ends == 0 && e->body_errors == 0) {
+    int answers = e->answers;
+    clj_client_read(c);
+    for (int i = 0; e->answers == answers; ++i) {
+      CHECK(i < 1000);
+      h2o_evloop_run(w->loop, 10);
+    }
+  }
+}
+
+static char *url_of(const upstream_t *up, const char *path) {
+  static char url[128];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u%s", (unsigned)up->port, path);
+  return url;
+}
+
+static int has_header(const events_t *e, const char *name, const char *value) {
+  for (size_t i = 0; i < e->headers_len; ++i)
+    if (strcmp(e->header_names[i], name) == 0 &&
+        (value == NULL || strcmp(e->header_values[i], value) == 0))
+      return 1;
+  return 0;
+}
+
+static int count_header(const events_t *e, const char *name) {
+  int n = 0;
+  for (size_t i = 0; i < e->headers_len; ++i)
+    n += strcmp(e->header_names[i], name) == 0;
+  return n;
+}
+
+/* ---- checks ---- */
+
+static void check_url_statuses(worker_t *w) {
+  char long_unix[sizeof(((struct sockaddr_un *)0)->sun_path) + 32];
+  snprintf(long_unix, sizeof(long_unix), "http://[unix:/%0*d]/",
+           (int)sizeof(((struct sockaddr_un *)0)->sun_path), 0);
+  struct {
+    const char *url;
+    int32_t status;
+  } cases[] = {{"ftp://example.com/", CLJ_CLIENT_URL_INVALID},
+               {"masque://example.com/", CLJ_CLIENT_SCHEME_UNSUPPORTED},
+               {"example.com/a", CLJ_CLIENT_URL_INVALID},
+               {"http://example.com/a b", CLJ_CLIENT_URL_INVALID},
+               {"http://example.com/a#b", CLJ_CLIENT_URL_INVALID},
+               {"", CLJ_CLIENT_URL_INVALID},
+               {long_unix, CLJ_CLIENT_UNIX_PATH_INVALID}};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    clj_client_params_t params = {.url = cases[i].url,
+                                  .url_len = strlen(cases[i].url),
+                                  .method = "GET",
+                                  .method_len = 3};
+    int32_t status = -1;
+    CHECK(clj_client_start(&w->parent, &callbacks, &params, &status) == NULL);
+    CHECK(status == cases[i].status);
+  }
+  clj_client_params_t params = {.url = "http://127.0.0.1:1/",
+                                .url_len = 19,
+                                .method = "",
+                                .method_len = 0};
+  int32_t status = -1;
+  CHECK(clj_client_start(&w->parent, &callbacks, &params, &status) == NULL);
+  CHECK(status == CLJ_CLIENT_ARGUMENT_INVALID);
+  clj_req_ctx_t ended = {.req = &w->req, .cleanup = 1};
+  params.method = "GET";
+  params.method_len = 3;
+  CHECK(clj_client_start(&ended, &callbacks, &params, &status) == NULL);
+  CHECK(status == CLJ_CLIENT_REQUEST_ENDED);
+}
+
+static const char ok_head[] =
+    "HTTP/1.1 200 OK\r\n"
+    "set-cookie: a=1\r\n"
+    "set-cookie: b=2\r\n"
+    "connection: x-drop, keep-alive\r\n"
+    "keep-alive: timeout=5\r\n"
+    "x-drop: gone\r\n"
+    "x-keep: yes\r\n"
+    "content-length: 300000\r\n"
+    "\r\n";
+
+/* A GET and a POST with a body: the request reaches the upstream with the
+   full path, a Host of the authority and the body's Content-Length. The
+   response keeps repeated headers and drops hop-by-hop headers. Reads come
+   in chunks of at most 64 KiB while H2O pauses at 64 KiB of buffered body. */
+static void check_round_trip(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND, ok_head, 300000);
+  static const clj_header_t headers[] = {
+      {.name = "x-test", .name_len = 6, .value = "1", .value_len = 1}};
+  for (int post = 0; post < 2; ++post) {
+    uint64_t id = fresh_id();
+    clj_client_req_t *c = start_call(
+        w, id, url_of(&up, "/items?q=1"),
+        (call_opts_t){.method = post ? "POST" : "GET",
+                      .body = post ? "hello" : NULL,
+                      .body_len = post ? 5 : 0,
+                      .has_body = post,
+                      .headers = headers,
+                      .headers_len = 1});
+    run_until(w, &events[id].heads);
+    events_t *e = &events[id];
+    CHECK(e->errors == 0);
+    CHECK(e->status == 200);
+    CHECK(e->content_length == 300000);
+    CHECK(count_header(e, "set-cookie") == 2);
+    CHECK(has_header(e, "set-cookie", "a=1"));
+    CHECK(has_header(e, "set-cookie", "b=2"));
+    CHECK(has_header(e, "x-keep", "yes"));
+    CHECK(!has_header(e, "x-drop", NULL));
+    CHECK(!has_header(e, "keep-alive", NULL));
+    CHECK(!has_header(e, "connection", NULL));
+    CHECK(!has_header(e, "content-length", NULL));
+    /* No read yet: H2O stops reading at max_buffer_size */
+    run_for(w, 50);
+    CHECK(e->answers == 0);
+    read_body(w, c, id);
+    CHECK(e->ends == 1);
+    CHECK(e->body_errors == 0);
+    CHECK(e->body_bytes == 300000);
+    CHECK(e->body_matches);
+    CHECK(e->largest_chunk <= CLJ_CLIENT_CHUNK_MAX);
+    CHECK(c->client == NULL);
+    clj_client_release(c);
+    pthread_mutex_lock(&up.mutex);
+    CHECK(strncmp(up.last_request, post ? "POST /items?q=1 HTTP/1.1\r\n"
+                                        : "GET /items?q=1 HTTP/1.1\r\n",
+                  post ? 25 : 24) == 0);
+    char host[64];
+    snprintf(host, sizeof(host), "host: 127.0.0.1:%u\r\n", (unsigned)up.port);
+    CHECK(strstr(up.last_request, host) != NULL);
+    CHECK(strstr(up.last_request, "x-test: 1\r\n") != NULL);
+    CHECK(up.last_body_len == (post ? 5u : 0u));
+    pthread_mutex_unlock(&up.mutex);
+  }
+  CHECK(h2o_linklist_is_empty(&w->parent.clients));
+  /* The calls reused one pooled connection */
+  CHECK(atomic_load(&up.connections) == 1);
+  stop_upstream(&up);
+}
+
+/* The global socket pool keeps the first URL of an origin. A call keeps its
+   path off that URL. */
+static void check_origin_only_target(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND,
+                 "HTTP/1.1 204 No Content\r\n\r\n", 0);
+  uint64_t id = fresh_id();
+  clj_client_req_t *c =
+      start_call(w, id, url_of(&up, "/deep/path?x=1"), (call_opts_t){0});
+  run_until(w, &events[id].heads);
+  CHECK(events[id].status == 204);
+  read_body(w, c, id);
+  CHECK(events[id].ends == 1);
+  clj_client_release(c);
+  h2o_socketpool_t *pool = &w->conf.proxy.global_socketpool;
+  int seen = 0;
+  for (size_t i = 0; i < pool->targets.size; ++i) {
+    h2o_socketpool_target_t *target = pool->targets.entries[i];
+    if (h2o_url_get_port(&target->url) == up.port) {
+      CHECK(h2o_memis(target->url.path.base, target->url.path.len,
+                      H2O_STRLIT("/")));
+      seen = 1;
+    }
+  }
+  CHECK(seen);
+  stop_upstream(&up);
+}
+
+static void check_connect_failure(worker_t *w) {
+  uint16_t port;
+  close(listen_loopback(&port));
+  char url[64];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(w, id, url, (call_opts_t){0});
+  run_until(w, &events[id].errors);
+  CHECK(events[id].errors == 1);
+  CHECK(events[id].heads == 0);
+  CHECK(c->client == NULL);
+  run_for(w, 20);
+  CHECK(events[id].errors == 1);
+  clj_client_release(c);
+}
+
+static void check_unexpected_101(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND,
+                 "HTTP/1.1 101 Switching Protocols\r\n"
+                 "upgrade: websocket\r\nconnection: upgrade\r\n\r\n",
+                 0);
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(w, id, url_of(&up, "/"), (call_opts_t){0});
+  run_until(w, &events[id].errors);
+  CHECK(events[id].heads == 0);
+  CHECK(events[id].error == h2o_httpclient_error_unexpected_101);
+  clj_client_release(c);
+  stop_upstream(&up);
+}
+
+/* A call whose upstream does not answer fails at its deadline. Another call
+   on the same worker with no deadline answers. */
+static void check_deadlines(worker_t *w) {
+  upstream_t silent, ok;
+  start_upstream(&silent, UPSTREAM_SILENT, NULL, 0);
+  start_upstream(&ok, UPSTREAM_RESPOND, ok_head, 300000);
+  uint64_t slow = fresh_id();
+  clj_client_req_t *s = start_call(w, slow, url_of(&silent, "/"),
+                                   (call_opts_t){.timeout_ms = 100});
+  uint64_t fast = fresh_id();
+  clj_client_req_t *f = start_call(w, fast, url_of(&ok, "/"), (call_opts_t){0});
+  run_until(w, &events[slow].errors);
+  CHECK(events[slow].error == client_timed_out);
+  run_until(w, &events[fast].heads);
+  read_body(w, f, fast);
+  CHECK(events[fast].body_bytes == 300000);
+  clj_client_release(s);
+  clj_client_release(f);
+
+  /* A reader that pauses longer than the deadline gets an error at its next
+     read, and the connection closes at the deadline. The body is larger
+     than what the socket buffers and one read can take, so the response
+     cannot end while the reader pauses. */
+  upstream_t large;
+  start_upstream(&large, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 67108864\r\n\r\n",
+                 67108864);
+  uint64_t paused = fresh_id();
+  clj_client_req_t *p = start_call(w, paused, url_of(&large, "/"),
+                                   (call_opts_t){.timeout_ms = 100});
+  run_until(w, &events[paused].heads);
+  run_for(w, 300);
+  CHECK(p->client == NULL);
+  CHECK(events[paused].body_errors == 1);
+  CHECK(events[paused].error == client_timed_out);
+  clj_client_release(p);
+
+  /* Finishing a request upload before the response head must not extend
+     the connect-plus-head deadline with a second budget. */
+  uint64_t upload_slow = fresh_id();
+  const char upload_body[] = "hello";
+  clj_client_req_t *u = start_call(
+      w, upload_slow, url_of(&silent, "/"),
+      (call_opts_t){.method = "POST",
+                    .body = upload_body,
+                    .body_len = sizeof(upload_body) - 1,
+                    .has_body = 1,
+                    .timeout_ms = 200});
+  uint64_t initial_expire = u->deadline.expire_at;
+  CHECK(h2o_timer_is_linked(&u->deadline));
+  for (int i = 0; !u->req_done; ++i) {
+    CHECK(i < 1000);
+    h2o_evloop_run(w->loop, 5);
+  }
+  CHECK(!u->head_done);
+  CHECK(h2o_timer_is_linked(&u->deadline));
+  CHECK(u->deadline.expire_at == initial_expire);
+  run_until(w, &events[upload_slow].errors);
+  CHECK(events[upload_slow].heads == 0);
+  CHECK(events[upload_slow].error == client_timed_out);
+  clj_client_release(u);
+
+  /* A post-head transport error with no buffered body bytes notifies the JVM
+     even when no reader is parked. */
+  upstream_t truncated;
+  start_upstream(&truncated, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n", 0);
+  uint64_t trunc_id = fresh_id();
+  clj_client_req_t *tr =
+      start_call(w, trunc_id, url_of(&truncated, "/"), (call_opts_t){0});
+  run_until(w, &events[trunc_id].body_errors);
+  CHECK(events[trunc_id].heads == 1);
+  CHECK(events[trunc_id].body_errors == 1);
+  CHECK(tr->client == NULL);
+  clj_client_release(tr);
+  stop_upstream(&truncated);
+  stop_upstream(&silent);
+  stop_upstream(&ok);
+  stop_upstream(&large);
+}
+
+/* Release before the end, and request cleanup while calls run, cancel the
+   native calls without callbacks. */
+static void check_cancels(worker_t *w) {
+  upstream_t silent, ok;
+  start_upstream(&silent, UPSTREAM_SILENT, NULL, 0);
+  start_upstream(&ok, UPSTREAM_RESPOND, ok_head, 300000);
+
+  uint64_t mid = fresh_id();
+  clj_client_req_t *c = start_call(w, mid, url_of(&ok, "/"), (call_opts_t){0});
+  run_until(w, &events[mid].heads);
+  clj_client_read(c);
+  run_until(w, &events[mid].answers);
+  clj_client_release(c);
+
+  uint64_t waiting = fresh_id(), reading = fresh_id();
+  clj_client_req_t *a =
+      start_call(w, waiting, url_of(&silent, "/"), (call_opts_t){0});
+  clj_client_req_t *b =
+      start_call(w, reading, url_of(&ok, "/"), (call_opts_t){0});
+  run_until(w, &events[reading].heads);
+  clj_client_cancel_all(&w->parent);
+  CHECK(h2o_linklist_is_empty(&w->parent.clients));
+  CHECK(a->client == NULL && b->client == NULL);
+  run_for(w, 50);
+  CHECK(events[waiting].heads == 0 && events[waiting].errors == 0);
+  CHECK(events[reading].answers == 0);
+  clj_client_release(a);
+  clj_client_release(b);
+  stop_upstream(&silent);
+  stop_upstream(&ok);
+}
+
+/* The upstream answers before it reads a large upload. The response ends
+   while the request is still written, so the native client stays attached
+   until the write ends. */
+static void check_early_response(worker_t *w) {
+  size_t upload_len = 16 * 1024 * 1024;
+  char *upload = malloc(upload_len);
+  CHECK(upload != NULL);
+  memset(upload, 'u', upload_len);
+  static const char early_head[] =
+      "HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n\r\nno";
+  for (int drain = 0; drain < 2; ++drain) {
+    upstream_t up;
+    start_upstream(&up, UPSTREAM_EARLY, early_head, 0);
+    uint64_t id = fresh_id();
+    clj_client_req_t *c = start_call(
+        w, id, url_of(&up, "/upload"),
+        (call_opts_t){.method = "PUT", .body = upload, .body_len = upload_len,
+                      .has_body = 1});
+    run_until(w, &events[id].heads);
+    CHECK(events[id].status == 413);
+    run_for(w, 20);
+    CHECK(c->res_done && !c->req_done && c->client != NULL);
+    clj_client_read(c);
+    run_until(w, &events[id].answers);
+    CHECK(events[id].body_bytes == 2);
+    clj_client_read(c);
+    run_until(w, &events[id].ends);
+    if (drain) {
+      atomic_store(&up.drain, 1);
+      for (int i = 0; c->client != NULL; ++i) {
+        CHECK(i < 1000);
+        h2o_evloop_run(w->loop, 10);
+      }
+      CHECK(c->req_done);
+    }
+    clj_client_release(c);
+    stop_upstream(&up);
+  }
+  free(upload);
+}
+
+/* ---- heap ---- */
+
+/* Small enough that the socket buffers do not grow, which H2O's buffer
+   recycling would keep and the heap check would see as growth */
+static const char heap_head[] = "HTTP/1.1 200 OK\r\ncontent-length: 4000\r\n\r\n";
+
+static worker_t heap_worker;
+static upstream_t heap_ok, heap_silent;
+static char heap_ok_url[64], heap_silent_url[64], heap_refused_url[64];
+
+static void heap_round_trip(void) {
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(&heap_worker, id, heap_ok_url,
+                                   (call_opts_t){.method = "POST",
+                                                 .body = "x",
+                                                 .body_len = 1,
+                                                 .has_body = 1});
+  run_until(&heap_worker, &events[id].heads);
+  read_body(&heap_worker, c, id);
+  CHECK(events[id].body_bytes == 4000);
+  clj_client_release(c);
+}
+
+static void heap_cancel(void) {
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(&heap_worker, id, heap_ok_url,
+                                   (call_opts_t){0});
+  run_until(&heap_worker, &events[id].heads);
+  clj_client_read(c);
+  run_until(&heap_worker, &events[id].answers);
+  clj_client_cancel_all(&heap_worker.parent);
+  clj_client_release(c);
+}
+
+static void heap_timeout(void) {
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(&heap_worker, id, heap_silent_url,
+                                   (call_opts_t){.timeout_ms = 1});
+  run_until(&heap_worker, &events[id].errors);
+  clj_client_release(c);
+}
+
+static void heap_refused(void) {
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(&heap_worker, id, heap_refused_url,
+                                   (call_opts_t){0});
+  run_until(&heap_worker, &events[id].errors);
+  clj_client_release(c);
+}
+
+static void heap_idle(void) { h2o_evloop_run(heap_worker.loop, 0); }
+
+static size_t growth(void (*cycle)(void)) {
+  for (int i = 0; i < WARMUP_ROUNDS; ++i)
+    cycle();
+  size_t before = heap_now();
+  for (int i = 0; i < ROUNDS; ++i)
+    cycle();
+  size_t after = heap_now();
+  return after > before ? after - before : 0;
+}
+
+static void check_heap(void) {
+  const char *skip = heap_skip_reason();
+  if (skip != NULL) {
+    printf("client heap check skipped: %s\n", skip);
+    return;
+  }
+  pid_t ok_pid =
+      start_upstream_process(&heap_ok, UPSTREAM_RESPOND, heap_head, 4000);
+  pid_t silent_pid =
+      start_upstream_process(&heap_silent, UPSTREAM_SILENT, NULL, 0);
+  start_worker(&heap_worker);
+  uint16_t port;
+  close(listen_loopback(&port));
+  snprintf(heap_ok_url, sizeof(heap_ok_url), "http://127.0.0.1:%u/",
+           (unsigned)heap_ok.port);
+  snprintf(heap_silent_url, sizeof(heap_silent_url), "http://127.0.0.1:%u/",
+           (unsigned)heap_silent.port);
+  snprintf(heap_refused_url, sizeof(heap_refused_url), "http://127.0.0.1:%u/",
+           (unsigned)port);
+  size_t idle = growth(heap_idle);
+  void (*cycles[])(void) = {heap_round_trip, heap_cancel, heap_timeout,
+                            heap_refused};
+  const char *names[] = {"round trip", "cancel", "timeout", "refused"};
+  /* The first calls grow H2O's buffer recycling and the allocator's arenas
+     once, so every kind of call warms up before any is measured */
+  for (size_t i = 0; i < sizeof(cycles) / sizeof(cycles[0]); ++i)
+    for (int j = 0; j < WARMUP_ROUNDS; ++j)
+      cycles[i]();
+  for (size_t i = 0; i < sizeof(cycles) / sizeof(cycles[0]); ++i) {
+    /* H2O keeps a freed socket buffer for reuse, so a read that needs a
+       larger buffer than before grows the heap once. A leak grows it in
+       every window. */
+    size_t first = growth(cycles[i]);
+    size_t second = growth(cycles[i]);
+    if (first > idle + HEAP_ALLOWED_GROWTH &&
+        second > idle + HEAP_ALLOWED_GROWTH) {
+      fprintf(stderr,
+              "client %s: heap grew by %zu and %zu bytes over two windows of "
+              "%d rounds\n",
+              names[i], first, second, ROUNDS);
+      exit(1);
+    }
+  }
+  stop_worker(&heap_worker);
+  stop_upstream_process(&heap_ok, ok_pid);
+  stop_upstream_process(&heap_silent, silent_pid);
+}
+
+/* ---- workers that share the global socket pool ---- */
+
+#define WORKERS 4
+#define CALLS 16
+
+typedef struct {
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  h2o_globalconf_t conf;
+  worker_t workers[WORKERS];
+  const upstream_t *upstream;
+  int drained;
+  int turn;
+} shared_test_t;
+
+typedef struct {
+  shared_test_t *test;
+  int idx;
+} shared_worker_t;
+
+typedef struct {
+  int heads;
+  int done;
+  size_t bytes;
+} thread_events_t;
+
+static __thread thread_events_t *thread_events;
+
+static void thread_head(uint64_t id, int32_t status, int32_t version,
+                        const clj_header_t *headers, size_t headers_len,
+                        uint64_t content_length) {
+  (void)id, (void)version, (void)headers, (void)headers_len,
+      (void)content_length;
+  CHECK(status == 200);
+  ++thread_events->heads;
+}
+
+static void thread_body(uint64_t id, const char *bytes, size_t len,
+                        int32_t state, const char *error) {
+  (void)id, (void)bytes, (void)error;
+  CHECK(state != CLJ_CLIENT_BODY_ERROR);
+  thread_events->bytes += len;
+  if (state == CLJ_CLIENT_BODY_EOF)
+    ++thread_events->done;
+}
+
+static void thread_error(uint64_t id, const char *error) {
+  (void)id;
+  fprintf(stderr, "client call failed: %s\n", error);
+  exit(1);
+}
+
+static const clj_client_callbacks_t thread_callbacks = {
+    .on_head = thread_head, .on_body = thread_body, .on_error = thread_error};
+
+static void run_calls(shared_test_t *test, worker_t *w) {
+  char url[64];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u/shared",
+           (unsigned)test->upstream->port);
+  clj_client_req_t *calls[CALLS];
+  thread_events_t local = {0};
+  thread_events = &local;
+  for (int i = 0; i < CALLS; ++i) {
+    clj_client_params_t params = {.id = (uint64_t)i,
+                                  .url = url,
+                                  .url_len = strlen(url),
+                                  .method = "GET",
+                                  .method_len = 3,
+                                  .timeout_ms = 5000};
+    int32_t status;
+    calls[i] = clj_client_start(&w->parent, &thread_callbacks, &params,
+                                &status);
+    CHECK(calls[i] != NULL);
+  }
+  for (int i = 0; local.heads < CALLS; ++i) {
+    CHECK(i < 1000);
+    h2o_evloop_run(w->loop, 10);
+  }
+  while (local.done < CALLS) {
+    int done = local.done;
+    size_t bytes = local.bytes;
+    for (int i = 0; i < CALLS; ++i)
+      clj_client_read(calls[i]);
+    for (int i = 0; local.done == done && local.bytes == bytes; ++i) {
+      CHECK(i < 1000);
+      h2o_evloop_run(w->loop, 10);
+    }
+  }
+  CHECK(local.bytes == (size_t)CALLS * 300000);
+  for (int i = 0; i < CALLS; ++i)
+    clj_client_release(calls[i]);
+}
+
+static void *run_shared_worker(void *arg) {
+  shared_worker_t *sw = arg;
+  shared_test_t *test = sw->test;
+  worker_t *w = &test->workers[sw->idx];
+  /* Worker 0 stays idle here, matching test_proxy_lifecycle.c: pinned
+     upstream h2o-zig reads pool->_interval_cb.loop->_now_millisec without a
+     lock in destroy_expired_locked, which races under TSan if worker 0 runs
+     concurrently with other workers. */
+  if (sw->idx != 0)
+    run_calls(test, w);
+
+  pthread_mutex_lock(&test->mutex);
+  ++test->drained;
+  pthread_cond_broadcast(&test->cond);
+  while (test->drained < WORKERS || test->turn != sw->idx)
+    pthread_cond_wait(&test->cond, &test->mutex);
+  pthread_mutex_unlock(&test->mutex);
+
+  CHECK(clj_proxy_context_dispose(&w->ctx) == 0);
+
+  pthread_mutex_lock(&test->mutex);
+  ++test->turn;
+  pthread_cond_broadcast(&test->cond);
+  pthread_mutex_unlock(&test->mutex);
+  return NULL;
+}
+
+static void check_shared_pool(void) {
+  static shared_test_t test;
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND, ok_head, 300000);
+  test.upstream = &up;
+  pthread_mutex_init(&test.mutex, NULL);
+  pthread_cond_init(&test.cond, NULL);
+  init_conf(&test.conf);
+  for (int i = 0; i < WORKERS; ++i) {
+    worker_t *w = &test.workers[i];
+    w->loop = h2o_evloop_create();
+    h2o_context_init(&w->ctx, w->loop, &test.conf);
+    init_parent(w);
+  }
+  pthread_t threads[WORKERS];
+  shared_worker_t workers[WORKERS];
+  for (int i = 0; i < WORKERS; ++i) {
+    workers[i] = (shared_worker_t){.test = &test, .idx = i};
+    CHECK(pthread_create(&threads[i], NULL, run_shared_worker, &workers[i]) ==
+          0);
+  }
+  for (int i = 0; i < WORKERS; ++i)
+    CHECK(pthread_join(threads[i], NULL) == 0);
+  CHECK(test.turn == WORKERS);
+  CHECK(atomic_load(&up.requests) == (WORKERS - 1) * CALLS);
+  for (int i = 0; i < WORKERS; ++i)
+    h2o_evloop_destroy(test.workers[i].loop);
+  h2o_config_dispose(&test.conf);
+  pthread_cond_destroy(&test.cond);
+  pthread_mutex_destroy(&test.mutex);
+  stop_upstream(&up);
+}
+
+int main(void) {
+  static worker_t w;
+  start_worker(&w);
+  check_url_statuses(&w);
+  check_round_trip(&w);
+  check_origin_only_target(&w);
+  check_connect_failure(&w);
+  check_unexpected_101(&w);
+  check_deadlines(&w);
+  check_cancels(&w);
+  check_early_response(&w);
+  stop_worker(&w);
+  check_shared_pool();
+  check_heap();
+  puts("client tests passed");
+  return 0;
+}

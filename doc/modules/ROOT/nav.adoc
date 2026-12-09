@@ -4,6 +4,7 @@
 * xref:guides/index.adoc[Overview]
 * xref:guides/first-server.adoc[Your first Busker server]
 * xref:guides/https-http3.adoc[Serve HTTPS and HTTP/3]
+* xref:guides/upstream-calls.adoc[Call upstream servers]
 * xref:guides/runtime-model.adoc[Runtime model]
 * xref:guides/ring-compatibility.adoc[Ring compatibility]
 

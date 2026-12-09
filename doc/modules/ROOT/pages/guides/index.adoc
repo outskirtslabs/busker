@@ -10,6 +10,7 @@ For individual settings and API contracts, see xref:ROOT:configuration.adoc[Conf
 == How-to guides
 
 * xref:ROOT:guides/https-http3.adoc[Serve HTTPS and HTTP/3] — add certificates and deploy a server with HTTPS and HTTP/3.
+* xref:ROOT:guides/upstream-calls.adoc[Call upstream servers from a handler] — pass upstream responses through, change them, retry and fan out.
 
 == Concepts
 

@@ -72,7 +72,7 @@ either use their documented default or remain unset.
 | `:entrypoints` | Map of entrypoint ids to entrypoint maps (see below).
 | `:dispatch` | Map of route ids to route maps (see below).
 | `:tls` | Global TLS, certificate, ACME, and session ticket config (see below).
-| `:proxy` | Defaults of the `:proxy` routes and the settings of `ol.busker.proxy/forward`: timeouts, buffer size and upstream TLS trust (see <<Reverse proxy routes>>).
+| `:proxy` | Defaults of the `:proxy` routes and the settings of `ol.busker.proxy/forward` and `ol.busker.client/request`: timeouts, buffer size and upstream TLS trust (see <<Reverse proxy routes>>).
 | `:n-workers` | Positive integer event loop worker count. The default is half the processors available to the JVM, rounded down, at least `2` and at most `8`.
 | `:worker-hot-poll-micros` | Non-negative integer, default `0`. Longest time in microseconds that a worker with live requests polls for new work before it sleeps. `0` disables the poll. A positive value such as `50` lowers latency when handlers finish inside it, and costs up to that much worker CPU per idle gap.
 | `:request-threads` | `:per-request` (default) or `:reuse-within-connection`. `:per-request` runs every request on a new virtual thread. `:reuse-within-connection` lets quick requests of one connection run one after another on one virtual thread, which can help many quick HTTP/2 and HTTP/3 requests per connection on machines with many CPUs. Anything bound to the thread then stays for the next request of that connection. See xref:ROOT:guides/runtime-model.adoc#_sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection].
@@ -414,10 +414,12 @@ The route `:proxy` map contains:
   this route. A route `:tls` map is merged over the top-level one (setting
   `:verify? false` clears an inherited `:ca-file`).
 
-The top-level `:proxy` map applies to every `:proxy` route and to each request
+The top-level `:proxy` map applies to every `:proxy` route, to each request
 that a handler forwards with
-xref:ROOT:ring-reference.adoc#_forwarding_requests[`ol.busker.proxy/forward`].
-It contains:
+xref:ROOT:ring-reference.adoc#_forwarding_requests[`ol.busker.proxy/forward`],
+and to the calls of
+xref:api/ol-busker-client.adoc#request[`ol.busker.client/request`]. It
+contains:
 
 - `:connect-timeout-ms` - Time to connect to an upstream (default: `5000`).
 - `:first-byte-timeout-ms` - Time from sending the request to the first byte

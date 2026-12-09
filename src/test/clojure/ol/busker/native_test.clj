@@ -313,7 +313,9 @@
      :decision-timer                {:link-next (pointer)
                                      :link-prev (pointer)
                                      :expire-at 0
-                                     :cb        (pointer)}}))
+                                     :cb        (pointer)}
+     :clients                       {:next (pointer)
+                                     :prev (pointer)}}))
 
 (def ^:private request-context-reader-offsets
   {:req                          0
@@ -336,7 +338,8 @@
    :body-state                    244
    :continue-sent                 248
    :informational-sent            252
-   :decision-timer                256})
+   :decision-timer                256
+   :clients                       288})
 
 (def ^:private request-metadata-reader-offsets
   {:authority       0
@@ -403,12 +406,13 @@
             :value-length (ffi-byte-offset native/ffi-clj-header-t :value_len 1)}))))
 
 (deftest request-context-layout-test
-  (is (= 288 (ffi/sizeof native/ffi-clj-req-ctx-t)))
+  (is (= 304 (ffi/sizeof native/ffi-clj-req-ctx-t)))
   (doseq [[field expected-offset] request-context-reader-offsets]
     (let [path (case field
                  :meta [:meta :authority]
                  :generator [:generator :proceed]
                  :decision-timer [:decision-timer :link-next]
+                 :clients [:clients :next]
                  field)
           value (if (contains? #{:preferred-chunk-size :dispatch-module-id :dispatch-request-seq
                                  :cleanup :closing :response_started :body-state :continue-sent

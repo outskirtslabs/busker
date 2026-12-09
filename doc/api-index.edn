@@ -10,6 +10,8 @@
     "start!" "start-BANG-",
     "state" "state",
     "stop!" "stop-BANG-"}},
+  "ol.busker.client"
+  {:page "api/ol-busker-client.adoc", :vars {"request" "request"}},
   "ol.busker.middleware"
   {:page "api/ol-busker-middleware.adoc",
    :vars {"wrap-reject-early-data" "wrap-reject-early-data"}},

@@ -164,7 +164,9 @@
             [:decision-timer [:struct [[:link-next :pointer]
                                        [:link-prev :pointer]
                                        [:expire-at :long]
-                                       [:cb :pointer]]]]]])
+                                       [:cb :pointer]]]]
+            [:clients [:struct [[:next :pointer]
+                                [:prev :pointer]]]]]])
 
 (def ffi-clj-h2o-flat-globalconf-t
   [:struct [[:has_server_name :int]

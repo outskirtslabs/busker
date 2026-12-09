@@ -160,6 +160,10 @@ struct clj_req_ctx_t {
   /* Linked while an HTTP/1.1 upload waits for the handler to read or respond,
      or while waiting for upload bytes after an informational send. */
   h2o_timer_t decision_timer;
+  /* The client calls of the handler (clj_client_req_t in client.c), which
+     request cleanup cancels. The first call links the anchor, so a zeroed
+     list holds no call. */
+  h2o_linklist_t clients;
 };
 
 typedef struct {

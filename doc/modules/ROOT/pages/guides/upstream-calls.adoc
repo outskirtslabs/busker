@@ -1,0 +1,90 @@
+= Call upstream servers from a handler
+
+This guide shows how a Ring handler calls other HTTP servers with xref:ROOT:api/ol-busker-client.adoc#request[`ol.busker.client/request`].
+libh2o makes each call on the event loop of the handler's request, and the handler's virtual thread parks until the response head arrives.
+To forward requests with no Clojure code at all, use a `:proxy` route instead (see xref:ROOT:configuration.adoc#_reverse_proxy_routes[Reverse proxy routes]).
+
+== Pass a response through
+
+`request` returns a Ring response map whose `:body` is an input stream.
+A handler can return it unchanged, or change its status and headers first.
+The upstream body streams to the client, and libh2o stops reading from the upstream while the client is slow.
+
+[source,clojure]
+----
+(require '[ol.busker.client :as client])
+
+(defn handler [req]
+  (-> (client/request req {:url (str "http://127.0.0.1:9000" (:uri req))
+                           :method (:request-method req)
+                           :headers (dissoc (:headers req) "cookie")})
+      (update :headers dissoc "server")
+      (assoc-in [:headers "x-served-by"] "busker")))
+----
+
+Busker drops `host`, `content-length`, `expect`, `proxy-authenticate`, `proxy-authorization`, the hop-by-hop headers, and every header name listed in `connection` from `:headers`, so the headers of the handler's request can pass through.
+The upstream gets the authority of the URL as its `host`.
+
+== Read and change a body
+
+Read `:body` like any input stream.
+Each read waits for the next chunk from the event loop.
+
+[source,clojure]
+----
+(require '[clojure.string :as str])
+
+(defn handler [req]
+  (let [resp (client/request req {:url "http://127.0.0.1:9000/item"})]
+    {:status (:status resp)
+     :headers {"content-type" "text/plain"}
+     :body (str/upper-case (slurp (:body resp)))}))
+----
+
+Close the body of a response that the handler does not read to its end.
+That cancels the call, closes its upstream connection, and frees one of the calls that a request can hold.
+Reading the body to EOF lets an idle HTTP/1.1 connection return to the pool.
+
+== Try another upstream
+
+A failed connection, a timeout or a broken response throws `java.io.IOException`.
+Catch it, or check the status, and call the next upstream.
+
+[source,clojure]
+----
+(defn handler [req]
+  (let [resp (try
+               (client/request req {:url "http://primary:9000/data" :timeout-ms 2000})
+               (catch java.io.IOException _ nil))]
+    (if (and resp (< (:status resp) 500))
+      resp
+      (do (some-> resp :body .close)
+          (client/request req {:url "http://secondary:9000/data"})))))
+----
+
+== Make several calls at once
+
+Start a virtual thread for each call and wait for all of them.
+
+[source,clojure]
+----
+(defn handler [req]
+  (let [calls (mapv (fn [path]
+                      (let [result (java.util.concurrent.CompletableFuture.)]
+                        (Thread/startVirtualThread
+                         #(try
+                            (.complete result (slurp (:body (client/request req {:url (str "http://127.0.0.1:9000" path)}))))
+                            (catch Throwable t (.completeExceptionally result t))))
+                        result))
+                    ["/a" "/b" "/c"])]
+    {:status 200
+     :body (pr-str (mapv #(.get ^java.util.concurrent.CompletableFuture %) calls))}))
+----
+
+== Limits
+
+* A request holds at most 32 calls at once, and an event loop 512. A call counts until its body ends, fails or closes, or its request ends. A call over a limit throws `clojure.lang.ExceptionInfo` with `:ol.busker.client/error :too-many-calls`.
+* `:timeout-ms` limits the wait for the connection and the head together, and then each pause of the body, also when the handler does not read. It defaults to the `:io-timeout-ms` of the top-level `:proxy` map.
+* The top-level `:proxy` map sets the timeouts, the buffer size and the TLS trust of every call.
+* When the handler's request ends, for example because the client disconnected, Busker cancels its calls. A body read after that throws.
+* Request bodies are `nil`, strings and byte arrays. Calls use HTTP/1.1.

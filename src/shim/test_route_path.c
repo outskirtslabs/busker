@@ -3,6 +3,7 @@
 #include "route_path.c"
 #include "proxy.c"
 #include "shim.c"
+#include "client.c"
 #include <pthread.h>
 
 #define CHECK(condition)                                                       \

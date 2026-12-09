@@ -10,7 +10,7 @@ The pinned libh2o implementation invokes request-body, response-generator and re
 
 ## Decision
 
-Each event-loop worker has a private callback-dispatch module with exactly three stable FFM upcall stubs in its generation's explicit shared arena. A stub captures that worker module directly.
+Each event-loop worker has a private callback-dispatch module with exactly three stable FFM upcall stubs for requests and three for the client calls of its handlers, in its generation's explicit shared arena. A stub captures that worker module directly.
 
 Each module has a positive, nonwrapping process-lifetime module ID. Each registered request has a positive, nonwrapping sequence value local to the module. The pair `{module-id, request-seq}` identifies the dispatch entry. Zero means uninstalled. Exhaustion fails module creation or request admission rather than reusing an identity.
 
@@ -18,7 +18,7 @@ The shim stores both values in `clj_req_ctx_t` and passes them by value through 
 
 Request admission constructs request and emitter state, registers the entry, installs the identity and stable request-body callback, then permits native body delivery. Admission failure retires any registered entry before returning. Streaming response state is initialized only when needed.
 
-H2O request-pool cleanup retires a dispatch entry. An external `proxy/forward` also retires the JVM dispatch entry before H2O disposes the native request so `h2o_reprocess_request` takes over the exchange with no active JVM callback state. Response stop/reset closes response admission and settles receipts but does not retire the request or release a potentially live native send. Cleanup clears native target callback pointers before JVM retirement. Exact-identity removal happens once. The removed entry closes request input and cleans up response state. Input cleanup failure cannot suppress output cleanup or close callbacks. Later callbacks miss the entry and return.
+H2O request-pool cleanup retires a dispatch entry. An external `proxy/forward` also retires the JVM dispatch entry before H2O disposes the native request so `h2o_reprocess_request` takes over the exchange with no active JVM callback state. Response stop/reset closes response admission and settles receipts but does not retire the request or release a potentially live native send. Cleanup clears native target callback pointers before JVM retirement. Exact-identity removal happens once. The removed entry closes request input, cleans up response state and frees the request's client calls, which native cleanup cancelled first. Input cleanup failure cannot suppress output cleanup or close callbacks. Later callbacks miss the entry and return.
 
 Queued native request operations carry the dispatch identity and revalidate it on the event-loop worker immediately before native access. A check before enqueue is insufficient because cleanup can precede mailbox delivery.
 
@@ -45,4 +45,4 @@ The shim and FFM layouts must agree on field sizes and offsets on every supporte
 
 ## Consequences
 
-Stub count is three per worker and independent of request count. Scalar identities avoid request-ID conversion, native-address routing and a concurrent global request table. The design depends on pinned libh2o callback serialization and cleanup order. Native library updates must preserve those premises or require a design review.
+Stub count is six per worker and independent of request and client call count. Scalar identities avoid request-ID conversion, native-address routing and a concurrent global request table. The design depends on pinned libh2o callback serialization and cleanup order. Native library updates must preserve those premises or require a design review.

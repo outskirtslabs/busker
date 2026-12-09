@@ -6,6 +6,7 @@
    Arguments: certificate and private key PEM files. */
 #include "proxy.c"
 #include "shim.c"
+#include "client.c"
 
 #define CHECK(condition)                                                       \
   do {                                                                         \

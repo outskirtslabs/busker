@@ -5,6 +5,7 @@
    [clojure.test :refer [deftest is use-fixtures]]
    [ol.busker.clave-adapter :as clave-adapter]
    [ol.busker.buffer-pool :as bp]
+   [ol.busker.client :as client]
    [ol.busker.config :as config]
    [ol.busker.generation :as generation]
    [ol.busker.generation.accept :as accept]
@@ -16,7 +17,8 @@
    [taoensso.trove :as trove])
   (:import
    [clojure.lang ExceptionInfo]
-   [java.net BindException ConnectException InetSocketAddress ServerSocket Socket]
+   [java.io IOException]
+   [java.net BindException ConnectException InetAddress InetSocketAddress ServerSocket Socket]
    [java.nio.channels DatagramChannel]
    [java.nio.charset StandardCharsets]
    [java.util.concurrent TimeUnit]
@@ -240,6 +242,36 @@
       (is (port-bindable? port))
       (is (retire! failed-pool))
       (forget-kept-generation! instance 0))))
+
+(deftest a-failed-worker-settles-its-client-calls-and-keeps-their-generation-test
+  (with-open [silent (ServerSocket. 0 8 (InetAddress/getByName "127.0.0.1"))]
+    (let [port (util/free-port)
+          started (promise)
+          outcome (promise)
+          handler (fn [req]
+                    (deliver started true)
+                    (deliver outcome
+                             (try
+                               (client/request req {:url (str "http://127.0.0.1:" (.getLocalPort silent) "/")
+                                                    :timeout-ms 0})
+                               :answered
+                               (catch IOException e (.getMessage e))))
+                    {:status 200 :body "x"})
+          instance (generation/start! (config/load! (server-config port "x" :n-workers 1
+                                                                   :dispatch {:app {:handler handler}}))
+                                      nil)
+          request (future (util/curl :http :h1 port "/" :max-time 5))]
+      (is (true? (deref started 5000 :timeout)))
+      (with-open [_upstream (.accept silent)]
+        (fail-worker! instance 0)
+        (let [message (deref outcome 5000 :hung)]
+          (is (and (string? message) (re-find #"worker failed" message)) (pr-str message))))
+      @request
+      (let [error (try (generation/stop! instance 5 TimeUnit/SECONDS) nil
+                       (catch ExceptionInfo e e))]
+        (is (= kept-message (ex-message error)))
+        (is (= :kept (generation/phase instance))))
+      (forget-kept-generation! instance 1))))
 
 (deftest stop-after-a-worker-failed-completes-test
   (let [port (util/free-port)

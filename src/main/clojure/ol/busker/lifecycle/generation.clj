@@ -11,8 +11,9 @@
   A worker thread publishes its status, with no `:thread`. Its `:stage` is
   `:unstarted` before the thread starts, then `:serving`, `:draining`
   (listeners closed, connections not yet closed), `:drained` (no
-  connection, response, command, block or callback entry left, and none can
-  come) and `:released`. A failed worker adds `:failure`.")
+  connection, response, command, block, callback entry or client call
+  left, and none can come) and `:released`. A failed worker adds
+  `:failure`.")
 
 (set! *warn-on-reflection* true)
 
@@ -114,14 +115,16 @@
 (defn ended-drained?
   "Returns true when the ended worker with `status` left nothing that a loop
   turn must finish. `:facts` of the status holds what the stopping thread
-  read: `:commands?`, `:responses?` and `:blocks?` pending, and the open
-  connections `:generation-connections?`, `:context-connections?` and
-  `:h3-connections?`. A worker that ended without failure closed its
-  connections itself, so only a failed worker is checked for them."
+  read: `:commands?`, `:responses?`, `:blocks?` and `:client-calls?`
+  pending, and the open connections `:generation-connections?`,
+  `:context-connections?` and `:h3-connections?`. A client call keeps native
+  sockets on the worker's loop. A worker that ended without failure closed
+  its connections itself, so only a failed worker is checked for them."
   [{:keys [failure facts]}]
   (not (or (:commands? facts)
            (:responses? facts)
            (:blocks? facts)
+           (:client-calls? facts)
            (and (some? failure)
                 (or (:generation-connections? facts)
                     (:context-connections? facts)

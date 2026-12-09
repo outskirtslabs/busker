@@ -2,7 +2,9 @@
   "Maps native callback identities to live requests and response emitters.
 
   Key functions register and retire request entries, allocate callback identities, and dispatch
-  native body, proceed, and stop callbacks.
+  native body, proceed, and stop callbacks. Each dispatch also holds the
+  client call registry of its worker, and retiring a request frees the
+  client calls of that request.
 
   ## Related Namespaces
 
@@ -10,6 +12,7 @@
   - [[ol.busker.response]] handles response callbacks."
   (:require
    [babashka.ffi :as ffi]
+   [ol.busker.client-call :as client-call]
    [ol.busker.response :as response]
    [ol.busker.response-queue :as response-queue]
    [taoensso.trove :as trove])
@@ -39,7 +42,8 @@
             body-callback-ptr
             proceed-callback-ptr
             stop-callback-ptr
-            callback-pointers])
+            callback-pointers
+            client-calls])
 
 (defn- increment!
   [dispatch counter]
@@ -113,8 +117,10 @@
                 (response-queue/on-cleanup writer)))))))))
 
 (defn fail-responses!
-  "Settles live responses after worker failure without releasing native sends."
+  "Settles live responses and client calls after worker failure without
+  releasing native sends or native client calls."
   [dispatch cause]
+  (client-call/fail-all! (:client-calls dispatch) cause)
   (doseq [[_ emitter :as entry] (vec (.values ^HashMap (:entries dispatch)))]
     (try
       (try
@@ -203,7 +209,8 @@
                                      entries
                                      (ConcurrentHashMap.)
                                      counters
-                                     nil nil nil nil nil nil nil)
+                                     nil nil nil nil nil nil nil
+                                     (client-call/create-registry arena))
         body-callback (partial body-callback! dispatch)
         proceed-callback (partial proceed-callback! dispatch)
         stop-callback (partial stop-callback! dispatch)
@@ -287,9 +294,11 @@
           (not (pos? request-seq)))
     (increment! dispatch :malformed)
     (if-let [entry (.remove ^HashMap (:entries dispatch) request-seq)]
-      (do
+      (try
         (close-entry! entry true)
-        (increment! dispatch :retired))
+        (finally
+          (client-call/release-request! (:client-calls dispatch) request-seq)
+          (increment! dispatch :retired)))
       (increment! dispatch :duplicate))))
 
 (defn pending-response-work?
@@ -315,6 +324,7 @@
       (doseq [entry (vec (.values entries))]
         (close-entry! entry false))
       (.clear entries))
+    (client-call/finish-registry! (:client-calls dispatch))
     (.set ^AtomicReference (:phase_ dispatch) :closed)
     dispatch))
 
@@ -322,6 +332,18 @@
   "Returns true when `dispatch` has no live request entries."
   [dispatch]
   (.isEmpty ^HashMap (:entries dispatch)))
+
+(defn release-finished-client-calls!
+  "Frees the native calls of the finished client calls of `dispatch`. Call it
+  on the worker thread outside every native callback."
+  [dispatch]
+  (client-call/release-finished! (:client-calls dispatch)))
+
+(defn no-client-calls?
+  "Returns true when the worker of `dispatch` holds no client call. Read it
+  on the worker thread, or after the worker thread ended."
+  [dispatch]
+  (client-call/idle? (:client-calls dispatch)))
 
 (defn diagnostics
   "Returns callback-dispatch diagnostic counters."

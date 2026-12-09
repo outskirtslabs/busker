@@ -2,6 +2,7 @@
    Arguments: certificate and private key PEM files for the accept tests. */
 #include "proxy.c"
 #include "shim.c"
+#include "client.c"
 #include <openssl/aead.h>
 #include <openssl/hkdf.h>
 #include <openssl/sha.h>

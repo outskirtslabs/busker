@@ -257,7 +257,7 @@
                   (:outcome (gen/result (:progress (run (world serving status) (started 2))))))
         ended (assoc serving :thread :ended :stage :drained)]
     (is (= :stopped (outcome ended)))
-    (doseq [fact [:commands? :responses? :blocks?]]
+    (doseq [fact [:commands? :responses? :blocks? :client-calls?]]
       (is (= :kept (outcome (assoc ended :facts {fact true}))) (str fact))
       (is (= :kept (outcome (assoc ended :failure boom :facts {fact true}))) (str fact)))
     (testing "connections count only for a failed worker, whose loop cannot close them"

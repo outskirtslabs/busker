@@ -1,5 +1,6 @@
 * xref:api.adoc[API Reference]
 ** xref:api/ol-busker.adoc[ol.busker]
+*** xref:api/ol-busker-client.adoc[client]
 *** xref:api/ol-busker-middleware.adoc[middleware]
 *** xref:api/ol-busker-protocols.adoc[protocols]
 *** xref:api/ol-busker-proxy.adoc[proxy]

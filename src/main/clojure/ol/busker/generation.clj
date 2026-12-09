@@ -31,6 +31,7 @@
    [ol.busker.buffer-pool :as bp]
    [ol.busker.callback-dispatch :as callback-dispatch]
    [ol.busker.clave-adapter :as clave-adapter]
+   [ol.busker.client-call :as client-call]
    [ol.busker.config :as config]
    [ol.busker.evloop :as evloop]
    [ol.busker.fixed-final :as fixed-final]
@@ -110,6 +111,16 @@
                                                module-id request-seq))
         (rq/consume-record! st record)
         (rq/discard-record! st record)))
+
+    :h2o/client-start
+    (let [[call] args
+          dispatch (:callback-dispatch (worker-context/get-current-worker))
+          [req _] (callback-dispatch/entry dispatch (:module-id call) (:request-seq call))]
+      (client-call/start! (:client-calls dispatch) call (:req-ctx-ptr req)))
+
+    :h2o/client-read
+    (let [[call answer] args]
+      (client-call/read! (:registry call) call answer))
     nil))
 
 ;;; Worker
@@ -151,13 +162,15 @@
 
 (defn- worker-drained?
   "Returns true when the worker of `state` holds no connection, response,
-  command, block or callback entry. Call it on the worker thread."
+  command, block, callback entry or client call. Call it on the worker
+  thread."
   [worker {:keys [ctx-ptr http3-ctxs worker-connection-counts worker-idx]}]
   (and (all-connections-drained? ctx-ptr http3-ctxs worker-connection-counts worker-idx)
        (response-exchange-drained? worker)
        (not (mailbox/pending? (:mailbox worker)))
        (zero? (bp/checked-out (:stream-pool worker)))
-       (callback-dispatch/no-live-entries? (:callback-dispatch worker))))
+       (callback-dispatch/no-live-entries? (:callback-dispatch worker))
+       (callback-dispatch/no-client-calls? (:callback-dispatch worker))))
 
 (def ^:private unstarted-status {:stage :unstarted})
 (def ^:private serving-status {:stage :serving})
@@ -268,6 +281,7 @@
   [worker stage mailbox-work? {:keys [loop-ptr ctx-ptr] :as state}]
   (when-let [failure (.get ^AtomicReference (:native-failure_ worker))]
     (throw failure))
+  (callback-dispatch/release-finished-client-calls! (:callback-dispatch worker))
   (let [stage (lifecycle-turn! worker stage state)
         disposed? (identical? :released stage)
         receiver_ (:response-receiver_ worker)
@@ -370,9 +384,11 @@
                           (publish-status! state (assoc status :failure cause))
                           (withdraw-http3-worker! status (:http3-ctxs state))
                           (accept/wake-other-workers! accepting-workers i)))))
-                  :discard-command! (fn [[op _ _ st record]]
-                                      (when (= :h2o/output op)
-                                        (rq/discard-record! st record)))
+                  :discard-command! (fn [[op _ _ st record :as command]]
+                                      (case op
+                                        :h2o/output (rq/discard-record! st record)
+                                        (:h2o/client-start :h2o/client-read) (client-call/discard! command)
+                                        nil))
                   :response-receiver (nth response-receivers i)
                   :response-slots (nth response-slots i)
                   :response-slot-payload-capacity payload-capacity
@@ -473,6 +489,7 @@
   (let [readable? #(gen/readable? nodes status % i)
         {:keys [ctx-ptr http3-ctxs]} (effects/worker-handles g i)]
     {:commands? (mailbox/pending? (:mailbox worker))
+     :client-calls? (not (callback-dispatch/no-client-calls? (:callback-dispatch worker)))
      :responses? (and (readable? :response-receiver) (not (response-exchange-drained? worker)))
      :blocks? (pos? (bp/checked-out (:stream-pool worker)))
      :generation-connections? (pos? (.get active-connection-count_))

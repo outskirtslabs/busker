@@ -5,6 +5,7 @@
 #endif
 
 #include "shim.h"
+#include "client.h"
 #include "h2o/multithread.h"
 #include "h2o/http3_server.h"
 #include "picotls.h"
@@ -40,7 +41,7 @@
 #define explicit_bzero(s, n) OPENSSL_cleanse(s, n)
 #endif
 
-_Static_assert(sizeof(clj_req_ctx_t) == 288, "FFM request context size");
+_Static_assert(sizeof(clj_req_ctx_t) == 304, "FFM request context size");
 _Static_assert(offsetof(clj_req_meta_t, entrypoint) == 104,
                "FFM request entrypoint offset");
 _Static_assert(offsetof(clj_req_meta_t, route_index) == 108,
@@ -961,6 +962,8 @@ static void cleanup_request(void *ptr) {
   h2o_timer_unlink(&ctx->decision_timer);
   if (ctx->cleanup)
     return;
+  /* Before the JVM hears of the cleanup, which releases the calls */
+  clj_client_cancel_all(ctx);
   clj_request_cleanup_cb cleanup = ctx->on_request_cleanup;
   uint64_t module_id = ctx->dispatch_module_id;
   uint64_t request_seq = ctx->dispatch_request_seq;

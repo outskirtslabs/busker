@@ -149,6 +149,7 @@
     (with-redefs-fn
       {#'callback-dispatch/pending-response-work? (constantly false)
        #'callback-dispatch/drain-responses! (constantly nil)
+       #'callback-dispatch/release-finished-client-calls! (constantly nil)
        #'accept/update-listener-state! (fn [& _])
        #'h2o/evloop-now (constantly 0)
        #'h2o/cleanup-thread (constantly 1000)
@@ -179,6 +180,7 @@
     (with-redefs-fn
       {#'callback-dispatch/pending-response-work? (constantly false)
        #'callback-dispatch/drain-responses! (constantly nil)
+       #'callback-dispatch/release-finished-client-calls! (constantly nil)
        #'accept/update-listener-state! (fn [& _])
        #'h2o/mt-response-ring-drain
        (fn [actual]
@@ -212,6 +214,7 @@
       (with-redefs-fn
         {#'callback-dispatch/pending-response-work? (constantly false)
          #'callback-dispatch/drain-responses! (constantly sent?)
+         #'callback-dispatch/release-finished-client-calls! (constantly nil)
          #'accept/update-listener-state! (fn [& _])
          #'h2o/evloop-now (constantly 0)
          #'h2o/cleanup-thread (constantly 1000)
@@ -248,6 +251,7 @@
       (with-redefs-fn
         {#'callback-dispatch/pending-response-work? (constantly false)
          #'callback-dispatch/drain-responses! (constantly false)
+         #'callback-dispatch/release-finished-client-calls! (constantly nil)
          #'accept/update-listener-state! (fn [& _])
          #'h2o/evloop-now (constantly 0)
          #'h2o/cleanup-thread (constantly 1000)
@@ -1190,6 +1194,7 @@
                     bp/checked-out (constantly 0)
                     generation/all-connections-drained? (constantly true)
                     callback-dispatch/no-live-entries? (constantly true)
+                    callback-dispatch/no-client-calls? (constantly true)
                     h2o/mt-response-try-claim claim-fn
                     h2o/mt-response-pending pending-fn
                     h2o/mt-response-publish publish-fn
