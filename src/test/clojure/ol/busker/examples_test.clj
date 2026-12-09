@@ -111,7 +111,7 @@
                      (str/trim (second (str/split line #":" 2))))))))
 
 (deftest examples-layout-test
-  (doseq [example ["quickstart" "early-hints" "sse" "first-server"]]
+  (doseq [example ["quickstart" "early-hints" "sse" "first-server" "programmable-proxy"]]
     (testing example
       (is (.exists (io/file (example-path example "main.clj"))))
       (is (.exists (io/file (example-path example "deps.edn"))))
@@ -265,6 +265,47 @@
           (is (= "HTTP/1.1" (header-value (:out h1) "x-protocol")))
           (is (= "HTTP/2.0" (header-value (:out h2) "x-protocol")))
           (is (= "HTTP/3.0" (header-value (:out h3) "x-protocol")))))
+      (finally
+        (stop-example! proc)))))
+
+(deftest programmable-proxy-example-test
+  (let [{:keys [http] :as ports} (free-ports)
+        proc (start-example! "programmable-proxy" ports)
+        get-body (fn [path & args]
+                   (let [{:keys [exit out]} (curl* :http :h1 http path :args (into ["-i"] args))]
+                     (is (zero? exit) path)
+                     out))]
+    (try
+      (wait-for-server! proc http)
+      (testing "a static :proxy route"
+        (let [out (get-body "/api/hello?x=1")]
+          (is (= "api" (header-value out "x-route")))
+          (is (str/includes? out ":uri \"/hello\", :query \"x=1\""))
+          (is (str/includes? out ":x-proxy \"busker\""))))
+      (testing "forwards after a token check"
+        (is (str/includes? (get-body "/private/items") "401 Unauthorized"))
+        (is (str/includes? (get-body "/private/items" "-H" "authorization: Bearer demo")
+                           ":uri \"/private/items\", :query nil, :x-user \"demo\""))
+        (let [out (get-body "/internal/items" "-H" "authorization: Bearer demo")]
+          (is (= "pool" (header-value out "x-route")))
+          (is (str/includes? out ":uri \"/v2/items\""))))
+      (testing "client calls"
+        (let [out (get-body "/edge/rewrite")]
+          (is (= "busker" (header-value out "x-served-by")))
+          (is (nil? (header-value out "x-backend-secret")))
+          (is (str/includes? out "report from blue")))
+        (is (str/includes? (get-body "/edge/upload" "--data-binary" (apply str (repeat 1000 "x")))
+                           "green received 1000 bytes"))
+        (is (str/includes? (get-body "/edge/failover") "report from green"))
+        (is (str/includes? (get-body "/edge/fan-out") ":backend \"green\"")))
+      (testing "route metrics"
+        (let [edge-requests #(get-in (edn/read-string (:out (curl* :http :h1 http "/metrics")))
+                                     [:edge :requests])]
+          (is (= 4 (loop [n 0]
+                     (let [v (edge-requests)]
+                       (if (or (= 4 v) (< 50 n))
+                         v
+                         (do (Thread/sleep 100) (recur (inc n))))))))))
       (finally
         (stop-example! proc)))))
 
