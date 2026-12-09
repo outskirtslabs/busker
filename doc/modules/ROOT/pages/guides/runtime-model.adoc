@@ -158,6 +158,7 @@ A configuration that validates but cannot bind a listener or initialize TLS ther
 A successful reload starts the candidate and makes it active before asking the old generation to stop accepting work.
 New requests use the new handlers and configuration.
 Requests and response streams already running on the old generation keep using its handler and configuration until they finish.
+This includes requests that a handler forwarded with `ol.busker.proxy/forward` and the upstream calls of `ol.busker.client/request`.
 A request never jumps to the new generation halfway through.
 
 The old generation then drains in the background.

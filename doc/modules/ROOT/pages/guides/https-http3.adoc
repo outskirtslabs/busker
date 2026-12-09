@@ -62,6 +62,7 @@ If you chose option 3, replace only the `:entrypoints` value with this one:
 ----
 
 The `:http` entrypoint serves the ACME HTTP-01 challenge and accepts ordinary HTTP traffic.
+It answers the challenge before it selects a route, so the challenge works even when a route takes every path of the domain.
 The `:https` entrypoint enables TLS and HTTP/3 by default because its `:tls` value defaults to the modern TLS settings.
 Busker obtains and renews the managed certificate with Let's Encrypt.
 

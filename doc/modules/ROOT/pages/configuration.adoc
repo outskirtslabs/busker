@@ -386,9 +386,12 @@ The route `:proxy` map contains:
   maps (required). A URL is `http://` or `https://`, or
   `http://[unix:/path/to.sock]/` for a Unix socket, with no query string,
   fragment, whitespace or control characters. The path of a target URL
-  goes before the request path: with `"http://127.0.0.1:9000/v1"`, a request
-  for `/items` on a route at `/` goes to `/v1/items`. A `:weight` is `1` to
-  `256` (default: `1`).
+  takes the place of the route's `:match :path` in the request path. With
+  `"http://127.0.0.1:9000/v1"`, a request for `/items` on a route at `/`
+  and a request for `/api/items` on a route at `/api` both go to
+  `/v1/items`. With `"http://127.0.0.1:9000"`, a request for `/api/items` on
+  a route at `/api` goes to `/items`. A `:weight` is `1` to `256` (default:
+  `1`).
 - `:balancer` - `:round-robin` or `:least-conn` (default: `:round-robin`).
   Round robin takes each target in turn, as many times in a row as its
   weight. Least-conn takes the target with the fewest active connections

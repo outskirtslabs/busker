@@ -15,6 +15,7 @@ Busker provides:
 * modern HTTP support, including HTTP/1.1, HTTP/2, HTTP/3, 103 Early Hints, 0-RTT TLS, etc.
 * automatic HTTPS certificate obtaining and renewal
 * simplified deployment by letting you deploy an uberjar directly with `systemd`, without nginx, Caddy, or Docker
+* a programmable reverse proxy: host and path routes, load-balanced upstreams in native code, and Ring handlers that forward requests or call upstreams and change their responses
 * predictable performance under load with production-ready defaults
 
 == Platform requirements
@@ -61,10 +62,10 @@ Native builds from this checkout statically link the following dependencies.
 | Upstream date
 
 | https://github.com/h2o/h2o[libh2o]
-| https://github.com/h2o/h2o/commit/d3e43fcf00c3e6b17826b95d2d362d646185918a[2026-11-14 (d3e43fc)]
+| https://github.com/h2o/h2o/commit/52a347613224200d184b8272815bc5fa8cdd5878[2026-12-08 (52a3476)]
 
 | https://github.com/google/boringssl[BoringSSL]
-| https://github.com/Ramblurr/boringssl/commit/37355b67728e80e48d11803cbf9d7c3a8ab82b9a[0.20261105.0 (37355b6)]
+| https://github.com/Ramblurr/boringssl/commit/37421e0a2ec3c4628c734b2599f1b46e16360e15[0.20261208.0 (37421e0)]
 |===
 
 == Examples
@@ -74,6 +75,7 @@ See the example projects in https://github.com/outskirtslabs/busker/tree/main/ex
 * https://github.com/outskirtslabs/busker/tree/main/examples/quickstart[`quickstart`] shows a small server with HTTP, TLS, hello, echo, and streaming routes
 * https://github.com/outskirtslabs/busker/tree/main/examples/early-hints[`early-hints`] shows how to emit `103 Early Hints` before a final response
 * https://github.com/outskirtslabs/busker/tree/main/examples/sse[`sse`] shows a long-lived Server Sent Events stream with optional Brotli compression
+* https://github.com/outskirtslabs/busker/tree/main/examples/programmable-proxy[`programmable-proxy`] shows a reverse proxy with `:proxy` routes, forwards, upstream calls, access logs and route metrics
 
 == Documentation
 

@@ -11,7 +11,7 @@ Not in order:
 * [ ] Native file handler with compression to bypass the JVM for files on disk
 * [ ] Metrics and signals without OpenTelemetry, or with minimal OpenTelemetry support
 * [ ] Cross-process TLS ticket resumption tests
-* [ ] Reverse proxying
+* [x] Reverse proxying
 * [ ] Standalone operation mode with a config file
 * [ ] Zero-downtime deployments with `systemd`
 * [ ] GraalVM native-image support
