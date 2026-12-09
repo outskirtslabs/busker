@@ -1072,25 +1072,13 @@ static int request_handler(h2o_handler_t *self, h2o_req_t *req) {
 }
 
 clj_h2o_handler_t *
-clj_h2o_create_handler(h2o_hostconf_t *hostconf, const char *path,
-                       uint32_t route_index,
+clj_h2o_create_handler(h2o_pathconf_t *pathconf, uint32_t route_index,
                        int (*on_request)(clj_req_ctx_t *),
-                       clj_request_cleanup_cb on_request_cleanup,
-                       const clj_h2o_flat_globalconf_t *flat) {
-  if (hostconf == NULL || path == NULL)
+                       clj_request_cleanup_cb on_request_cleanup) {
+  if (pathconf == NULL)
     return NULL;
-  h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, path, 0);
   clj_h2o_handler_t *handler = (clj_h2o_handler_t *)h2o_create_handler(
       pathconf, sizeof(clj_h2o_handler_t));
-  if (flat->has_compress_args) {
-    h2o_compress_args_t comp = {
-        .min_size = flat->compress_args_mine_size,
-        .gzip = {.quality = flat->compress_args_gzip_quality},
-        .brotli = {.quality = flat->compress_args_brotli_quality},
-        .zstd = {.quality = flat->compress_args_zstd_quality},
-    };
-    h2o_compress_register(pathconf, &comp);
-  }
   handler->on_request = on_request;
   handler->on_request_cleanup = on_request_cleanup;
   handler->shutting_down = 0;

@@ -207,6 +207,7 @@ entrypoints only:
   `{:host "*" :path "/"}`).
 - `:entrypoints` - Optional set of entrypoint ids where the route applies
   (default: all entrypoints).
+- `:headers` - Optional static response headers (see <<Route response headers>>).
 
 Busker selects a route with libh2o's host and path matching before it calls
 any Clojure code:
@@ -246,6 +247,50 @@ To apply Ring middleware, wrap the handler:
                                (wrap-params)
                                (wrap-session))}}}
 ----
+
+=== Route response headers
+
+`:headers` changes the final response of every request of a route. libh2o
+applies it without a call into the JVM:
+
+[source,clojure]
+----
+{:dispatch {:app {:handler my.app/handler
+                  :headers {:set {"x-frame-options" "DENY"}
+                            :add {"link" ["</app.css>; rel=preload; as=style"
+                                          "</app.js>; rel=preload; as=script"]}
+                            :merge {"vary" "origin"}
+                            :unset ["x-powered-by"]}}}}
+----
+
+- `:set` - Map of header name to value. Replaces every header of that name.
+- `:add` - Map of header name to a value or a vector of values. Adds one
+  header for each value.
+- `:merge` - Map of header name to a value or a vector of values. Adds each
+  value to the comma-separated list of the header, unless the list already
+  has it.
+- `:unset` - Vector or set of header names. Removes every header of that name.
+
+Header names do not depend on letter case. A name can occur only once in
+`:headers`. A value must not be empty, must not start or end with whitespace
+and must not have control characters other than tab. Busker rejects
+`connection`, `content-length`, `transfer-encoding`, `date` and `server`,
+because libh2o writes these headers.
+
+`:headers` also changes the error responses that Busker sends for the
+route, such as `503` while a server stops, but not informational responses
+such as `103 Early Hints`. With response compression enabled (`:compress?`
+true, the default), compression chooses the encoding first, and `:headers`
+then sees the `content-encoding`, `vary` and `etag` headers that compression
+set. To prevent invalid compressed responses or broken cache keys, Busker
+rejects changes to `content-encoding` and rejects `:set` or `:unset` on
+`vary` while compression is enabled (use `:merge` for `vary`).
+
+=== Route metrics
+
+`ol.busker/route-metrics` returns the request counters of each route, keyed by
+route id. libh2o counts each request of a route when it ends, without a call
+into the JVM. See xref:ROOT:api/ol-busker.adoc#route-metrics[`route-metrics`].
 
 == TLS (`:tls`, top-level)
 

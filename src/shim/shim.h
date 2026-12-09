@@ -155,6 +155,17 @@ typedef struct {
 void clj_h2o_handler_set_shutting_down(clj_h2o_handler_t *handler,
                                        int shutting_down);
 
+/* One static response header rule of a route. `cmd` is H2O_HEADERS_CMD_ADD,
+ * H2O_HEADERS_CMD_MERGE, H2O_HEADERS_CMD_SET or H2O_HEADERS_CMD_UNSET, which
+ * ignores the value. The name is lowercase. */
+typedef struct {
+  int32_t cmd;
+  const char *name;
+  size_t name_len;
+  const char *value;
+  size_t value_len;
+} clj_header_command_t;
+
 /**
  * Flat representation of the subset of h2o_globalconf_t exposed via the shim.
  * Field names follow the <section>__<field> naming convention (e.g.
@@ -323,15 +334,13 @@ void clj_h2o_send_informational(clj_req_ctx_t *ctx, int status,
                                 const clj_header_t *headers,
                                 size_t headers_len);
 
-/* Register `path` on `hostconf` with a handler that passes each request to
- * `on_request` with `route_index` in its metadata. on_request_cleanup can be
- * NULL. Returns NULL if `path` is NULL. */
+/* Add to the path `pathconf` from clj_h2o_register_route_path a handler that
+ * passes each request to `on_request` with `route_index` in its metadata.
+ * on_request_cleanup can be NULL. Returns NULL if `pathconf` is NULL. */
 clj_h2o_handler_t *
-clj_h2o_create_handler(h2o_hostconf_t *hostconf, const char *path,
-                       uint32_t route_index,
+clj_h2o_create_handler(h2o_pathconf_t *pathconf, uint32_t route_index,
                        int (*on_request)(clj_req_ctx_t *),
-                       clj_request_cleanup_cb on_request_cleanup,
-                       const clj_h2o_flat_globalconf_t *flat);
+                       clj_request_cleanup_cb on_request_cleanup);
 
 int clj_h2o_install_request_dispatch(
     clj_req_ctx_t *ctx, clj_mt_receiver_t *response_receiver,
@@ -660,5 +669,68 @@ int clj_ptls_ctx_set_tickets(
 void clj_ssl_ctx_set_tickets(
     SSL_CTX *ctx,
     clj_ticket_manager_t *mgr);
+
+/* Route paths (route_path.c) */
+
+/* Returns the bytes of storage that clj_h2o_header_commands_init needs for
+ * `count` commands. */
+size_t clj_h2o_header_commands_size(const clj_header_command_t *cmds,
+                                    size_t count);
+
+/* Builds in `storage` the H2O header commands of `cmds`, which apply to the
+ * final response only, and returns them. The commands copy every name and
+ * value. `storage` must have clj_h2o_header_commands_size(cmds, count) bytes,
+ * be 16-byte aligned and stay allocated as long as the global configuration.
+ * Returns NULL for an unknown command, an empty name or a name that
+ * h2o_headers_is_prohibited_name rejects. */
+h2o_headers_command_t *
+clj_h2o_header_commands_init(char *storage, const clj_header_command_t *cmds,
+                             size_t count);
+
+/* Registers `path` on `hostconf` with the filters of a route: the header
+ * commands `headers` from clj_h2o_header_commands_init, or none when NULL,
+ * and response compression when the flat configuration enables it. Returns
+ * the path for the route's handler. */
+h2o_pathconf_t *
+clj_h2o_register_route_path(h2o_hostconf_t *hostconf, const char *path,
+                            h2o_headers_command_t *headers,
+                            const clj_h2o_flat_globalconf_t *flat);
+
+/* The request counters of one route. Each worker of a generation adds to
+ * them in its route logger. Counters only grow. */
+typedef enum {
+  CLJ_ROUTE_METRIC_REQUESTS,
+  /* A status outside 100 to 599, or 0 when the exchange ended before a
+     response head. */
+  CLJ_ROUTE_METRIC_STATUS_OTHER,
+  CLJ_ROUTE_METRIC_STATUS_1XX,
+  CLJ_ROUTE_METRIC_STATUS_2XX,
+  CLJ_ROUTE_METRIC_STATUS_3XX,
+  CLJ_ROUTE_METRIC_STATUS_4XX,
+  CLJ_ROUTE_METRIC_STATUS_5XX,
+  /* req->bytes_sent: body bytes of the final response. */
+  CLJ_ROUTE_METRIC_BYTES_SENT,
+  CLJ_ROUTE_METRIC_REQ_BODY_BYTES_RECEIVED,
+  /* From request_begin_at to response_end_at, in microsecond steps. */
+  CLJ_ROUTE_METRIC_DURATION_NS,
+  CLJ_ROUTE_METRIC_COUNT
+} clj_route_metric_t;
+
+typedef struct {
+  _Atomic uint64_t counters[CLJ_ROUTE_METRIC_COUNT];
+} clj_route_metrics_t;
+
+typedef struct {
+  h2o_logger_t super; /* Must be first member for safe casting */
+  clj_route_metrics_t *metrics;
+} clj_route_logger_t;
+
+/* Adds to `pathconf` a logger that counts each request of the path in
+ * `metrics` when H2O disposes it. `metrics` must stay allocated until every
+ * context of the global configuration is disposed. */
+clj_route_logger_t *clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
+                                                  clj_route_metrics_t *metrics);
+
+size_t clj_route_metrics_size(void);
 
 #endif /* CLJ_H2O_SHIM_H */

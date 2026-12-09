@@ -345,6 +345,12 @@
    :default nil})
 (s/def ::handler function-ref?)
 
+(def headers
+  {:key ::headers
+   :doc "Static response header operations of a route: :set, :add, :merge and :unset."
+   :default nil})
+(s/def ::headers map?)
+
 (def route
   {:key ::route
    :doc "A route of :dispatch."
@@ -352,7 +358,8 @@
 (s/def ::route
   (s/keys :req-un [::handler]
           :opt-un [::entrypoints
-                   ::match]))
+                   ::match
+                   ::headers]))
 
 (def dispatch
   {:key ::dispatch
@@ -708,6 +715,7 @@
    route-id
    match
    handler
+   headers
    route
    dispatch
    subject-names

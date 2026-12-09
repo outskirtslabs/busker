@@ -83,3 +83,40 @@ See xref:configuration.adoc[Configuration] for that config shape.
 
 [.api-source]
 link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker.clj#L30-L36[source,window=_blank]
+
+'''
+
+[#route-metrics]
+== route-metrics
+
+
+
+
+[source,clojure]
+----
+(route-metrics server)
+----
+
+Return the request counters of each route of `server`, keyed by route id,
+or nil when `server` is stopping or stopped.
+
+[source,clojure]
+----
+{:app {:requests 12
+       :status {:1xx 0 :2xx 10 :3xx 0 :4xx 1 :5xx 0 :other 1}
+       :bytes-sent 5120
+       :req-body-bytes-received 0
+       :duration-ns 3456000}}
+----
+
+Busker counts a request when libh2o disposes it, with no call into the JVM.
+`:status` counts final statuses by class. `:other` counts statuses outside
+100 to 599 and requests that ended before a response head, for example
+when the client closed the connection. `:bytes-sent` counts response body
+bytes and `:req-body-bytes-received` request body bytes. `:duration-ns` is
+the sum of the times from request start to response end (or request disposal
+when a request ends before response completion), in microsecond steps. A
+reload that activates a new generation starts all counters from zero.
+
+[.api-source]
+link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker.clj#L38-L59[source,window=_blank]

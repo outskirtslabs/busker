@@ -6,6 +6,7 @@
   {:page "api/ol-busker.adoc",
    :vars
    {"reload!" "reload-BANG-",
+    "route-metrics" "route-metrics",
     "start!" "start-BANG-",
     "state" "state",
     "stop!" "stop-BANG-"}},

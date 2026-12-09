@@ -25,6 +25,7 @@
    [ol.busker.generation.tls :as tls]
    [ol.busker.listen :as listen]
    [ol.busker.native :as h2o]
+   [ol.busker.native.route-path :as route-path]
    [ol.busker.native.socket :as socket]
    [ol.busker.request :as request]
    [ol.busker.request-dispatch :as request-dispatch]
@@ -262,17 +263,25 @@
 
 (defn- register-routes
   "Registers the hostconfs and paths of the route table of `config`. Every
-  path handler passes its requests to the stubs of `request-callbacks`.
-  Returns the handler pointers and the hosts array of each entrypoint."
+  path handler passes its requests to the stubs of `request-callbacks`, and
+  every path counts its requests in the counters of its route. Returns the
+  handler pointers, the route counters and the hosts array of each
+  entrypoint."
   [arena config-ptr flat-config-ptr request-callbacks config]
-  (let [{:keys [hostconfs entrypoints]} (config/route-table config)
+  (let [{:keys [route-ids route-headers hostconfs entrypoints]} (config/route-table config)
+        header-commands (mapv #(route-path/create-header-commands arena %) route-headers)
+        route-metrics (route-path/create-route-metrics arena (count route-ids))
         hostconf-ptrs (mapv #(register-hostconf config-ptr %) hostconfs)
         fallback-host (h2o/config-fallback-host config-ptr)]
     {:handlers (into []
                      (for [[hostconf-ptr {:keys [paths]}] (map vector hostconf-ptrs hostconfs)
                            [path route-index] paths]
-                       (h2o/create-handler hostconf-ptr path route-index
-                                           request-callbacks flat-config-ptr)))
+                       (-> (route-path/register-route-path hostconf-ptr path
+                                                           (header-commands route-index)
+                                                           flat-config-ptr
+                                                           route-metrics route-index)
+                           (h2o/create-handler route-index request-callbacks))))
+     :route-metrics route-metrics
      :entrypoint-hosts (into {}
                              (map-indexed
                               (fn [index {:keys [id hosts fallback?]}]
@@ -302,11 +311,12 @@
                                 (request/request-callback-failed! ::request/request-callback-failed t)
                                 h2o/CLJ_HANDLER_OVERLOADED)))
             request-callbacks (h2o/create-request-callbacks on-request-cb request/on-request-cleanup arena)
-            {:keys [handlers entrypoint-hosts]}
+            {:keys [handlers route-metrics entrypoint-hosts]}
             (register-routes arena config-ptr flat-config-ptr request-callbacks config)]
         (assoc g
                ::g/config-ptr config-ptr
                ::g/entrypoint-hosts entrypoint-hosts
+               ::g/route-metrics route-metrics
                ::g/request-callbacks request-callbacks
                ::g/handlers handlers))
       (catch Throwable t

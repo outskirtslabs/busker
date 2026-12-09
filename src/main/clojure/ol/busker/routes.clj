@@ -20,7 +20,8 @@
     `\"*\"` as the default host whatever its port, so these hostconfs use the
     ports 65535, 65534 and so on."
   (:require
-   [clojure.string :as str])
+   [clojure.string :as str]
+   [ol.busker.route-headers :as route-headers])
   (:import
    [java.util Locale]))
 
@@ -30,7 +31,7 @@
   {:host "*" :path "/"})
 
 (def ^:private route-keys
-  #{:entrypoints :match :handler})
+  #{:entrypoints :match :handler :headers})
 
 (def ^:private match-keys
   #{:host :path})
@@ -91,7 +92,7 @@
         path))))
 
 (defn- route-shape-errors
-  [entrypoint-ids [route-id route]]
+  [entrypoint-ids compress? [route-id route]]
   (let [match (:match route)
         unsupported (when (map? route)
                       (sort (remove route-keys (keys route))))
@@ -159,6 +160,9 @@
                            "Route :entrypoints must be a non-empty set of entrypoint ids."
                            {:route route-id
                             :entrypoints (:entrypoints route)}))
+
+        (contains? route :headers)
+        (into (route-headers/errors route-id (:headers route) compress?))
 
         (set? (:entrypoints route))
         (into (keep (fn [entrypoint-id]
@@ -269,25 +273,30 @@
 
 (defn errors
   "Returns the validation errors of `dispatch` for the entrypoint ids
-  `entrypoint-ids` and the predicate `tls-entrypoint?` of an entrypoint id."
-  [entrypoint-ids tls-entrypoint? dispatch]
-  (if-not (map? dispatch)
-    [(route-error ::dispatch-not-map
-                  ":dispatch must be a map of route id to route."
-                  {:dispatch-type (some-> dispatch class .getName)})]
-    (let [shape-errors (into [] (mapcat (partial route-shape-errors entrypoint-ids)) dispatch)]
-      (if (seq shape-errors)
-        shape-errors
-        (let [bindings (bindings entrypoint-ids (sort (keys dispatch)) dispatch)]
-          (-> []
-              (into (duplicate-errors bindings))
-              (into (default-port-collision-errors bindings))
-              (into (shared-host-errors (placements entrypoint-ids tls-entrypoint? bindings)))))))))
+  `entrypoint-ids`, the predicate `tls-entrypoint?` of an entrypoint id, and
+  optional `compress?` flag."
+  ([entrypoint-ids tls-entrypoint? dispatch]
+   (errors entrypoint-ids tls-entrypoint? false dispatch))
+  ([entrypoint-ids tls-entrypoint? compress? dispatch]
+   (if-not (map? dispatch)
+     [(route-error ::dispatch-not-map
+                   ":dispatch must be a map of route id to route."
+                   {:dispatch-type (some-> dispatch class .getName)})]
+     (let [shape-errors (into [] (mapcat (partial route-shape-errors entrypoint-ids compress?)) dispatch)]
+       (if (seq shape-errors)
+         shape-errors
+         (let [bindings (bindings entrypoint-ids (sort (keys dispatch)) dispatch)]
+           (-> []
+               (into (duplicate-errors bindings))
+               (into (default-port-collision-errors bindings))
+               (into (shared-host-errors (placements entrypoint-ids tls-entrypoint? bindings))))))))))
 
 (defn compile-table
   "Compiles a valid `dispatch` into the data for native registration:
 
   - `:route-ids` - the route ids in route index order.
+  - `:route-headers` - the static header commands of each route, in route
+    index order, see [[ol.busker.route-headers/commands]].
   - `:hostconfs` - each hostconf to register, in order, as `{:host :port
     :strict? :paths}`. `:paths` lists `[normalized-path route-index]`.
   - `:entrypoints` - for each id of `entrypoint-ids`, in order, `{:id
@@ -307,6 +316,7 @@
         hostconf-index (zipmap (map first hostconfs) (range))
         by-entrypoint (group-by :entrypoint placements)]
     {:route-ids route-ids
+     :route-headers (mapv #(route-headers/commands (get-in dispatch [% :headers])) route-ids)
      :hostconfs (mapv (fn [[{:keys [name port kind]} table]]
                         {:host name
                          :port port

@@ -320,6 +320,25 @@
           (throw error))
         value))))
 
+(defn route-metrics
+  "Returns the request counters of each route of the active generation of
+  `server-handle`, keyed by route id, or nil when no generation is active."
+  [server-handle]
+  (loop [active (:active @(:busker/state server-handle))]
+    (when-let [instance (:instance active)]
+      (let [result (try
+                     (generation/route-metrics instance)
+                     (catch IllegalStateException e
+                       e))]
+        (if (instance? IllegalStateException result)
+          ;; A reload or stop retired the generation and freed its counters
+          ;; after this read found it active.
+          (let [now (:active @(:busker/state server-handle))]
+            (if (identical? active now)
+              (throw result)
+              (recur now)))
+          result)))))
+
 (defn state
   "Return pure data describing the current runtime state."
   [server-handle]

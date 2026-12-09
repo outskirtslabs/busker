@@ -42,6 +42,7 @@
    [ol.busker.native :as h2o]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.response-queue :as rq]
+   [ol.busker.route-metrics :as route-metrics]
    [ol.busker.tickets :as tickets]
    [ol.busker.worker-context :as worker-context]
    [ol.busker.worker-mailbox :as mailbox]
@@ -566,6 +567,13 @@
   `:kept` or `:stopped`."
   [generation]
   (gen/phase @(::progress_ generation)))
+
+(defn route-metrics
+  "Returns the request counters of each route of `generation`, keyed by
+  route id. Throws IllegalStateException after the generation has released
+  its memory."
+  [{::keys [config route-metrics]}]
+  (route-metrics/snapshot (:route-ids (config/route-table config)) route-metrics))
 
 (defn begin-stop!
   "Stops `generation` accepting new work, once. Returns `generation`."

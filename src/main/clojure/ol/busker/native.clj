@@ -408,10 +408,10 @@
   [:pointer] :int)
 
 (defcfn create-handler*
-  "Registers a path on a hostconf with an H2O handler for one route index and
-  its request and cleanup callbacks."
+  "Adds to a path an H2O handler for one route index and its request and
+  cleanup callbacks."
   "clj_h2o_create_handler"
-  [:pointer :pointer :uint32 :pointer :pointer :pointer] :pointer)
+  [:pointer :uint32 :pointer :pointer] :pointer)
 
 (defcfn handler-set-shutting-down
   "Update the handler shutting_down flag (1 means shutdown in progress)."
@@ -1001,24 +1001,19 @@
      (ffi/callback arena on-request-cleanup-cb [:long :pointer :long] :void)}))
 
 (defn create-handler
-  "Registers `path` on the hostconf at `hostconf-ptr` with an H2O handler that
-  passes each request to the stubs of `request-callbacks`, from
-  [[create-request-callbacks]], with `route-index` in its metadata. Returns
-  the handler pointer."
-  [hostconf-ptr path route-index request-callbacks flat-config-ptr]
-  {:pre [(some? hostconf-ptr) (not (ffi/null? hostconf-ptr))
-         (string? path)
-         (nat-int? route-index)
-         (some? flat-config-ptr) (not (ffi/null? flat-config-ptr))]}
-  (with-open [arena (ffi/confined-arena)]
-    (let [handler (create-handler* hostconf-ptr (ffi/string->ptr arena path) (int route-index)
-                                   (::on-request-cb-ptr request-callbacks)
-                                   (::on-request-cleanup-cb-ptr request-callbacks)
-                                   flat-config-ptr)]
-      (when (ffi/null? handler)
-        (throw (ex-info "Could not create the native handler of a route"
-                        {:path path :route-index route-index})))
-      handler)))
+  "Adds to the path at `pathconf-ptr` an H2O handler that passes each request
+  to the stubs of `request-callbacks`, from [[create-request-callbacks]],
+  with `route-index` in its metadata. Returns the handler pointer."
+  [pathconf-ptr route-index request-callbacks]
+  {:pre [(some? pathconf-ptr) (not (ffi/null? pathconf-ptr))
+         (nat-int? route-index)]}
+  (let [handler (create-handler* pathconf-ptr (int route-index)
+                                 (::on-request-cb-ptr request-callbacks)
+                                 (::on-request-cleanup-cb-ptr request-callbacks))]
+    (when (ffi/null? handler)
+      (throw (ex-info "Could not create the native handler of a route"
+                      {:route-index route-index})))
+    handler))
 (defn- force-overlay-request
   ^clojure.lang.IPersistentMap [^clojure.lang.Delay request_ overlay removed]
   (reduce dissoc (merge @request_ overlay) removed))

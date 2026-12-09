@@ -404,6 +404,7 @@
                                    (not missing-dispatch?))
                           (routes/errors (vec (keys entrypoints))
                                          #(map? (get-in entrypoints [% :tls]))
+                                         (boolean (:compress? config))
                                          dispatch))
         tls-errors
         (-> []

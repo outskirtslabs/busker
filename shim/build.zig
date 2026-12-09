@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).artifact("h2o-evloop");
     const test_step = b.step("test", "Test native callbacks and fixed-slot lifetime");
-    const native_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "fixed_retention", "socket_write_completion", "tls_cleanup", "tls_key_exchange" };
+    const native_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "fixed_retention", "route_path", "socket_write_completion", "tls_cleanup", "tls_key_exchange" };
     for (native_tests) |test_name| {
         const run_test = addNativeTest(b, test_h2o, optimize, test_name, false);
         test_step.dependOn(&run_test.step);
@@ -92,7 +92,7 @@ pub fn build(b: *std.Build) void {
     const tsan_step = b.step("test-tsan", "Run the native tests that use several threads under ThreadSanitizer (Linux x86-64)");
     const host = b.graph.host.result;
     if (host.os.tag == .linux and host.cpu.arch == .x86_64) {
-        const threaded_tests = [_][]const u8{ "quic_forwarding", "address_tokens" };
+        const threaded_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "route_path" };
         for (threaded_tests) |test_name| {
             const run_test = addNativeTest(b, test_h2o, optimize, test_name, true);
             run_test.setEnvironmentVariable("TSAN_OPTIONS", "halt_on_error=1");
@@ -215,10 +215,12 @@ fn buildShimForTarget(b: *std.Build, target_config: TargetConfig, optimize: std.
         break :blk flags.toOwnedSlice(b.allocator) catch unreachable;
     };
 
-    shim.root_module.addCSourceFile(.{
-        .file = b.path("../src/shim/shim.c"),
-        .flags = shim_cflags,
-    });
+    for ([_][]const u8{ "shim.c", "route_path.c" }) |source| {
+        shim.root_module.addCSourceFile(.{
+            .file = b.path(b.fmt("../src/shim/{s}", .{source})),
+            .flags = shim_cflags,
+        });
+    }
 
     shim.root_module.addIncludePath(b.path("../src/shim"));
 
