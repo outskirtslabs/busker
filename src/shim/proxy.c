@@ -14,11 +14,13 @@ _Static_assert(offsetof(clj_proxy_route_t, target_count) == 88,
                "FFM proxy route count offset");
 _Static_assert(offsetof(clj_proxy_route_t, tunnel) == 104,
                "FFM proxy route tunnel offset");
-_Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 16,
+_Static_assert(offsetof(clj_proxy_forward_t, host) == 16,
+               "FFM proxy forward host offset");
+_Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 32,
                "FFM proxy forward header offset");
-_Static_assert(offsetof(clj_proxy_forward_t, header_count) == 40,
+_Static_assert(offsetof(clj_proxy_forward_t, header_count) == 56,
                "FFM proxy forward count offset");
-_Static_assert(sizeof(clj_proxy_forward_t) == 48, "FFM proxy forward size");
+_Static_assert(sizeof(clj_proxy_forward_t) == 64, "FFM proxy forward size");
 
 typedef struct {
   h2o_headers_command_arg_t arg;
@@ -78,6 +80,42 @@ clj_proxy_url_status_t clj_proxy_target_url_check(const char *url) {
 
 clj_proxy_url_status_t clj_proxy_forward_url_check(const char *url) {
   return check_url(url, 1);
+}
+
+static int printable_ascii_without(const char *s, const char *excluded) {
+  for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+    if (*p <= 0x20 || *p >= 0x7f || strchr(excluded, *p) != NULL)
+      return 0;
+  }
+  return 1;
+}
+
+/* H2O puts the path on the request line of an upstream HTTP/1.1 request as
+   it is, as for a URL */
+clj_proxy_url_status_t clj_proxy_forward_path_check(const char *path) {
+  if (path == NULL || path[0] != '/' || !printable_ascii_without(path, "#"))
+    return CLJ_PROXY_URL_INVALID;
+  return CLJ_PROXY_URL_OK;
+}
+
+static int authority_valid(const char *host, size_t len) {
+  if (host == NULL || len == 0)
+    return 0;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char c = (unsigned char)host[i];
+    if (c <= 0x20 || c >= 0x7f || c == '/' || c == '?' || c == '#' ||
+        c == '@')
+      return 0;
+  }
+  h2o_iovec_t name;
+  uint16_t port;
+  return h2o_url_parse_hostport(host, len, &name, &port) == host + len;
+}
+
+clj_proxy_url_status_t clj_proxy_forward_host_check(const char *host) {
+  if (host == NULL || !authority_valid(host, strlen(host)))
+    return CLJ_PROXY_URL_INVALID;
+  return CLJ_PROXY_URL_OK;
 }
 
 SSL_CTX *clj_proxy_client_ssl_ctx_create(int verify_peer, const char *ca_file) {
@@ -171,14 +209,41 @@ static h2o_headers_command_t *init_headers(uint8_t *storage, uint32_t n,
   return cmds;
 }
 
+static int token_char(unsigned char c);
+
+static int canonical_header_name(const char *name) {
+  if (name == NULL || name[0] == '\0')
+    return 0;
+  for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; ++p) {
+    if ((*p >= 'A' && *p <= 'Z') || !token_char(*p))
+      return 0;
+  }
+  return 1;
+}
+
+/* host is the authority of the target. The other names are framing and
+   protocol headers that H2O writes itself. Local route forwards also disallow
+   expect because the shim decides 100-continue before applying header edits. */
+static int header_name_editable(const char *name, int allow_expect) {
+  if (!canonical_header_name(name))
+    return 0;
+  const h2o_token_t *token = h2o_lookup_token(name, strlen(name));
+  return token == NULL ||
+         (token != H2O_TOKEN_HOST &&
+          (allow_expect || token != H2O_TOKEN_EXPECT) &&
+          !h2o_headers_is_prohibited_name(token));
+}
+
 static int headers_valid(uint32_t n, const int32_t *cmds,
-                         const char *const *names, const char *const *values) {
+                         const char *const *names, const char *const *values,
+                         int allow_expect) {
   if (n == 0)
     return 1;
   if (cmds == NULL || names == NULL || values == NULL)
     return 0;
   for (uint32_t i = 0; i < n; ++i) {
     if (names[i] == NULL || names[i][0] == '\0' ||
+        !header_name_editable(names[i], allow_expect) ||
         cmds[i] <= H2O_HEADERS_CMD_NULL || cmds[i] > H2O_HEADERS_CMD_UNSET ||
         (cmds[i] != H2O_HEADERS_CMD_UNSET && values[i] == NULL))
       return 0;
@@ -210,7 +275,7 @@ static int route_valid(const clj_proxy_route_t *route, SSL_CTX *ssl_ctx) {
   if (route->header_count != 0 && route->headers_storage == NULL)
     return 0;
   return headers_valid(route->header_count, route->header_cmds,
-                       route->header_names, route->header_values);
+                       route->header_names, route->header_values, 1);
 }
 
 /* Returns the target of `url`, which clj_proxy_target_url_check accepts. */
@@ -332,13 +397,17 @@ static int method_valid(const char *method) {
 }
 
 int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
+                           const h2o_url_scheme_t *scheme,
+                           h2o_iovec_t authority,
                            const clj_proxy_forward_t *forward,
                            clj_proxy_forward_plan_t *plan) {
   if (pool == NULL || forward == NULL || plan == NULL ||
-      forward->url == NULL ||
+      (forward->url == NULL) == (forward->path == NULL) ||
+      (forward->url != NULL && forward->host != NULL) ||
       (forward->method != NULL && !method_valid(forward->method)) ||
       !headers_valid(forward->header_count, forward->header_cmds,
-                     forward->header_names, forward->header_values))
+                     forward->header_names, forward->header_values,
+                     forward->path == NULL))
     return -1;
   if (forward->method != NULL) {
     int downstream_head = h2o_memis(method.base, method.len, H2O_STRLIT("HEAD"));
@@ -347,6 +416,35 @@ int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
     if (downstream_head != upstream_head)
       return -1;
   }
+  h2o_iovec_t plan_method = forward->method != NULL
+                                ? h2o_strdup(pool, forward->method, SIZE_MAX)
+                                : method;
+  h2o_headers_command_t *cmds = forward->header_count != 0
+                                    ? copy_forward_headers(pool, forward)
+                                    : NULL;
+
+  if (forward->path != NULL) {
+    h2o_iovec_t effective_authority =
+        forward->host != NULL
+            ? h2o_iovec_init(forward->host, strlen(forward->host))
+            : authority;
+    if (scheme == NULL ||
+        clj_proxy_forward_path_check(forward->path) != CLJ_PROXY_URL_OK ||
+        !authority_valid(effective_authority.base, effective_authority.len))
+      return -1;
+    *plan = (clj_proxy_forward_plan_t){
+        .method = plan_method,
+        .scheme = scheme,
+        .authority = forward->host != NULL
+                         ? h2o_strdup(pool, forward->host, SIZE_MAX)
+                         : authority,
+        .path = h2o_strdup(pool, forward->path, SIZE_MAX),
+        .overrides = NULL,
+        .request_headers = cmds,
+    };
+    return 0;
+  }
+
   /* The parsed authority and path point into this copy */
   h2o_iovec_t url = h2o_strdup(pool, forward->url, SIZE_MAX);
   h2o_url_t parsed;
@@ -369,20 +467,96 @@ int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
       .use_proxy_protocol = 0,
       .proxy_preserve_host = 0,
       .forward_close_connection = 0,
-      .headers_cmds = forward->header_count != 0
-                          ? copy_forward_headers(pool, forward)
-                          : NULL,
+      .headers_cmds = cmds,
   };
   *plan = (clj_proxy_forward_plan_t){
-      .method = forward->method != NULL
-                    ? h2o_strdup(pool, forward->method, SIZE_MAX)
-                    : method,
+      .method = plan_method,
       .scheme = parsed.scheme,
       .authority = parsed.authority,
       .path = parsed.path,
       .overrides = overrides,
+      .request_headers = NULL,
   };
   return 0;
+}
+
+/* find_hostconf of lib/core/request.c in the pinned H2O, which is static.
+   H2O's loop reads hostconfs[0] before it checks for the end, so an empty
+   array finds nothing here. */
+static h2o_hostconf_t *find_hostconf(h2o_mem_pool_t *pool,
+                                     h2o_hostconf_t **hostconfs,
+                                     h2o_iovec_t authority,
+                                     uint16_t default_port) {
+  h2o_iovec_t hostname;
+  uint16_t port;
+  if (hostconfs == NULL || *hostconfs == NULL ||
+      !authority_valid(authority.base, authority.len) ||
+      h2o_url_parse_hostport(authority.base, authority.len, &hostname,
+                             &port) != authority.base + authority.len)
+    return NULL;
+  if (port == 65535)
+    port = default_port;
+  char *hostname_lc = h2o_mem_alloc_pool(pool, char, hostname.len);
+  h2o_strcopytolower(hostname_lc, hostname.base, hostname.len);
+  for (; *hostconfs != NULL; ++hostconfs) {
+    h2o_hostconf_t *hostconf = *hostconfs;
+    if (hostconf->authority.port != port &&
+        !(hostconf->authority.port == 65535 && port == default_port))
+      continue;
+    if (hostconf->authority.host.base[0] == '*') {
+      size_t cmplen = hostconf->authority.host.len - 1;
+      if (cmplen < hostname.len &&
+          memcmp(hostconf->authority.host.base + 1,
+                 hostname_lc + hostname.len - cmplen, cmplen) == 0)
+        return hostconf;
+    } else if (h2o_memis(hostconf->authority.host.base,
+                         hostconf->authority.host.len, hostname_lc,
+                         hostname.len)) {
+      return hostconf;
+    }
+  }
+  return NULL;
+}
+
+/* The path match of setup_pathconf in lib/core/request.c. Without a match H2O
+   uses the hostconf's fallback_path, which answers 404. */
+static h2o_pathconf_t *find_path(h2o_mem_pool_t *pool,
+                                 const h2o_hostconf_t *hostconf,
+                                 h2o_iovec_t path) {
+  size_t query_at;
+  size_t *norm_indexes;
+  int has_null_char;
+  h2o_iovec_t normalized = h2o_url_normalize_path(
+      pool, path.base, path.len, &query_at, &norm_indexes, &has_null_char);
+  for (size_t i = 0; i != hostconf->paths.size; ++i) {
+    h2o_pathconf_t *candidate = hostconf->paths.entries[i];
+    if (normalized.len >= candidate->path.len &&
+        memcmp(normalized.base, candidate->path.base, candidate->path.len) ==
+            0 &&
+        (candidate->path.base[candidate->path.len - 1] == '/' ||
+         normalized.len == candidate->path.len ||
+         normalized.base[candidate->path.len] == '/'))
+      return candidate;
+  }
+  return NULL;
+}
+
+h2o_pathconf_t *clj_proxy_forward_local_path(h2o_mem_pool_t *pool,
+                                             h2o_hostconf_t **global_hosts,
+                                             h2o_hostconf_t **entrypoint_hosts,
+                                             const clj_proxy_forward_plan_t *plan) {
+  if (pool == NULL || plan == NULL || plan->overrides != NULL ||
+      plan->scheme == NULL || entrypoint_hosts == NULL)
+    return NULL;
+  h2o_hostconf_t *hostconf = find_hostconf(pool, global_hosts, plan->authority,
+                                           plan->scheme->default_port);
+  if (hostconf == NULL)
+    return NULL;
+  for (h2o_hostconf_t **p = entrypoint_hosts; *p != NULL; ++p) {
+    if (*p == hostconf)
+      return find_path(pool, hostconf, plan->path);
+  }
+  return NULL;
 }
 
 /* Completes H2O's forward-declared struct st_h2o_multithread_queue_t from

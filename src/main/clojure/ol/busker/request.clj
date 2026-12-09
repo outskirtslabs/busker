@@ -135,15 +135,36 @@
   (when-not (zero? (h2o/start-body-read (:req-ctx-ptr req)))
     ((:fail! (:write-req req)) (IOException. "Request body discarded"))))
 
+(defn- request-entrypoint
+  "Returns the entrypoint id for the shim's entrypoint `index`, or nil when the
+  index names no entrypoint of `config`."
+  [config index]
+  (let [ids (cfg/entrypoint-ids config)]
+    (when (and (int? index) (< -1 (long index) (count ids)))
+      (nth ids index))))
+
 (defn forward!
-  "Hands `req` to H2O's proxy for the compiled `forward` on its event-loop
-  worker. Request cleanup runs first and retires `req`. Logs an error when
-  the shim answers 500 instead."
+  "Hands `req` to H2O for the compiled `forward` on its event-loop worker:
+  to its proxy for a `:url`, or to a route of the accepting entrypoint for a
+  `:path`. Request cleanup runs first and retires `req`. Logs an error when
+  the shim answers 500 or 502 instead."
   [req forward]
   (let [plan (if (map? forward) forward (proxy-config/forward->map forward))]
-    (when (= :rejected (native-proxy/forward! (:req-ctx-ptr req) plan))
+    (case (native-proxy/forward! (:req-ctx-ptr req) plan)
+      :rejected
       (trove/log! {:level :error :id ::forward-rejected
-                   :msg "proxy/forward found a response or a body read on the worker, and answered 500"}))))
+                   :msg "proxy/forward found a response or a body read on the worker, and answered 500"})
+
+      :not-local
+      (trove/log! {:level :error :id ::forward-not-local
+                   :msg "proxy/forward :path and :host select no route of the accepting entrypoint, so Busker answered 500"
+                   :data {:entrypoint (request-entrypoint (:config req) (:entrypoint (:req-ctx req)))}})
+
+      :loop
+      (trove/log! {:level :error :id ::forward-loop
+                   :msg "proxy/forward reached the limit of internal forwards of a request, so Busker answered 502"})
+
+      nil)))
 
 (defn run-handler
   "Run the handler given the ring request map. Must return a ring response map."
@@ -163,14 +184,6 @@
       {:status 404
        :headers {"content-type" "text/plain; charset=utf-8"}
        :body "Page Not Found"}))
-
-(defn- request-entrypoint
-  "Returns the entrypoint id for the shim's entrypoint `index`, or nil when the
-  index names no entrypoint of `config`."
-  [config index]
-  (let [ids (cfg/entrypoint-ids config)]
-    (when (and (int? index) (< -1 (long index) (count ids)))
-      (nth ids index))))
 
 (defn request-callback-failed!
   "Counts a failure of the request or cleanup callback in the current worker's

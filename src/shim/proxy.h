@@ -5,7 +5,8 @@
 #include <stdint.h>
 
 /* Static reverse proxy routes on stock lib/handler/proxy.c. Busker registers
- * them before h2o_context_init, and requests on them make no JVM upcall. */
+ * them before h2o_context_init, and requests on them make no JVM upcall.
+ * Also the plans of ol.busker.proxy/forward for h2o_reprocess_request. */
 
 typedef enum {
   CLJ_PROXY_URL_OK = 0,
@@ -58,13 +59,29 @@ clj_proxy_url_status_t clj_proxy_target_url_check(const char *url);
  * clj_proxy_target_url_check accepts, which can also have a query. */
 clj_proxy_url_status_t clj_proxy_forward_url_check(const char *url);
 
-/* A request that a Ring handler forwards to an external URL. Strings end with
- * NUL. `method` NULL keeps the method of the request. Header command `i` is
- * the H2O_HEADERS_CMD_* value in `header_cmds[i]`, the lowercase name in
- * `header_names[i]` and the value in `header_values[i]`, which is NULL for
- * H2O_HEADERS_CMD_UNSET. */
+/* Returns whether clj_proxy_forward_plan accepts `path` for a forward to a
+ * route: printable ASCII that starts with "/" and has no "#". It can have a
+ * query. */
+clj_proxy_url_status_t clj_proxy_forward_path_check(const char *path);
+
+/* Returns whether clj_proxy_forward_plan accepts `host` for a forward to a
+ * route: printable ASCII without "/", "?", "#" or "@" that
+ * h2o_url_parse_hostport reads whole, a host with an optional port below
+ * 65535. */
+clj_proxy_url_status_t clj_proxy_forward_host_check(const char *host);
+
+/* A request that a Ring handler forwards. Exactly one of `url` and `path` is
+ * set. With `url`, lib/core/proxy.c sends the request to that URL. With
+ * `path`, H2O processes the request again for that path and query, at the
+ * authority `host`, or at the authority of the request when `host` is NULL.
+ * Strings end with NUL. `method` NULL keeps the method of the request. Header
+ * command `i` is the H2O_HEADERS_CMD_* value in `header_cmds[i]`, the
+ * lowercase name in `header_names[i]` and the value in `header_values[i]`,
+ * which is NULL for H2O_HEADERS_CMD_UNSET. */
 typedef struct {
   const char *url;
+  const char *path;
+  const char *host;
   const char *method;
   const int32_t *header_cmds;
   const char *const *header_names;
@@ -72,53 +89,44 @@ typedef struct {
   uint32_t header_count;
 } clj_proxy_forward_t;
 
-/* The arguments of h2o_reprocess_request for a forward. */
+/* The arguments of h2o_reprocess_request for a forward. A forward to a URL
+ * has `overrides`, which carry its header commands. A forward to a route has
+ * NULL `overrides`, and its header commands are in `request_headers`, ended by
+ * H2O_HEADERS_CMD_NULL, or NULL without commands. They edit req->headers,
+ * which the route then gets as the request headers. */
 typedef struct {
   h2o_iovec_t method;
   const h2o_url_scheme_t *scheme;
   h2o_iovec_t authority;
   h2o_iovec_t path;
   h2o_req_overrides_t *overrides;
+  h2o_headers_command_t *request_headers;
 } clj_proxy_forward_plan_t;
 
-/* Fills `plan` for `forward`, with `method` when forward->method is NULL.
- * Copies the URL, the method and the header commands into `pool`, because
- * lib/core/proxy.c reads them until the request is disposed. Returns 0, or -1
- * when clj_proxy_forward_url_check rejects the URL or a command is invalid. */
+/* Fills `plan` for `forward` of a request with `method`, `scheme` and
+ * `authority`. A forward to a route keeps `scheme`, and keeps `method` and
+ * `authority` unless `forward` sets them. Copies the strings and the header
+ * commands into `pool`, because H2O reads them until the request is disposed.
+ * Returns 0, or -1 when the target, the method or a command is invalid. A
+ * command must not name host, or a header that h2o_headers_is_prohibited_name
+ * rejects. */
 int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
+                           const h2o_url_scheme_t *scheme,
+                           h2o_iovec_t authority,
                            const clj_proxy_forward_t *forward,
                            clj_proxy_forward_plan_t *plan);
 
-/* Returns a new client SSL_CTX for upstream TLS, or NULL. With `verify_peer`
- * it verifies the peer certificate and name against the PEM bundle at
- * `ca_file`, or against the default trust store when `ca_file` is NULL.
- * Socket pools hold references via h2o_socketpool_set_ssl_ctx.
- * The caller releases its reference with clj_proxy_client_ssl_ctx_release
- * after it attaches the context. */
-SSL_CTX *clj_proxy_client_ssl_ctx_create(int verify_peer, const char *ca_file);
-
-void clj_proxy_client_ssl_ctx_release(SSL_CTX *ssl_ctx);
-
-/* Applies the proxy defaults to `conf` and its global socket pool, which
- * uses `ssl_ctx` for https origins. Call it before h2o_context_init. Upstream
- * connections use HTTP/1.1 only. */
-void clj_proxy_configure_global(h2o_globalconf_t *conf,
-                                const clj_proxy_timeouts_t *timeouts,
-                                SSL_CTX *ssl_ctx);
-
-size_t clj_proxy_headers_size(uint32_t header_count);
-
-/* Attaches a reverse proxy handler for `route` to `pathconf`. A pool with
- * an https target uses `ssl_ctx`. Returns 0, or -1 when an argument is
- * invalid. */
-int clj_proxy_register(h2o_pathconf_t *pathconf,
-                       const clj_proxy_route_t *route, SSL_CTX *ssl_ctx);
-
-/* Runs the loop of `ctx` until every DNS reply queued for it is freed, then
- * calls h2o_context_dispose. Call it while no other thread runs that loop,
- * after every connection of `ctx` closed, so that every lookup is cancelled.
- * Returns 0 on success, or -1 if queued replies could not be drained (leaving
- * `ctx` undisposed and its queue free of temporary references). */
-int clj_proxy_context_dispose(h2o_context_t *ctx);
+/* Returns the path that h2o_reprocess_request with the route `plan` and no
+ * overrides selects, when it is a path of a hostconf of `entrypoint_hosts`,
+ * else NULL. h2o_reprocess_request takes the first hostconf of `global_hosts`,
+ * which is globalconf->hosts, that matches the authority, as find_hostconf of
+ * lib/core/request.c does, and gives the request to lib/core/proxy.c when
+ * none matches. `entrypoint_hosts` is the hosts array of the accepting
+ * entrypoint, req->conn->hosts. globalconf->fallback_host and the
+ * fallback_path of a hostconf never count. Allocates from `pool`. */
+h2o_pathconf_t *clj_proxy_forward_local_path(h2o_mem_pool_t *pool,
+                                             h2o_hostconf_t **global_hosts,
+                                             h2o_hostconf_t **entrypoint_hosts,
+                                             const clj_proxy_forward_plan_t *plan);
 
 #endif /* CLJ_H2O_PROXY_H */

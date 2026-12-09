@@ -12,7 +12,7 @@
 
   It also validates and compiles the options of `ol.busker.proxy/forward`
   into a [[Forward]], which the response of a Ring handler hands to stock
-  `lib/core/proxy.c`."
+  `lib/core/proxy.c` or to a route of the accepting entrypoint."
   (:require
    [clojure.java.io :as io]
    [clojure.string :as str]
@@ -32,6 +32,16 @@
 (def ^:private route-keys
   (into default-keys #{:targets :balancer :preserve-host? :tunnel? :request-headers}))
 
+(def ^:private prohibited-header-names
+  "Names that `h2o_headers_is_prohibited_name` rejects, and `host`, which is
+  the authority of the target unless `:preserve-host?` keeps it."
+  #{"connection" "content-length" "transfer-encoding" "date" "server" "host"})
+
+(def ^:private local-forward-prohibited-header-names
+  "Local route forwards also disallow `expect`, because the shim settles
+  `100-continue` before applying header edits."
+  (conj prohibited-header-names "expect"))
+
 (def ^:private header-rules
   "The upstream request header edits of a `:proxy` route and of
   `proxy/forward`. `:commands` lists the commands in the order H2O runs
@@ -39,16 +49,21 @@
   {:request-headers {:label ":request-headers"
                      :commands [:unset :set :add :merge]
                      :invalid ::request-headers-invalid
-                     :prohibited ::request-header-prohibited}
+                     :prohibited ::request-header-prohibited
+                     :prohibited-names prohibited-header-names
+                     :prohibited-text "connection, content-length, transfer-encoding, date, server or host"}
    :forward {:label ":headers"
              :commands [:unset :set :append]
              :invalid ::forward-headers-invalid
-             :prohibited ::forward-header-prohibited}})
-
-(def ^:private prohibited-header-names
-  "Names that `h2o_headers_is_prohibited_name` rejects, and `host`, which is
-  the authority of the target unless `:preserve-host?` keeps it."
-  #{"connection" "content-length" "transfer-encoding" "date" "server" "host"})
+             :prohibited ::forward-header-prohibited
+             :prohibited-names prohibited-header-names
+             :prohibited-text "connection, content-length, transfer-encoding, date, server or host"}
+   :forward-local {:label ":headers"
+                   :commands [:unset :set :append]
+                   :invalid ::forward-headers-invalid
+                   :prohibited ::forward-header-prohibited
+                   :prohibited-names local-forward-prohibited-header-names
+                   :prohibited-text "connection, content-length, transfer-encoding, date, server, host or expect"}})
 
 (def ^:private max-target-weight
   "H2O_SOCKETPOOL_TARGET_MAX_WEIGHT"
@@ -108,7 +123,7 @@
   "Returns the errors of the header edits `headers` under `rule` of
   [[header-rules]]. The errors name headers but not values, which can be
   secrets."
-  [where {:keys [label commands invalid prohibited]} headers]
+  [where {:keys [label commands invalid prohibited prohibited-names prohibited-text]} headers]
   (let [shape-errors
         (if-not (and (map? headers) (every? (set commands) (keys headers)))
           [(proxy-error invalid
@@ -129,9 +144,9 @@
       shape-errors
       (for [[command edits] headers
             header-name (if (= :unset command) edits (keys edits))
-            :when (contains? prohibited-header-names (lower-case header-name))]
+            :when (contains? prohibited-names (lower-case header-name))]
         (proxy-error prohibited
-                     (str "Proxy " label " must not change connection, content-length, transfer-encoding, date, server or host.")
+                     (str "Proxy " label " must not change " prohibited-text ".")
                      (assoc where :command command :header header-name))))))
 
 (defn- compile-headers
@@ -279,17 +294,19 @@
 
 ;;; proxy/forward
 
-(deftype Forward [^String url ^String method headers])
+(deftype Forward [^String url ^String path ^String host ^String method headers])
 
 (defn forward->map
-  "Returns `{:url :method :headers}` for a compiled [[Forward]]."
+  "Returns `{:url :path :host :method :headers}` for a compiled [[Forward]]."
   [^Forward forward]
   {:url (.-url forward)
+   :path (.-path forward)
+   :host (.-host forward)
    :method (.-method forward)
    :headers (.-headers forward)})
 
 (def ^:private forward-keys
-  #{:url :method :headers})
+  #{:url :path :host :method :headers})
 
 (defn- method-name
   "Returns the request method of the `:method` option `method`, a keyword in
@@ -300,40 +317,74 @@
             (string? method) method)]
     (when (token? s) s)))
 
-(defn- forward-url-status
-  [url]
-  (when (string? url)
-    ;; A C string ends at NUL, so H2O would see only the part before it.
-    (if (str/includes? url "\u0000")
+(defn- native-status
+  "Returns the status of the native check `check` for the string `s`, or
+  `:invalid` for a string with NUL, because a C string ends at NUL and the
+  check would see only the part before it."
+  [check s]
+  (when (string? s)
+    (if (str/includes? s "\u0000")
       :invalid
-      (native-proxy/forward-url-status url))))
+      (check s))))
+
+(defn- forward-target-errors
+  "Returns the errors of `:url`, `:path` and `:host`. A forward goes to a
+  `:url`, or to the route of the accepting entrypoint at `:path` and `:host`."
+  [{:keys [url path host]}]
+  (cond
+    (= (some? url) (some? path))
+    [(proxy-error ::forward-target-invalid
+                  "proxy/forward needs either :url or :path."
+                  {:keys (vec (filter some? [(when url :url) (when path :path)]))})]
+
+    (some? url)
+    (concat
+     (let [status (native-status native-proxy/forward-url-status url)]
+       (when-not (= :ok status)
+         [(proxy-error ::forward-url-invalid
+                       "proxy/forward :url must be an absolute http or https URL that H2O parses, of printable ASCII and without a fragment."
+                       {:url-status status})]))
+     (when (some? host)
+       [(proxy-error ::forward-target-invalid
+                     "proxy/forward :host goes with :path, not with :url, whose authority is the host."
+                     {:keys [:url :host]})]))
+
+    :else
+    (concat
+     (when-not (= :ok (native-status native-proxy/forward-path-status path))
+       [(proxy-error ::forward-path-invalid
+                     "proxy/forward :path must start with / and be printable ASCII without a fragment."
+                     {})])
+     (when (and (some? host) (not= :ok (native-status native-proxy/forward-host-status host)))
+       [(proxy-error ::forward-host-invalid
+                     "proxy/forward :host must be a host with an optional port, of printable ASCII."
+                     {})]))))
 
 (defn- forward-errors
   "Returns the errors of the `proxy/forward` options `opts`. The errors leave
-  out the URL and header values, which can hold secrets."
+  out the URL, path, host and header values, which can hold secrets."
   [opts]
   (if-not (map? opts)
-    [(proxy-error ::forward-invalid "proxy/forward takes a map of :url, :method and :headers." {})]
+    [(proxy-error ::forward-invalid "proxy/forward takes a map of :url or :path and :host, :method and :headers." {})]
     (concat
      (for [k (sort-by str (remove forward-keys (keys opts)))]
        (proxy-error ::forward-option-unsupported
                     (str "proxy/forward option " k " is not supported.")
                     {:key k}))
-     (let [status (forward-url-status (:url opts))]
-       (when-not (= :ok status)
-         [(proxy-error ::forward-url-invalid
-                       "proxy/forward :url must be an absolute http or https URL that H2O parses, of printable ASCII and without a fragment."
-                       {:url-status status})]))
+     (forward-target-errors opts)
      (when (and (some? (:method opts)) (nil? (method-name (:method opts))))
        [(proxy-error ::forward-method-invalid
                      "proxy/forward :method must be a keyword or a method name."
                      {:method (:method opts)})])
      (when (some? (:headers opts))
-       (header-errors {} (:forward header-rules) (:headers opts))))))
+       (header-errors {}
+                      ((if (some? (:path opts)) :forward-local :forward) header-rules)
+                      (:headers opts))))))
 
 (defn compile-forward
   "Returns the [[Forward]] of the `ol.busker.proxy/forward` options `opts`:
-  the `:url`, the `:method` as a string or nil to keep the method of the
+  the `:url`, or the `:path` and the `:host` or nil to keep the authority of
+  the request, the `:method` as a string or nil to keep the method of the
   request, and the `:headers` edits as `[command lowercase-name value]` in
   the order H2O runs them. Throws `ex-info` with the `:errors` of invalid
   options."
@@ -343,5 +394,7 @@
       (throw (ex-info (str "Invalid proxy/forward options: " (str/join " " (map :msg errors)))
                       {:errors errors})))
     (->Forward (:url opts)
+               (:path opts)
+               (:host opts)
                (some-> (:method opts) method-name)
                (compile-headers (:forward header-rules) (:headers opts)))))

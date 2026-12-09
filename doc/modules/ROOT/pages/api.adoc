@@ -16,6 +16,6 @@ This release publishes 4 namespaces.
 | Public response-body and response-emitter protocols for Ring applications.
 
 | xref:api/ol-busker-proxy.adoc[`ol.busker.proxy`]
-| Forwards a request from a Ring handler to another HTTP server.
+| Forwards a request from a Ring handler to another HTTP server or to another route.
 
 |===

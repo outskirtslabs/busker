@@ -340,7 +340,7 @@ The event is a map with these keys:
   sent it, including any query string.
 - `:uri` - The request target (`req->path`) that the route served, including
   any query string. It differs from `:original-uri` when libh2o processed the
-  request again with another path or query, such as the URL of a
+  request again with another path or query, such as the URL or path of a
   `proxy/forward`.
 - `:protocol` - `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`.
 - `:bytes-sent` - The body bytes of the response, without headers.

@@ -1404,9 +1404,16 @@ int clj_h2o_cancel_request(clj_req_ctx_t *ctx) {
 /* The JVM closed the response emitter before it sent the forward, so only the
    shim can answer a request that cannot be forwarded. Busker never installed
    write_req.cb on an unread upload, and cleanup_request does not change
-   write_req or proceed_req, so lib/core/proxy.c takes the upload over in
-   on_connect as when it is the first handler. Request cleanup runs before
-   h2o_reprocess_request, so pool disposal finds it done. */
+   write_req or proceed_req, so lib/core/proxy.c or the handler of the route
+   takes the upload over as when it is the first handler. Request cleanup runs
+   before h2o_reprocess_request, so pool disposal finds it done.
+
+   Without overrides, h2o_reprocess_request looks the authority up in
+   globalconf->hosts, which has the hosts of every entrypoint, and gives a
+   request with no match to lib/core/proxy.c. So a forward to a route goes on
+   only when that lookup selects a route of the accepting entrypoint. The shim
+   also answers the 502 of the reprocess limit itself, as h2o_send_error_502
+   would leave an unread HTTP/1.1 upload waiting for proceed_req. */
 int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
                           const clj_proxy_forward_t *forward) {
   if (ctx == NULL || ctx->cleanup)
@@ -1417,13 +1424,59 @@ int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
       !ctx->response_started && req->_generator == NULL &&
       ctx->fixed_slot == NULL && ctx->body_state == CLJ_BODY_UNREAD &&
       !req->res_is_delegated &&
-      clj_proxy_forward_plan(&req->pool, req->method, forward, &plan) == 0;
+      clj_proxy_forward_plan(&req->pool, req->method, req->scheme,
+                             req->authority, forward, &plan) == 0;
   if (!forwardable) {
     send_error_and_close(ctx, 500, "Internal Server Error",
                          "request forward failed");
     return CLJ_FORWARD_REJECTED;
   }
+  h2o_pathconf_t *route_path = NULL;
+  if (plan.overrides == NULL) {
+    if (clj_request_entrypoint(req) != CLJ_ENTRYPOINT_UNKNOWN)
+      route_path = clj_proxy_forward_local_path(
+          &req->pool, req->conn->ctx->globalconf->hosts, req->conn->hosts,
+          &plan);
+    if (route_path == NULL || !clj_h2o_is_dispatch_path(route_path)) {
+      send_error_and_close(ctx, 500, "Internal Server Error",
+                           "request forward target is not a local route");
+      return CLJ_FORWARD_NOT_LOCAL;
+    }
+  }
+  /* A static :proxy destination runs h2o_reprocess_request again inside
+     lib/handler/proxy.c, so it needs two reprocess slots rather than one. */
+  bool dest_is_ring_handler =
+      route_path != NULL && route_path->handlers.size != 0 &&
+      route_path->handlers.entries[0]->on_req == request_handler;
+  size_t required_reprocesses =
+      (route_path != NULL && !dest_is_ring_handler) ? 2 : 1;
+  if (req->remaining_reprocesses < required_reprocesses) {
+    send_error_and_close(ctx, 502, "Gateway Error",
+                         "too many internal reprocesses");
+    return CLJ_FORWARD_LOOP;
+  }
+  /* The protocol saw a Busker handler first, which handles Expect, so it kept
+     the expect header and sent no 100 Continue. A route whose first handler
+     does not handle Expect, such as a :proxy route, gets the request as the
+     protocol gives it a request to that route: after 100 Continue and
+     without the header. */
+  if (route_path != NULL && expects_continue(req) &&
+      !(route_path->handlers.size != 0 &&
+        route_path->handlers.entries[0]->handles_expect)) {
+    if (!ctx->continue_sent) {
+      ctx->continue_sent = 1;
+      send_informational_response(ctx, 100, NULL, 0);
+    }
+    ssize_t i;
+    while ((i = h2o_find_header(&req->headers, H2O_TOKEN_EXPECT, -1)) != -1)
+      h2o_delete_header(&req->headers, i);
+  }
   cleanup_request(ctx);
+  if (plan.request_headers != NULL) {
+    for (h2o_headers_command_t *cmd = plan.request_headers;
+         cmd->cmd != H2O_HEADERS_CMD_NULL; ++cmd)
+      h2o_rewrite_headers(&req->pool, &req->headers, cmd);
+  }
   h2o_reprocess_request(req, plan.method, plan.scheme, plan.authority,
                         plan.path, plan.overrides, 0);
   return CLJ_FORWARD_OK;

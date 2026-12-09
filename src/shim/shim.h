@@ -381,13 +381,20 @@ typedef enum {
   CLJ_FORWARD_GONE = 1,
   /* A response, a body read or the arguments prevent the forward. The shim
      answered 500 and closes the connection. */
-  CLJ_FORWARD_REJECTED = 2
+  CLJ_FORWARD_REJECTED = 2,
+  /* The path and host of a forward to a route select no route of the
+     accepting entrypoint. The shim answered 500 and closes the connection. */
+  CLJ_FORWARD_NOT_LOCAL = 3,
+  /* The request was processed globalconf->max_reprocesses times. The shim
+     answered 502 and closes the connection. */
+  CLJ_FORWARD_LOOP = 4
 } clj_forward_status_t;
 
-/* Hands the request to lib/core/proxy.c for `forward` with
-   h2o_reprocess_request, after request cleanup. Call it on the worker loop,
-   only when no response has started and the handler did not read the body.
-   Returns a clj_forward_status_t. */
+/* Hands the request to H2O for `forward` with h2o_reprocess_request, after
+   request cleanup: to lib/core/proxy.c for a URL, or to a route of the
+   accepting entrypoint for a path. Call it on the worker loop, only when no
+   response has started and the handler did not read the body. Returns a
+   clj_forward_status_t. */
 int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
                           const clj_proxy_forward_t *forward);
 
@@ -800,6 +807,13 @@ clj_route_logger_t *clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
                                                   clj_route_metrics_t *metrics,
                                                   uint32_t route_index,
                                                   clj_route_log_cb on_log);
+
+/* Returns 1 when `pathconf` is a compiled :dispatch route path rather than an
+   internal non-dispatch path such as an ACME HTTP-01 challenge handler. Only
+   compiled :dispatch paths register a route logger on pathconf->_loggers. */
+static inline int clj_h2o_is_dispatch_path(const h2o_pathconf_t *pathconf) {
+  return pathconf != NULL && pathconf->_loggers.size != 0;
+}
 
 size_t clj_route_metrics_size(void);
 

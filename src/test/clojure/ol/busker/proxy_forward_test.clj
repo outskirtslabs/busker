@@ -58,16 +58,18 @@
           "Forward values are non-associative so middleware cannot mutate validated fields")
       (is (thrown? ClassCastException (assoc compiled :method "BAD")))
       (is (= {:url "http://127.0.0.1:9000/v2/items?a=1"
+              :path nil
+              :host nil
               :method "PUT"
               :headers [[:unset "authorization" nil]
                         [:set "x-a" "1"]
                         [:set "x-b" "2\t3"]
                         [:append "x-trace" "b"]]}
              (proxy-config/forward->map compiled))))
-    (is (= {:url "https://[unix:/run/app.sock]/" :method "PROPFIND" :headers []}
+    (is (= {:url "https://[unix:/run/app.sock]/" :path nil :host nil :method "PROPFIND" :headers []}
            (proxy-config/forward->map
             (proxy/forward {:url "https://[unix:/run/app.sock]/" :method "PROPFIND"}))))
-    (is (= {:url "http://[unix:/tmp/café.sock]/v1" :method nil :headers []}
+    (is (= {:url "http://[unix:/tmp/café.sock]/v1" :path nil :host nil :method nil :headers []}
            (proxy-config/forward->map
             (proxy/forward {:url "http://[unix:/tmp/café.sock]/v1"})))
         "UTF-8 Unix socket filenames are valid")
@@ -75,9 +77,70 @@
                         (proxy/forward {:url "http://example.com" :method nil :headers nil}))))
         "nil options keep the method and the headers of the request"))
 
+  (testing "compiles the path and host of a forward to a route"
+    (is (= {:url nil
+            :path "/internal/v2/items?a=1&b=%20"
+            :host "API.example:8080"
+            :method "POST"
+            :headers [[:set "x-user" "7"]]}
+           (proxy-config/forward->map
+            (proxy/forward {:path "/internal/v2/items?a=1&b=%20"
+                            :host "API.example:8080"
+                            :method :post
+                            :headers {:set {"X-User" "7"}}}))))
+    (is (= {:url nil :path "/" :host nil :method nil :headers []}
+           (proxy-config/forward->map (proxy/forward {:path "/" :host nil :url nil})))
+        "a nil :host keeps the authority of the request")
+    (are [host] (= #{} (forward-error-ids {:path "/" :host host}))
+      "127.0.0.1:1"
+      "[::1]:8443"
+      "[::1]"))
+
+  (testing "needs exactly one of :url and :path, and :host only with :path"
+    (are [opts] (= #{::proxy-config/forward-target-invalid} (forward-error-ids opts))
+      {}
+      {:method :get}
+      {:url "http://127.0.0.1/" :path "/x"}
+      {:url "http://127.0.0.1/" :host "api.example"}
+      {:host "api.example"}))
+
+  (testing "rejects an invalid path"
+    (are [path] (= #{::proxy-config/forward-path-invalid} (forward-error-ids {:path path}))
+      ""
+      "internal"
+      "http://127.0.0.1/"
+      "/a#frag"
+      "/a b"
+      "/a\r\nb"
+      "/api\u0000/private"
+      "/café"
+      1))
+
+  (testing "rejects an invalid host"
+    (are [host] (= #{::proxy-config/forward-host-invalid} (forward-error-ids {:path "/" :host host}))
+      ""
+      ":80"
+      "api.example:65535"
+      "api.example:http"
+      "api.example/x"
+      "api.example?x"
+      "user@api.example"
+      "api example"
+      "api\r\nx"
+      "api\u0000.example"
+      "café.example"
+      :api))
+
+  (testing "applies the method and header rules of a forward to a URL"
+    (is (= #{::proxy-config/forward-header-prohibited}
+           (forward-error-ids {:path "/" :headers {:set {"Host" "evil.example"}}})))
+    (is (= #{::proxy-config/forward-header-prohibited}
+           (forward-error-ids {:path "/" :headers {:unset ["Content-Length"]}})))
+    (is (= #{::proxy-config/forward-method-invalid}
+           (forward-error-ids {:path "/" :method "GE T"}))))
+
   (testing "rejects an invalid URL"
     (are [url] (= #{::proxy-config/forward-url-invalid} (forward-error-ids {:url url}))
-      nil
       ""
       "/v2/items"
       "ftp://example.com/"
@@ -120,11 +183,15 @@
   (testing "rejects other shapes"
     (is (= #{::proxy-config/forward-invalid} (forward-error-ids "http://127.0.0.1/")))
     (is (= #{::proxy-config/forward-option-unsupported}
-           (forward-error-ids {:url "http://127.0.0.1/" :path "/x"}))))
+           (forward-error-ids {:url "http://127.0.0.1/" :query "x"}))))
 
   (testing "errors leave out the URL and header values"
     (let [data (try (proxy/forward {:url "http://127.0.0.1/?token=secret#x"
                                     :headers {:set {"x-a" "secret\n"}}})
+                    (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+      (is (= 2 (count (:errors data))))
+      (is (not (str/includes? (pr-str data) "secret"))))
+    (let [data (try (proxy/forward {:path "/?token=secret#x" :host "secret host"})
                     (catch clojure.lang.ExceptionInfo e (ex-data e)))]
       (is (= 2 (count (:errors data))))
       (is (not (str/includes? (pr-str data) "secret"))))))
@@ -339,20 +406,23 @@
 
 (defn- start-raw-upstream!
   "Starts an HTTP/1.1 upstream on a plain socket, so the bytes it reads and
-  writes never pass through Busker. Records each request in `:requests`."
+  writes never pass through Busker. Records each request in `:requests`, and
+  counts the connections it accepts in `:accepts`."
   []
   (let [server (ServerSocket. 0 50 (InetAddress/getByName "127.0.0.1"))
-        requests (atom [])]
+        requests (atom [])
+        accepts (atom 0)]
     (Thread/startVirtualThread
      (fn []
        (try
          (loop []
            (let [socket (.accept server)]
+             (swap! accepts inc)
              (Thread/startVirtualThread #(try (serve-raw! socket requests)
                                               (catch Exception _ nil)))
              (recur)))
          (catch Exception _ nil))))
-    {:server server :port (.getLocalPort server) :requests requests}))
+    {:server server :port (.getLocalPort server) :requests requests :accepts accepts}))
 
 (defn- temp-file
   ^File []
@@ -542,7 +612,7 @@
                            :to-get {:match {:path "/to-get"}
                                     :handler (fn [_] (proxy/forward {:url (upstream-url up) :method :get}))}
                            :worker-reject {:match {:path "/worker-reject"}
-                                           :handler (fn [_] (proxy-config/->Forward "http://127.0.0.1/#bad" nil []))}}})]
+                                           :handler (fn [_] (proxy-config/->Forward "http://127.0.0.1/#bad" nil nil nil []))}}})]
         ;; start-upstream! waits for a first answer of the upstream
         (reset! upstream-requests 0)
         (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
@@ -649,3 +719,298 @@
               (response-queue/on-cleanup writer))
             (bp/retire! pool)
             (Thread/interrupted)))))))
+
+;;; Forwards to a route of the accepting entrypoint
+
+(defn- echo-route
+  "A route whose handler answers with the EDN of `id`, the request as the
+  route got it, and its entrypoint."
+  [id & {:as route}]
+  (merge {:handler (fn [req]
+                     {:status 200
+                      :headers {"content-type" "application/edn"}
+                      :body (pr-str {:id id
+                                     :entrypoint (:ol.busker/entrypoint req)
+                                     :method (:request-method req)
+                                     :uri (:uri req)
+                                     :query (:query-string req)
+                                     :host (:server-name req)
+                                     :headers (:headers req)
+                                     :body (when (:body req) (slurp (:body req)))})})}
+         route))
+
+(defn- await-metrics
+  "Waits up to 5 s for `pred` of the route metrics of `server` and returns
+  them. H2O counts a request when it disposes it."
+  [server pred]
+  (loop [n 0]
+    (let [m (busker/route-metrics server)]
+      (if (or (pred m) (<= 100 n))
+        m
+        (do (Thread/sleep 50) (recur (inc n)))))))
+
+(deftest forward-to-handler-route-test
+  (let [events_ (atom [])]
+    (with-servers [px (start-proxy!
+                       {:dispatch {:front (forward-route
+                                           (fn [req]
+                                             {:path (str "/internal" (:uri req)
+                                                         (some->> (:query-string req) (str "?")))
+                                              :host "app.internal"
+                                              :method :put
+                                              :headers {:set {"x-user" "7"}
+                                                        :unset ["user-agent"]
+                                                        :append {"x-trace" "b"}}})
+                                           :headers {:set {"x-route" "front"}})
+                                   :internal (echo-route :internal
+                                                         :match {:path "/internal"}
+                                                         :headers {:set {"x-route" "internal"}}
+                                                         :on-log #(swap! events_ conj %))}})]
+      (doseq [protocol protocols]
+        (testing (str "over " protocol ", the route gets the new method, path and header edits")
+          (let [{:keys [id entrypoint method uri query headers body]}
+                (fetch-edn protocol (:ports px) "/items?q=1"
+                           :args ["-H" "x-trace: a" "--data-binary" "abc"])]
+            (is (= :internal id))
+            (is (= (first protocol) entrypoint)
+                ":ol.busker/entrypoint is the entrypoint that accepted the request")
+            (is (= :put method))
+            (is (= "/internal/items" uri))
+            (is (= "q=1" query))
+            (is (= {"x-user" "7" "x-trace" "a, b"} (select-keys headers ["x-user" "x-trace"])))
+            (is (not (contains? headers "user-agent")))
+            (is (= "abc" body) "the route reads the request body that the front route left unread"))))
+      (testing "the static :headers of the final route apply"
+        (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
+          (is (= "internal" (get-in (response-head protocol (:ports px) "/x") [:headers "x-route"])))))
+      (testing ":on-log and route metrics count the final route, with the client URI as :original-uri"
+        (reset! events_ [])
+        (let [before (busker/route-metrics (:server px))]
+          (is (= 200 (:status (fetch [:http :h1] (:ports px) "/items?id=7"))))
+          (let [[event :as events] (await-events events_ 1)
+                after (await-metrics (:server px)
+                                     #(< (get-in before [:internal :requests])
+                                         (get-in % [:internal :requests])))]
+            (is (= 1 (count events)))
+            (is (= {:route-id :internal
+                    :status 200
+                    :request-method :get
+                    :original-uri "/items?id=7"
+                    :uri "/internal/items?id=7"}
+                   (select-keys event [:route-id :status :request-method :original-uri :uri])))
+            (is (= 1 (- (get-in after [:internal :requests]) (get-in before [:internal :requests]))))
+            (is (= (get-in before [:front :requests]) (get-in after [:front :requests]))
+                "the front route does not count a request that it forwarded")))))))
+
+(deftest forward-to-proxy-route-test
+  (with-servers [a (start-echo-upstream! :a)
+                 b (start-echo-upstream! :b)
+                 px (start-proxy!
+                     {:dispatch {:front (forward-route
+                                         (fn [req]
+                                           {:path (str "/v2" (:uri req))
+                                            :host "api.internal"
+                                            :headers {:set {"x-user" "7"}
+                                                      :unset ["user-agent"]}}))
+                                 :api {:match {:host "api.internal"}
+                                       :proxy {:targets [(upstream-url a) (upstream-url b)]
+                                               :keepalive-timeout-ms 0
+                                               :preserve-host? true}}}})]
+    (doseq [protocol protocols]
+      (testing (str "over " protocol ", the :proxy route forwards with its balancer and keeps the forward's host")
+        (let [seen (vec (repeatedly 4 #(fetch-edn protocol (:ports px) "/items")))]
+          (is (= #{:a :b} (set (map :id seen))) "round robin sends requests to both targets")
+          (doseq [{:keys [uri host headers]} seen]
+            (is (= "/v2/items" uri))
+            (is (= "api.internal" host))
+            (is (= "7" (get headers "x-user")))
+            (is (not (contains? headers "user-agent")))))))))
+
+(deftest forward-to-proxy-route-streams-uploads-in-c-test
+  (let [upload (let [b (byte-array (* 8 1024 1024))] (.nextBytes (Random. 7) b) b)
+        file (temp-file)]
+    (io/copy upload file)
+    (with-jvm-byte-counts [counts]
+      (with-servers [up (start-raw-upstream!)
+                     px (start-proxy!
+                         {:dispatch {:front (forward-route (fn [req] {:path (str "/up" (:uri req)) :host "app.internal"}))
+                                     :up {:match {:path "/up"}
+                                          :proxy {:targets (upstream-url up)}}}})]
+        (doseq [[[scheme proto :as protocol] curl-args]
+                [[[:http :h1] ["--data-binary" (str "@" file) "-H" "Expect: 100-continue"]]
+                 [[:https :h2] ["--data-binary" (str "@" file) "-H" "Expect: 100-continue"]]
+                 [[:https :h3] ["--data-binary" (str "@" file)]]
+                 [[:http :h1] ["-T" (str file)]]]]
+          (testing (str protocol " " (first curl-args))
+            (let [result (util/curl scheme proto (get (:ports px) scheme) "/upload"
+                                    :max-time 30
+                                    :args (into ["-v" "--expect100-timeout" "25"] curl-args))
+                  seen (edn/read-string (:out result))]
+              (is (= 0 (:exit result)) (:err result))
+              (is (= {:method (if (= "-T" (first curl-args)) "PUT" "POST")
+                      :expect nil
+                      :bytes (alength upload)
+                      :sha256 (sha256 upload)}
+                     (dissoc seen :target))
+                  "the upstream gets the body and no expectation, as for a request to the :proxy route")
+              (is (str/ends-with? (:target seen) "/upload"))
+              (when (some #{"Expect: 100-continue"} curl-args)
+                (is (re-find #"< HTTP/[0-9.]+ 100" (:err result))
+                    "the client gets 100 Continue without waiting for its timeout")))))
+        (testing "no upload byte entered the JVM"
+          (is (= {:body-bytes 0 :writers 0} @counts)))))))
+
+(defn- start-three-entrypoints!
+  "Starts a server like [[start-proxy!]] with a third plain entrypoint
+  `:other`, and the config that `config-fn` returns for the ports."
+  [config-fn]
+  (let [ports {:http (util/free-port) :https (util/free-port) :other (util/free-port)}
+        server (busker/start! (assoc-in (proxy-server-config ports (config-fn ports))
+                                        [:entrypoints :other]
+                                        {:bind (str "127.0.0.1:" (:other ports)) :tls false}))]
+    (doseq [port (vals ports)]
+      (util/wait-for-port-open! "127.0.0.1" port))
+    {:server server :ports ports}))
+
+(defn- fetch-with-upload
+  "Sends a 256 KiB upload that the handler does not read over `protocol`."
+  [protocol ports path & {:keys [expect?]}]
+  (let [tmp (temp-file)]
+    (try
+      (spit tmp (apply str (repeat (* 256 1024) "u")))
+      (fetch protocol ports path :args ["--data-binary" (str "@" (.getAbsolutePath tmp))
+                                        "-H" (if expect? "Expect: 100-continue" "Expect:")])
+      (finally (io/delete-file tmp true)))))
+
+(deftest forward-to-route-stays-local-test
+  (let [other-calls (atom 0)]
+    (with-logged [logged]
+      (with-servers [raw (start-raw-upstream!)
+                     px (start-three-entrypoints!
+                         (fn [ports]
+                           (let [target (fn [{:keys [query-string]}]
+                                          (case query-string
+                                            "unknown" {:path "/x" :host (str "127.0.0.1:" (:port raw))}
+                                            "other" {:path "/x" :host "other.internal"}
+                                            "missing" {:path "/missing"}))]
+                             {:dispatch
+                              {:front-plain (forward-route target
+                                                           :entrypoints #{:http}
+                                                           :match {:host (str "127.0.0.1:" (:http ports))
+                                                                   :path "/front"})
+                               :front-tls (forward-route target
+                                                         :entrypoints #{:https}
+                                                         :match {:host (str "localhost.examp1e.net:" (:https ports))
+                                                                 :path "/front"})
+                               :other {:entrypoints #{:other}
+                                       :match {:host "other.internal"}
+                                       :handler (fn [_] (swap! other-calls inc) {:status 200 :body "other"})}}})))]
+        (testing "the route of another entrypoint answers requests that reach that entrypoint"
+          (is (= "other" (:out (util/curl :http :h1 (get-in px [:ports :other]) "/x"
+                                          :args ["-H" "Host: other.internal"]))))
+          (reset! other-calls 0))
+        (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]
+                [query why] [["unknown" "a host that no route binds, where H2O would connect to it"]
+                             ["other" "a host that only another entrypoint binds"]
+                             ["missing" "a path that no route of the host binds"]]
+                upload? [false true]]
+          (testing (str protocol ", " why (when upload? ", with an unread upload"))
+            (reset! logged [])
+            (is (= 500 (:status (if upload?
+                                  (fetch-with-upload protocol (:ports px) (str "/front?" query))
+                                  (fetch protocol (:ports px) (str "/front?" query))))))
+            (is (await-logged logged [:error ::request/forward-not-local]))))
+        (is (= 0 @other-calls) "no request reached the route of the other entrypoint")
+        (is (= 0 @(:accepts raw)) "no forward made a network connection")))))
+
+(deftest forward-to-route-stays-off-catch-all-of-other-entrypoint-test
+  (with-logged [logged]
+    (with-servers [px (start-three-entrypoints!
+                       (fn [ports]
+                         {:dispatch {:front (forward-route (fn [_] {:path "/x" :host "unknown.internal"})
+                                                           :entrypoints #{:http :https}
+                                                           :match {:host (str "127.0.0.1:" (:http ports))})
+                                     :any {:entrypoints #{:other}
+                                           :handler (fn [_] {:status 200 :body "other"})}}}))]
+      (testing "H2O would select the \"*\" host of the other entrypoint, so the forward fails"
+        (is (= 500 (:status (fetch [:http :h1] (:ports px) "/"))))
+        (is (await-logged logged [:error ::request/forward-not-local]))))))
+
+(deftest forward-to-route-keeps-authority-test
+  (with-logged [logged]
+    (with-servers [px (start-proxy!
+                       {:dispatch {:front (forward-route (fn [_] {:path "/internal"}))
+                                   :internal (echo-route :internal :match {:path "/internal"})}})]
+      (testing "a kept authority with the port of the listener matches no \"*\" route, as in H2O"
+        (is (= 500 (:status (fetch [:http :h1] (:ports px) "/"))))
+        (is (await-logged logged [:error ::request/forward-not-local])))
+      (testing "a kept authority without a port reaches the \"*\" route"
+        (is (= {:id :internal :host "app.internal" :uri "/internal"}
+               (select-keys (fetch-edn [:http :h1] (:ports px) "/" :args ["-H" "Host: app.internal"])
+                            [:id :host :uri])))))))
+
+(deftest forward-to-route-cycle-test
+  (let [calls (atom 0)]
+    (with-logged [logged]
+      (with-servers [px (start-proxy!
+                         {:max-reprocesses 3
+                          :dispatch {:loop (forward-route (fn [req]
+                                                            (swap! calls inc)
+                                                            {:path (:uri req) :host "app.internal"}))}})]
+        (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]
+                upload? [false true]]
+          (testing (str protocol (when upload? ", with an unread upload")
+                        ", a cycle ends with 502 after :max-reprocesses forwards")
+            (reset! calls 0)
+            (reset! logged [])
+            (is (= 502 (:status (if upload?
+                                  (fetch-with-upload protocol (:ports px) "/loop")
+                                  (fetch protocol (:ports px) "/loop")))))
+            (is (= 4 @calls))
+            (is (await-logged logged [:error ::request/forward-loop])))))
+      (with-servers [up (start-echo-upstream! :up)
+                     px (start-proxy!
+                         {:max-reprocesses 1
+                          :dispatch {:front (forward-route (fn [_] {:path "/up" :host "app.internal"}))
+                                     :up {:match {:host "app.internal" :path "/up"}
+                                          :proxy {:targets (upstream-url up)}}}})]
+        (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]
+                mode [:get :upload :expect]]
+          (testing (str protocol " " (name mode)
+                        ", a static :proxy destination needs two reprocess slots and answers 502 with one left")
+            (reset! logged [])
+            (is (= 502 (:status (case mode
+                                  :get (fetch protocol (:ports px) "/start")
+                                  :upload (fetch-with-upload protocol (:ports px) "/start")
+                                  :expect (fetch-with-upload protocol (:ports px) "/start" :expect? true)))))
+            (is (await-logged logged [:error ::request/forward-loop]))))))))
+
+(deftest rejected-forward-to-route-test
+  (with-logged [logged]
+    (with-servers [px (start-proxy!
+                       {:dispatch {:to-head {:match {:path "/to-head"}
+                                             :handler (fn [_] (proxy/forward {:path "/x" :method :head}))}
+                                   :host {:match {:path "/host"}
+                                          :handler (fn [_] (proxy/forward {:path "/x"
+                                                                           :headers {:set {"Host" "evil.example"}}}))}
+                                   :expect-set {:match {:path "/expect-set"}
+                                                :handler (fn [_] (proxy/forward {:path "/x"
+                                                                                 :headers {:set {"Expect" "100-continue"}}}))}
+                                   :expect-unset {:match {:path "/expect-unset"}
+                                                  :handler (fn [_] (proxy/forward {:path "/x"
+                                                                                   :headers {:unset ["expect"]}}))}
+                                   :x (echo-route :x :match {:path "/x"})}})]
+      (is (= #{::proxy-config/forward-header-prohibited}
+             (forward-error-ids {:path "/x" :headers {:set {"Expect" "100-continue"}}})))
+      (is (= #{::proxy-config/forward-header-prohibited}
+             (forward-error-ids {:path "/x" :headers {:unset ["expect"]}})))
+      (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
+        (testing (str protocol " when crossing HEAD method framing")
+          (reset! logged [])
+          (is (= 500 (:status (fetch protocol (:ports px) "/to-head"))))
+          (is (await-logged logged [:error ::response/response-failed])))
+        (testing (str protocol " with a host or expect edit")
+          (doseq [path ["/host" "/expect-set" "/expect-unset"]]
+            (reset! logged [])
+            (is (= 500 (:status (fetch protocol (:ports px) path))))
+            (is (await-logged logged [:error ::request/handler-failed]))))))))

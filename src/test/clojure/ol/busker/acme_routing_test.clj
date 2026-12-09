@@ -6,6 +6,7 @@
    [clojure.test :refer [deftest is testing]]
    [ol.busker :as busker]
    [ol.busker.clave-adapter :as clave-adapter]
+   [ol.busker.proxy :as proxy]
    [ol.busker.routes :as busker-routes]
    [ol.busker.test-utils :as util]
    [ol.clave.acme.solver.http :as http-solver]
@@ -161,3 +162,21 @@
           (is (= 0 @calls_))
           (is (= [200 "app /"] (fetch :https ports "app.example.com" "/")))
           (is (= 1 @calls_)))))))
+
+(deftest forward-to-acme-challenge-rejected-test
+  (testing "an internal proxy/forward cannot target the non-dispatch ACME HTTP-01 challenge path"
+    (let [calls_ (atom 0)]
+      (with-managed-server
+        ["app.example.com"]
+        {:app {:match {:host "app.example.com"}
+               :handler (fn [_]
+                          (swap! calls_ inc)
+                          {:status 200 :body "app"})}
+         :front {:match {:host "front.example.com"}
+                 :handler (fn [_]
+                            (proxy/forward {:path challenge-uri
+                                            :host "app.example.com"}))}}
+        (fn [_server ports]
+          (is (= [200 key-authorization] (fetch :http ports "app.example.com" challenge-uri)))
+          (is (= 500 (first (fetch :http ports "front.example.com" "/"))))
+          (is (= 0 @calls_) "rejected forward does not fall back to :app"))))))

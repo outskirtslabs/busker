@@ -321,10 +321,27 @@ static void test_concurrent_workers(void) {
   CHECK(counter(&metrics, CLJ_ROUTE_METRIC_DURATION_NS) == 1000 * total);
 }
 
+static void test_dispatch_path_marker(void) {
+  h2o_globalconf_t conf;
+  h2o_config_init(&conf);
+  h2o_hostconf_t *host = h2o_config_register_host(
+      &conf, h2o_iovec_init(H2O_STRLIT("app.example")), 65535);
+  h2o_pathconf_t *challenge =
+      h2o_config_register_path(host, "/.well-known/acme-challenge", 0);
+  h2o_pathconf_t *route = h2o_config_register_path(host, "/api", 0);
+  clj_route_metrics_t metrics = {0};
+  CHECK(clj_h2o_register_route_logger(route, &metrics, 0, NULL) != NULL);
+  CHECK(clj_h2o_is_dispatch_path(NULL) == 0);
+  CHECK(clj_h2o_is_dispatch_path(challenge) == 0);
+  CHECK(clj_h2o_is_dispatch_path(route) == 1);
+  h2o_config_dispose(&conf);
+}
+
 int main(void) {
   test_rejects_commands();
   test_rewrites_headers();
   test_registers_route_path();
+  test_dispatch_path_marker();
 
   h2o_evloop_t *loop = h2o_evloop_create();
   h2o_context_t context = {.loop = loop};

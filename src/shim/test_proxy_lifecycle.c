@@ -5,7 +5,8 @@
    Also check that clj_proxy_context_dispose frees DNS replies of cancelled
    lookups, and that worker contexts that share socket pools dispose one at a
    time after every worker drained, and check the URL checks and the plan of
-   a forward to an external URL. Argument: a PEM certificate file to trust. */
+   a forward to an external URL or a route, and which routes count as local.
+   Argument: a PEM certificate file to trust. */
 #include "proxy.c"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -214,6 +215,9 @@ static int header_is(const h2o_headers_t *headers, const char *name,
                               strlen(value));
 }
 
+static const h2o_url_scheme_t *const http = &H2O_URL_SCHEME_HTTP;
+static const h2o_iovec_t here = {.base = "app.example", .len = 11};
+
 static void check_forward_plan(void) {
   h2o_mem_pool_t pool;
   h2o_mem_init_pool(&pool);
@@ -233,7 +237,7 @@ static void check_forward_plan(void) {
                                  .header_values = values,
                                  .header_count = 3};
   clj_proxy_forward_plan_t plan;
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == 0);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == 0);
   /* The plan keeps copies, as lib/core/proxy.c reads them after the JVM
      arguments are freed */
   memset(url, 'x', sizeof(url) - 1);
@@ -242,6 +246,7 @@ static void check_forward_plan(void) {
   user_value[0] = '9';
   CHECK(h2o_memis(plan.method.base, plan.method.len, H2O_STRLIT("PUT")));
   CHECK(plan.scheme == &H2O_URL_SCHEME_HTTP);
+  CHECK(plan.request_headers == NULL);
   CHECK(h2o_memis(plan.authority.base, plan.authority.len,
                   H2O_STRLIT("127.0.0.1:8080")));
   CHECK(h2o_memis(plan.path.base, plan.path.len, H2O_STRLIT("/v2/items?a=1")));
@@ -271,7 +276,7 @@ static void check_forward_plan(void) {
   CHECK(header_is(&headers, "x-trace", "a, b"));
 
   forward = (clj_proxy_forward_t){.url = "http://[unix:/run/app.sock]/x"};
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == 0);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == 0);
   CHECK(plan.method.base == get.base);
   CHECK(h2o_memis(plan.authority.base, plan.authority.len,
                   H2O_STRLIT("[unix:/run/app.sock]")));
@@ -281,25 +286,25 @@ static void check_forward_plan(void) {
   forward = (clj_proxy_forward_t){.url = "http://[unix:/run/caf\xc3\xa9.sock]/x"};
   CHECK(clj_proxy_target_url_check(forward.url) == CLJ_PROXY_URL_OK);
   CHECK(clj_proxy_forward_url_check(forward.url) == CLJ_PROXY_URL_OK);
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == 0);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == 0);
   CHECK(clj_proxy_forward_url_check("http://127.0.0.1/caf\xc3\xa9") ==
         CLJ_PROXY_URL_INVALID);
 
   h2o_iovec_t head = h2o_iovec_init(H2O_STRLIT("HEAD"));
   forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = "HEAD"};
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
-  CHECK(clj_proxy_forward_plan(&pool, head, &forward, &plan) == 0);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, head, http, here, &forward, &plan) == 0);
   forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = "GET"};
-  CHECK(clj_proxy_forward_plan(&pool, head, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, head, http, here, &forward, &plan) == -1);
   forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/"};
-  CHECK(clj_proxy_forward_plan(&pool, head, &forward, &plan) == 0);
+  CHECK(clj_proxy_forward_plan(&pool, head, http, here, &forward, &plan) == 0);
   forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = "GE T"};
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
 
   forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/#f"};
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
   forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = ""};
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
   int32_t set[] = {H2O_HEADERS_CMD_SET};
   const char *set_names[] = {"x-a"};
   const char *no_values[] = {NULL};
@@ -308,8 +313,233 @@ static void check_forward_plan(void) {
                                   .header_names = set_names,
                                   .header_values = no_values,
                                   .header_count = 1};
-  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+
+  /* The C check rejects what the JVM check rejects, in case a plan skips it */
+  const char *host_names[] = {"host"};
+  const char *one[] = {"1"};
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/",
+                                  .header_cmds = set,
+                                  .header_names = host_names,
+                                  .header_values = one,
+                                  .header_count = 1};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){
+      .url = "http://127.0.0.1/", .path = "/x"};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){
+      .url = "http://127.0.0.1/", .host = "app.example"};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){0};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
   h2o_mem_clear_pool(&pool);
+}
+
+static void check_route_forward_plan(void) {
+  CHECK(clj_proxy_forward_path_check("/internal/v2/items?a=1&b=%20") ==
+        CLJ_PROXY_URL_OK);
+  CHECK(clj_proxy_forward_path_check("/") == CLJ_PROXY_URL_OK);
+  const char *bad_paths[] = {NULL, "", "internal", "/a#b", "/a b",
+                             "/a\r\nb", "/caf\xc3\xa9", "/\x7f"};
+  for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); ++i)
+    CHECK(clj_proxy_forward_path_check(bad_paths[i]) == CLJ_PROXY_URL_INVALID);
+  const char *good_hosts[] = {"api.example", "API.example:8080", "127.0.0.1:1",
+                              "[::1]:8443", "[::1]"};
+  for (size_t i = 0; i < sizeof(good_hosts) / sizeof(good_hosts[0]); ++i)
+    CHECK(clj_proxy_forward_host_check(good_hosts[i]) == CLJ_PROXY_URL_OK);
+  const char *bad_hosts[] = {NULL,          "",           ":80",
+                             "api:65535",   "api:8x",     "api/x",
+                             "api?x",       "api#x",      "user@api",
+                             "api example", "api\r\nx", "[::1]x",
+                             "caf\xc3\xa9"};
+  for (size_t i = 0; i < sizeof(bad_hosts) / sizeof(bad_hosts[0]); ++i)
+    CHECK(clj_proxy_forward_host_check(bad_hosts[i]) == CLJ_PROXY_URL_INVALID);
+
+  h2o_mem_pool_t pool;
+  h2o_mem_init_pool(&pool);
+  h2o_iovec_t get = h2o_iovec_init(H2O_STRLIT("GET"));
+  char path[] = "/internal/v2/items?a=1";
+  char host[] = "api.example:8080";
+  char user_value[] = "7";
+  int32_t cmds[] = {H2O_HEADERS_CMD_UNSET, H2O_HEADERS_CMD_SET,
+                    H2O_HEADERS_CMD_APPEND};
+  const char *names[] = {"authorization", "x-user", "x-trace"};
+  const char *values[] = {NULL, user_value, "b"};
+  clj_proxy_forward_t forward = {.path = path,
+                                 .host = host,
+                                 .method = "POST",
+                                 .header_cmds = cmds,
+                                 .header_names = names,
+                                 .header_values = values,
+                                 .header_count = 3};
+  clj_proxy_forward_plan_t plan;
+  CHECK(clj_proxy_forward_plan(&pool, get, &H2O_URL_SCHEME_HTTPS, here,
+                               &forward, &plan) == 0);
+  memset(path, 'x', sizeof(path) - 1);
+  memset(host, 'x', sizeof(host) - 1);
+  user_value[0] = '9';
+  CHECK(plan.overrides == NULL);
+  CHECK(plan.scheme == &H2O_URL_SCHEME_HTTPS);
+  CHECK(h2o_memis(plan.method.base, plan.method.len, H2O_STRLIT("POST")));
+  CHECK(h2o_memis(plan.authority.base, plan.authority.len,
+                  H2O_STRLIT("api.example:8080")));
+  CHECK(h2o_memis(plan.path.base, plan.path.len,
+                  H2O_STRLIT("/internal/v2/items?a=1")));
+
+  /* The edits become the request headers of the route, so a known name uses
+     its token, which h2o_find_header compares by address */
+  h2o_headers_t headers = {NULL};
+  h2o_add_header(&pool, &headers, H2O_TOKEN_AUTHORIZATION, NULL,
+                 H2O_STRLIT("Bearer x"));
+  h2o_add_header_by_str(&pool, &headers, H2O_STRLIT("x-trace"), 0, NULL,
+                        H2O_STRLIT("a"));
+  size_t n = 0;
+  for (h2o_headers_command_t *cmd = plan.request_headers;
+       cmd->cmd != H2O_HEADERS_CMD_NULL; ++cmd, ++n)
+    h2o_rewrite_headers(&pool, &headers, cmd);
+  CHECK(n == 3);
+  CHECK(h2o_find_header(&headers, H2O_TOKEN_AUTHORIZATION, -1) == -1);
+  CHECK(header_is(&headers, "x-user", "7"));
+  CHECK(header_is(&headers, "x-trace", "a, b"));
+
+  forward = (clj_proxy_forward_t){.path = "/x"};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == 0);
+  CHECK(plan.authority.base == here.base && plan.method.base == get.base);
+  CHECK(plan.scheme == http && plan.request_headers == NULL);
+
+  h2o_iovec_t head = h2o_iovec_init(H2O_STRLIT("HEAD"));
+  forward = (clj_proxy_forward_t){.path = "/x", .method = "GET"};
+  CHECK(clj_proxy_forward_plan(&pool, head, http, here, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){.path = "/x#y"};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){.path = "/x", .host = "a b"};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){.path = "/x"};
+  CHECK(clj_proxy_forward_plan(&pool, get, NULL, here, &forward, &plan) == -1);
+  const char *framing[] = {"host", "content-length", "transfer-encoding",
+                           "connection", "date", "server", "expect", "Host",
+                           "X-Upper"};
+  int32_t unset[] = {H2O_HEADERS_CMD_UNSET};
+  const char *no_value[] = {NULL};
+  for (size_t i = 0; i < sizeof(framing) / sizeof(framing[0]); ++i) {
+    forward = (clj_proxy_forward_t){.path = "/x",
+                                    .header_cmds = unset,
+                                    .header_names = &framing[i],
+                                    .header_values = no_value,
+                                    .header_count = 1};
+    CHECK(clj_proxy_forward_plan(&pool, get, http, here, &forward, &plan) ==
+          -1);
+  }
+  /* Omitting :host still validates the inherited request authority in full */
+  h2o_iovec_t partial_auth = h2o_iovec_init(H2O_STRLIT("api.example:8080/extra"));
+  h2o_iovec_t bad_auth = h2o_iovec_init(H2O_STRLIT("bad host"));
+  forward = (clj_proxy_forward_t){.path = "/x"};
+  CHECK(clj_proxy_forward_plan(&pool, get, http, partial_auth, &forward,
+                               &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, get, http, bad_auth, &forward, &plan) ==
+        -1);
+  h2o_mem_clear_pool(&pool);
+}
+
+/* Returns whether h2o_reprocess_request takes the request to a route of
+   `entrypoint`, for `scheme`, `authority` and `path` */
+static int forward_is_local(h2o_globalconf_t *conf, h2o_hostconf_t **entrypoint,
+                            const h2o_url_scheme_t *scheme,
+                            const char *authority, const char *path) {
+  h2o_mem_pool_t pool;
+  h2o_mem_init_pool(&pool);
+  clj_proxy_forward_plan_t plan = {
+      .scheme = scheme,
+      .authority = h2o_iovec_init(authority, strlen(authority)),
+      .path = h2o_iovec_init(path, strlen(path)),
+  };
+  int local = clj_proxy_forward_local_path(&pool, conf->hosts, entrypoint,
+                                           &plan) != NULL;
+  h2o_mem_clear_pool(&pool);
+  return local;
+}
+
+static h2o_hostconf_t *register_host(h2o_globalconf_t *conf, const char *name,
+                                     uint16_t port, int strict,
+                                     const char *path) {
+  h2o_hostconf_t *hostconf =
+      h2o_config_register_host(conf, h2o_iovec_init(name, strlen(name)), port);
+  CHECK(hostconf != NULL);
+  hostconf->strict_match = strict;
+  if (path != NULL)
+    h2o_config_register_path(hostconf, path, 0);
+  return hostconf;
+}
+
+/* Host tables as ol.busker.routes compiles them: entrypoint `a` has exact,
+   wildcard and port-split hosts and ends with globalconf->fallback_host,
+   entrypoint `b` has another host and the "*" catch-all. */
+static void check_forward_is_local(void) {
+  const h2o_url_scheme_t *https = &H2O_URL_SCHEME_HTTPS;
+  h2o_globalconf_t conf;
+  h2o_config_init(&conf);
+  h2o_hostconf_t *app = register_host(&conf, "app.example", 65535, 1, "/");
+  h2o_hostconf_t *api80 = register_host(&conf, "api.example", 80, 1, "/v2");
+  h2o_hostconf_t *api443 = register_host(&conf, "api.example", 443, 1, "/");
+  h2o_hostconf_t *alt = register_host(&conf, "app.example", 8080, 1, "/alt");
+  h2o_hostconf_t *bare = register_host(&conf, "bare.example", 65535, 1, NULL);
+  h2o_hostconf_t *other = register_host(&conf, "other.example", 65535, 1, "/");
+  h2o_hostconf_t *wild = register_host(&conf, "*.example", 65535, 1, "/w");
+  h2o_hostconf_t *any = register_host(&conf, "*", 65535, 0, "/");
+  h2o_hostconf_t *a[] = {app, api80, api443, alt,
+                         bare, wild, conf.fallback_host, NULL};
+  h2o_hostconf_t *b[] = {other, any, NULL};
+
+  CHECK(forward_is_local(&conf, a, http, "app.example", "/anything?q=1"));
+  CHECK(forward_is_local(&conf, a, https, "APP.example", "/"));
+  CHECK(forward_is_local(&conf, a, http, "app.example:80", "/"));
+  CHECK(!forward_is_local(&conf, a, https, "app.example:80", "/"));
+  CHECK(forward_is_local(&conf, a, http, "app.example:8080", "/alt/x"));
+  CHECK(!forward_is_local(&conf, a, http, "app.example:8080", "/"));
+  CHECK(!forward_is_local(&conf, a, http, "app.example:8081", "/"));
+  CHECK(forward_is_local(&conf, a, http, "api.example", "/v2"));
+  CHECK(forward_is_local(&conf, a, http, "api.example", "/v2/items?a=1"));
+  CHECK(!forward_is_local(&conf, a, http, "api.example", "/v20"));
+  CHECK(!forward_is_local(&conf, a, http, "api.example", "/"));
+  CHECK(forward_is_local(&conf, a, https, "api.example", "/"));
+  CHECK(forward_is_local(&conf, a, http, "x.example", "/w/1"));
+  CHECK(!forward_is_local(&conf, a, http, "x.example", "/v"));
+  /* The fallback_path of a hostconf without paths answers 404 */
+  CHECK(!forward_is_local(&conf, a, http, "bare.example", "/"));
+  /* H2O takes the first match of globalconf->hosts: the "*" hostconf of
+     entrypoint b, and never globalconf->fallback_host */
+  CHECK(!forward_is_local(&conf, a, http, "unknown.test", "/"));
+  CHECK(forward_is_local(&conf, b, http, "unknown.test", "/"));
+  CHECK(!forward_is_local(&conf, a, http, "other.example", "/"));
+  CHECK(forward_is_local(&conf, b, http, "other.example", "/"));
+  /* app.example of entrypoint a comes first, also for entrypoint b's "*" */
+  CHECK(!forward_is_local(&conf, b, http, "app.example", "/"));
+  CHECK(!forward_is_local(&conf, a, http, "", "/"));
+  CHECK(!forward_is_local(&conf, a, http, "app.example:x", "/"));
+  h2o_hostconf_t *none[] = {NULL};
+  CHECK(!forward_is_local(&conf, none, http, "app.example", "/"));
+  h2o_mem_pool_t pool;
+  h2o_mem_init_pool(&pool);
+  clj_proxy_forward_plan_t url_plan = {
+      .scheme = http,
+      .authority = h2o_iovec_init(H2O_STRLIT("app.example")),
+      .path = h2o_iovec_init(H2O_STRLIT("/")),
+      .overrides = &(h2o_req_overrides_t){0}};
+  CHECK(clj_proxy_forward_local_path(&pool, conf.hosts, a, &url_plan) == NULL);
+  clj_proxy_forward_plan_t route_plan = {
+      .scheme = http,
+      .authority = h2o_iovec_init(H2O_STRLIT("api.example")),
+      .path = h2o_iovec_init(H2O_STRLIT("/v2/items/../x"))};
+  CHECK(clj_proxy_forward_local_path(&pool, conf.hosts, a, &route_plan) ==
+        api80->paths.entries[0]);
+  h2o_mem_clear_pool(&pool);
+  h2o_config_dispose(&conf);
+
+  /* A host table without hosts finds nothing, where the lookup of H2O would
+     read past its end */
+  h2o_config_init(&conf);
+  CHECK(!forward_is_local(&conf, a, http, "app.example", "/"));
+  h2o_config_dispose(&conf);
 }
 
 
@@ -564,6 +794,8 @@ int main(int argc, char **argv) {
 
   check_target_urls();
   check_forward_plan();
+  check_route_forward_plan();
+  check_forward_is_local();
   check_rejected_routes();
   CHECK(clj_proxy_client_ssl_ctx_create(1, "/nonexistent/ca.pem") == NULL);
   ERR_clear_error();

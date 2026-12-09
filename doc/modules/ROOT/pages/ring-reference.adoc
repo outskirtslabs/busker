@@ -262,6 +262,39 @@ To change the request body or the response, read the body and make the upstream 
 The upstream connections use the timeouts and TLS trust of the top-level `:proxy` map, see xref:configuration.adoc#_reverse_proxy_routes[Reverse proxy routes].
 The route's `:headers` change the forwarded response, and its `:on-log` gets the access log of the exchange.
 
+=== Forwarding to another route
+
+With `:path` in place of `:url`, libh2o processes the request again with another route of the entrypoint that accepted it.
+The request goes to the route that matches `:path` and `:host`, which defaults to the authority of the request.
+A route whose `:match :host` has no port, `"*"` included, matches only an authority without a port or with the default port of the scheme.
+A request that came in on another port, such as `localhost:8080`, needs a `:host` without that port, such as `"localhost"`, to reach such a route.
+
+[source,clojure]
+----
+{:dispatch {:front {:handler (fn [req]
+                              (if-let [user (authenticate req)]
+                                (proxy/forward {:path (str "/v2" (:uri req))
+                                                :host "api.internal"
+                                                :headers {:set {"x-user-id" (str (:id user))}
+                                                          :unset ["authorization"]}})
+                                {:status 401 :body "Unauthorized"}))}
+            :api {:match {:host "api.internal"}
+                  :proxy {:targets ["http://127.0.0.1:9000" "http://127.0.0.1:9001"]
+                          :preserve-host? true}}}}
+----
+
+The route gets the request with the header edits, the new method, path and authority, and the scheme of the client request.
+Note that forwarding to `api.internal` does not make that route private, because any client on the same entrypoint can still send requests directly to that host and path.
+A `:proxy` route forwards it with its targets, balancer and options and streams the upload in libh2o, and a `:handler` route can read `:body`.
+The `:headers` and `:on-log` of that route apply, and only that route counts the request in `route-metrics`.
+Its `:on-log` event has the client URI as `:original-uri` and the final route URI as `:uri` (for a `:proxy` destination, that is the final upstream path rather than necessarily the supplied `:path`), and its Ring request has the accepting entrypoint as `:ol.busker/entrypoint`.
+
+A forward to a route never leaves the server and never goes to a route of another entrypoint.
+When no route of the accepting entrypoint matches the path and host, Busker logs an error and answers `500`.
+libh2o takes the first host of the whole server that matches, so a `"*"` route that has a different path table on another entrypoint can be out of reach.
+Give such a route an explicit `:host` instead.
+When forwards form a cycle, the request gets `502` after `:max-reprocesses` forwards (5 by default).
+
 == Content length
 
 Busker uses an explicit `content-length` response header when present.
