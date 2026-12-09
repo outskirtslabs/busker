@@ -232,12 +232,22 @@ any Clojure code:
 - When no route of the entrypoint matches the host, and the entrypoint has no
   `"*"` route, Busker answers 404 without calling a handler. When the host
   matches but no path does, Busker also answers 404.
+- With managed certificates, each plain entrypoint answers the ACME HTTP-01
+  challenges of each managed name at `/.well-known/acme-challenge`. This
+  applies to requests that name no port, port 80, or a bind port of the
+  entrypoint that no TLS entrypoint explicitly binds for that host. Other
+  paths of that host go to the route that matches them without the challenge,
+  or get 404 when no route of the entrypoint matches. TLS entrypoints do not
+  serve the challenge path, and `ol.busker/route-metrics` does not count
+  challenge requests.
 
 Busker rejects a config when:
 
 - two routes on one entrypoint have the same host, port and path,
 - one entrypoint has a host both without a port and with port 80 or 443,
 - `"*"` has a port, such as `"*:8080"`,
+- a route on a plain entrypoint binds `/.well-known/acme-challenge`, or a
+  path under it, for a host that serves a managed name,
 - or two entrypoints share a host and port but bind different paths or
   routes to it. A host without a port on a plain and a TLS entrypoint can
   bind different paths on each.
@@ -371,9 +381,7 @@ The top-level `:proxy` map contains:
 
 When an upstream refuses the connection, does not answer in time or fails the
 TLS verification, the client gets 502. Busker has no limit on the number of
-upstream connections, because libh2o does not enforce one. A `:proxy` route
-does not answer ACME HTTP-01 challenges, so managed certificates need a
-`:handler` route for their hosts on a plain entrypoint.
+upstream connections, because libh2o does not enforce one.
 
 == TLS (`:tls`, top-level)
 
@@ -505,10 +513,12 @@ The `:session-tickets` map contains:
 Solvers describe how ACME challenge records are presented and cleaned up while
 Busker obtains managed certificates.
 
-Busker provides an integrated `:http-01` solver by default. It serves
-`/.well-known/acme-challenge/...` through the Ring handler pipeline. Busker
-does not provide `:dns-01` or `:tls-alpn-01` by default; add those to
-`:solvers` when needed.
+Busker provides an integrated `:http-01` solver by default. Every plain
+entrypoint serves its challenges at `/.well-known/acme-challenge/...` for each
+managed name without a wildcard, before any route's Ring handler (see
+<<_routes_dispatch,Routes>>). A plain entrypoint serves the challenges even when
+no route applies to it. Busker does not provide `:dns-01` or `:tls-alpn-01` by
+default. Add those to `:solvers` when needed.
 
 The `:solvers` map contains additional Clave solver entries keyed by challenge
 type:

@@ -326,8 +326,7 @@
         stopped-runtimes_ (atom [])]
     (with-redefs [clave-adapter/start! (fn [plan] {:runtime-id (gensym "runtime") :managed-plan plan})
                   clave-adapter/stop! (fn [cert-runtime]
-                                        (swap! stopped-runtimes_ conj (:runtime-id cert-runtime)))
-                  clave-adapter/wrap-handler (fn [handler _] handler)]
+                                        (swap! stopped-runtimes_ conj (:runtime-id cert-runtime)))]
       (let [server (runtime/start! (server-config port "old"))
             old (active-instance server)]
         (try

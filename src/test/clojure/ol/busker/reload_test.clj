@@ -737,7 +737,6 @@
         logged_ (atom [])]
     (with-redefs [clave-adapter/start! (fn [plan] {:runtime-id (gensym "runtime") :managed-plan plan})
                   clave-adapter/stop! (fn [_] (throw (ex-info "simulated stop failure" {})))
-                  clave-adapter/wrap-handler (fn [handler _] handler)
                   trove/*log-fn* (fn [_ns _coords _level id _lazy] (swap! logged_ conj id))]
       (let [server (runtime/start! (managed "a.example" "a"))]
         (try
@@ -770,7 +769,6 @@
                                           (.countDown entered)
                                           (.await stopping 10 TimeUnit/SECONDS)
                                           (throw failure)))
-                  clave-adapter/wrap-handler (fn [handler _] handler)
                   trove/*log-fn* (fn [_ns _coords _level id _lazy] (swap! logged_ conj id))]
       (let [server (runtime/start! (managed "a.example"))
             state (:busker/state server)]

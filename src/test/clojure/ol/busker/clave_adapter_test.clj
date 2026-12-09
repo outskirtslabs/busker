@@ -162,26 +162,16 @@
        (adapter/start! {:clave-config {:issuers [{:directory-url
                                                   "https://acme.example/directory"}]}}))))
 
-(deftest wrap-handler-test
-  (testing "returns original handler when runtime is nil"
-    (let [handler (fn [_] {:status 200 :body "ok"})]
-      (is (= {:status 200 :body "ok"}
-             ((adapter/wrap-handler handler nil) {:uri "/any"}))))
-
-    (let [handler (fn [_] {:status 200 :body "ok"})]
-      (is (= {:status 200 :body "ok"}
-             ((adapter/wrap-handler handler {}) {:uri "/any"})))))
-
-  (testing "composes acme middleware for challenge routes"
-    (let [solver {:registry (atom {"abc123" "token-value"})}
-          wrapped (adapter/wrap-handler (fn [_] {:status 200 :body "app"})
-                                        {:http-solver solver})]
+(deftest challenge-handler-test
+  (let [handler (adapter/challenge-handler {:http-solver {:registry (atom {"abc123" "token-value"})}})]
+    (testing "answers a pending token with its key authorization"
       (is (= {:status 200
               :headers {"content-type" "text/plain"}
               :body "token-value"}
-             (wrapped {:uri "/.well-known/acme-challenge/abc123"})))
-      (is (= {:status 200 :body "app"}
-             (wrapped {:uri "/not-a-challenge"}))))))
+             (handler {:uri "/.well-known/acme-challenge/abc123"}))))
+    (testing "answers an unknown token and any other path with 404"
+      (is (= 404 (:status (handler {:uri "/.well-known/acme-challenge/unknown"}))))
+      (is (= 404 (:status (handler {:uri "/.well-known/acme-challenge"})))))))
 
 (deftest lookup-certificate-test
   (testing "returns nil when runtime is missing"

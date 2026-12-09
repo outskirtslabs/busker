@@ -377,6 +377,18 @@
 (def ^:private storage-placeholder
   ::storage)
 
+(defn- route-context
+  "Returns the context of [[ol.busker.routes/compile-table]] for `config`."
+  [{:keys [entrypoints tls] :as config}]
+  (let [managed-names (get-in tls [:certificates :manage])]
+    {:entrypoint-ids (vec (keys entrypoints))
+     :tls-entrypoint? #(map? (get-in entrypoints [% :tls]))
+     :bind-ports (fn [entrypoint-id]
+                   (keep (comp :port parse-tcp-bind-address)
+                         (bind-values (get-in entrypoints [entrypoint-id :bind]))))
+     :managed-names (when (coll? managed-names) managed-names)
+     :compress? (boolean (:compress? config))}))
+
 (defn validate-config
   [{:keys [entrypoints dispatch tls] :as config}]
   (let [missing-entrypoints? (or (nil? entrypoints) (empty? entrypoints))
@@ -403,10 +415,7 @@
                                        :clojure.spec.alpha/problems)})])
         dispatch-errors (when (and (map? entrypoints) (seq entrypoints)
                                    (not missing-dispatch?))
-                          (routes/errors (vec (keys entrypoints))
-                                         #(map? (get-in entrypoints [% :tls]))
-                                         (boolean (:compress? config))
-                                         dispatch))
+                          (routes/errors (route-context config) dispatch))
         proxy-errors (proxy-config/errors config)
         tls-errors
         (-> []
@@ -640,20 +649,19 @@
                                (update :config-fn
                                        #(when % (resolve-function-ref % :config-fn))))
                            tls)))
-        entrypoint-ids (vec (keys (:entrypoints config)))
-        table (routes/compile-table entrypoint-ids
-                                    #(map? (get-in config [:entrypoints % :tls]))
-                                    (:dispatch config))
+        context (route-context config)
+        table (routes/compile-table context (:dispatch config))
         proxy-defaults (proxy-config/compile-defaults config)]
     (assoc config
            route-table-key table
-           route-handlers-key (mapv #(resolve-function-ref (get-in config [:dispatch % :handler]) :handler)
+           route-handlers-key (mapv #(some-> (get-in config [:dispatch % :handler])
+                                             (resolve-function-ref :handler))
                                     (:route-ids table))
            proxy-defaults-key proxy-defaults
            route-proxies-key (mapv #(some->> (get-in config [:dispatch % :proxy])
                                              (proxy-config/compile-route proxy-defaults))
                                    (:route-ids table))
-           entrypoint-ids-key entrypoint-ids)))
+           entrypoint-ids-key (:entrypoint-ids context))))
 
 (defn load!
   [user-config]

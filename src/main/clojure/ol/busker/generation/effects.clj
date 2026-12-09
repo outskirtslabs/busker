@@ -265,14 +265,14 @@
 
 (defn- register-routes
   "Registers the hostconfs and paths of the route table of `config`. Every
-  path gets the route's static response headers, compression filter and native
-  request counters. A `:handler` path passes its requests to the stubs of
-  `request-callbacks`. A `:proxy` path forwards them in C, with the client
-  `SSL_CTX` of its trust policy in `ssl-ctxs`. Returns the handler pointers of
-  the `:handler` paths, the route counters and the hosts array of each
-  entrypoint."
+  user route path gets the route's static response headers, compression filter
+  and native request counters. Challenge paths get no headers or counters. A
+  `:handler` path passes its requests to the stubs of `request-callbacks`. A
+  `:proxy` path forwards them in C, with the client `SSL_CTX` of its trust
+  policy in `ssl-ctxs`. Returns the handler pointers of the Ring paths, the
+  route counters and the hosts array of each entrypoint."
   [arena config-ptr flat-config-ptr request-callbacks ssl-ctxs config]
-  (let [{:keys [route-ids route-headers hostconfs entrypoints]} (config/route-table config)
+  (let [{:keys [route-ids route-headers challenge-index hostconfs entrypoints]} (config/route-table config)
         route-proxies (config/route-proxies config)
         header-commands (mapv #(route-path/create-header-commands arena %) route-headers)
         route-metrics (route-path/create-route-metrics arena (count route-ids))
@@ -280,16 +280,19 @@
         fallback-host (h2o/config-fallback-host config-ptr)]
     {:handlers (into []
                      (keep (fn [[hostconf-ptr path route-index]]
-                             (let [pathconf (route-path/register-route-path
-                                             hostconf-ptr path
-                                             (header-commands route-index)
-                                             flat-config-ptr
-                                             route-metrics route-index)]
-                               (if-let [route-proxy (nth route-proxies route-index)]
-                                 (do (native-proxy/register! arena pathconf route-proxy
-                                                             (ssl-ctxs (:tls route-proxy)))
-                                     nil)
-                                 (h2o/create-handler pathconf route-index request-callbacks)))))
+                             (if (= challenge-index route-index)
+                               (-> (route-path/register-path hostconf-ptr path mem/null flat-config-ptr)
+                                   (h2o/create-handler route-index request-callbacks))
+                               (let [pathconf (route-path/register-route-path
+                                               hostconf-ptr path
+                                               (header-commands route-index)
+                                               flat-config-ptr
+                                               route-metrics route-index)]
+                                 (if-let [route-proxy (nth route-proxies route-index)]
+                                   (do (native-proxy/register! arena pathconf route-proxy
+                                                               (ssl-ctxs (:tls route-proxy)))
+                                       nil)
+                                   (h2o/create-handler pathconf route-index request-callbacks))))))
                      (for [[hostconf-ptr {:keys [paths]}] (map vector hostconf-ptrs hostconfs)
                            [path route-index] paths]
                        [hostconf-ptr path route-index]))

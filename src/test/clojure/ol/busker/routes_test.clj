@@ -52,7 +52,7 @@
   [{:keys [hostconfs route-ids]} host port]
   (some (fn [hostconf]
           (when (= [host port] ((juxt :host :port) hostconf))
-            (into {} (map (fn [[path index]] [path (route-ids index)])) (:paths hostconf))))
+            (into {} (map (fn [[path index]] [path (get route-ids index :challenge)])) (:paths hostconf))))
         hostconfs))
 
 (deftest default-route-test
@@ -138,6 +138,245 @@
              (entrypoint-hosts t)))
       (is (= {"/" :public} (paths-of t "*" 65535)))
       (is (= {"/" :admin} (paths-of t "*" 65534))))))
+
+(defn- managed
+  "Returns `config` with the managed certificate names `names`."
+  [config names]
+  (-> config
+      (assoc-in [:tls :certificates :manage] names)
+      (assoc-in [:tls :issuers] [{:directory-url "https://acme.example/directory"}])))
+
+(defn- managed-table
+  [names dispatch]
+  (cfg/route-table (cfg/load! (managed (assoc plain-and-tls :dispatch dispatch) names))))
+
+(defn- managed-error-ids
+  [names dispatch]
+  (try
+    (cfg/load! (managed (assoc plain-and-tls :dispatch dispatch) names))
+    #{}
+    (catch clojure.lang.ExceptionInfo e
+      (set (map :error (:errors (ex-data e)))))))
+
+(def ^:private challenge
+  {routes/challenge-path :challenge})
+
+(deftest challenge-path-test
+  (testing "a managed host with a route on both entrypoints splits, with the challenge path only on plain HTTP"
+    (let [t (managed-table ["App.Example.com"] {:app {:match {:host "app.example.com"} :handler ok-handler}})]
+      (is (= {:http [["app.example.com" 80] ["app.example.com" 8080] :fallback]
+              :https [["app.example.com" 443] :fallback]}
+             (entrypoint-hosts t)))
+      (is (= (merge {"/" :app} challenge) (paths-of t "app.example.com" 80)))
+      (is (= {"/" :app} (paths-of t "app.example.com" 443)))
+      (is (= 1 (:challenge-index t)))
+      (is (= [:app] (:route-ids t)))))
+
+  (testing "a request to the bind port of a plain entrypoint, as Pebble sends it, gets only the challenge path"
+    (is (= challenge
+           (paths-of (managed-table ["app.example.com"]
+                                    {:app {:match {:host "app.example.com"} :handler ok-handler}})
+                     "app.example.com" 8080))))
+
+  (testing "a managed host under a wildcard route gets an exact hostconf copying wildcard paths, leaving the wildcard untouched for unmanaged hosts"
+    (let [t (managed-table ["api.example.com"]
+                           {:wild {:match {:host "*.example.com"} :handler ok-handler}
+                            :deep {:match {:host "*.api.example.com"} :handler ok-handler}
+                            :docs {:match {:host "*.example.com" :path "/docs"} :handler ok-handler}})]
+      (is (= {:http [["api.example.com" 8080] ["api.example.com" 65535] ["*.api.example.com" 65535] ["*.example.com" 65535] :fallback]
+              :https [["*.api.example.com" 65535] ["*.example.com" 65535] :fallback]}
+             (entrypoint-hosts t)))
+      (is (= (merge {"/" :wild "/docs" :docs} challenge) (paths-of t "api.example.com" 65535)))
+      (is (= challenge (paths-of t "api.example.com" 8080)))
+      (is (= {"/" :wild "/docs" :docs} (paths-of t "*.example.com" 65535)))))
+
+  (testing "a managed host under a * route gets an exact hostconf copying * paths, leaving * untouched for unmanaged hosts"
+    (let [t (managed-table ["app.example.com"]
+                           {:app {:handler ok-handler}
+                            :static {:match {:path "/static"} :handler ok-handler}})]
+      (is (= {:http [["app.example.com" 8080] ["app.example.com" 65535] ["*" 65535]]
+              :https [["*" 65535]]}
+             (entrypoint-hosts t)))
+      (is (= (merge {"/" :app "/static" :static} challenge) (paths-of t "app.example.com" 65535)))
+      (is (= (merge {"/" :app "/static" :static} challenge) (paths-of t "app.example.com" 8080)))
+      (is (= {"/" :app "/static" :static} (paths-of t "*" 65535)))))
+
+  (testing "a user route id equal to :ol.busker.routes/challenge never collides with the internal challenge marker"
+    (let [dispatch {::routes/challenge {:match {:host "app.example.com"} :handler ok-handler}}
+          t-managed (managed-table ["app.example.com"] dispatch)
+          t-plain (table dispatch)]
+      (is (= [::routes/challenge] (:route-ids t-managed)))
+      (is (= 1 (:challenge-index t-managed)))
+      (is (= {"/" ::routes/challenge routes/challenge-path :challenge}
+             (paths-of t-managed "app.example.com" 80)))
+      (is (= {"/" ::routes/challenge}
+             (paths-of t-managed "app.example.com" 443)))
+      (is (= {"/" ::routes/challenge}
+             (paths-of t-plain "app.example.com" 65535)))))
+
+  (testing "a Unix-only plain entrypoint adds port-80 challenge authority and conflicts with a differing TCP plain entrypoint"
+    (is (contains? (try
+                     (cfg/load! (managed (assoc plain-and-tls
+                                                :entrypoints {:public {:bind ":8080" :tls false}
+                                                              :unix {:bind "unix:/tmp/busker-test.sock" :tls false}}
+                                                :dispatch {:app {:entrypoints #{:public} :handler ok-handler}
+                                                           :admin {:entrypoints #{:unix} :handler ok-handler}})
+                                         ["app.example.com"]))
+                     #{}
+                     (catch clojure.lang.ExceptionInfo e
+                       (set (map :error (:errors (ex-data e))))))
+                   ::routes/route-host-table-conflict)))
+
+  (testing "a managed host with only an HTTPS route gets only the challenge path on plain HTTP"
+    (let [t (managed-table ["app.example.com"]
+                           {:app {:entrypoints #{:https} :handler ok-handler}})]
+      (is (= {:http [["app.example.com" 8080] ["app.example.com" 65535] :fallback]
+              :https [["*" 65535]]}
+             (entrypoint-hosts t)))
+      (is (= challenge (paths-of t "app.example.com" 65535)))))
+
+  (testing "a plain listener on the same port number as a separate TLS listener skips the conflicting non-80 challenge port"
+    (let [t (cfg/route-table
+             (cfg/load! (managed (assoc plain-and-tls
+                                        :entrypoints {:http {:bind "127.0.0.1:8080" :tls false}
+                                                      :https {:bind "127.0.0.2:8080"
+                                                              :tls {:tls-compatibility-mode :modern}}}
+                                        :dispatch {:app {:entrypoints #{:https}
+                                                         :match {:host "app.example.com:8080"}
+                                                         :handler ok-handler}})
+                                 ["app.example.com"])))]
+      (is (= {:http [["app.example.com" 65535] :fallback]
+              :https [["app.example.com" 8080] :fallback]}
+             (entrypoint-hosts t)))
+      (is (= challenge (paths-of t "app.example.com" 65535)))
+      (is (= {"/" :app} (paths-of t "app.example.com" 8080)))))
+
+  (testing "a route binding explicit port 80 on both plain and TLS entrypoints separates the plain challenge hostconf onto port 65535"
+    (let [t (managed-table ["app.example.com"]
+                           {:app {:match {:host "app.example.com:80"} :handler ok-handler}})]
+      (is (= {:http [["app.example.com" 8080] ["app.example.com" 65535] :fallback]
+              :https [["app.example.com" 80] :fallback]}
+             (entrypoint-hosts t)))
+      (is (= (merge {"/" :app} challenge) (paths-of t "app.example.com" 65535)))
+      (is (= {"/" :app} (paths-of t "app.example.com" 80)))))
+
+  (testing "a plain portless managed host avoids colliding with an explicit port-80 TLS host while another TLS host uses port 443"
+    (let [t (cfg/route-table
+             (cfg/load! (managed (assoc plain-and-tls
+                                        :entrypoints {:http {:bind "127.0.0.1:8080" :tls false}
+                                                      :https-80 {:bind "127.0.0.2:80"
+                                                                 :tls {:tls-compatibility-mode :modern}}
+                                                      :https-443 {:bind "127.0.0.2:8443"
+                                                                  :tls {:tls-compatibility-mode :modern}}}
+                                        :dispatch {:plain-app {:entrypoints #{:http}
+                                                               :match {:host "app.example.com"}
+                                                               :handler ok-handler}
+                                                   :tls-80 {:entrypoints #{:https-80}
+                                                            :match {:host "app.example.com:80"}
+                                                            :handler ok-handler}
+                                                   :tls-443 {:entrypoints #{:https-443}
+                                                             :match {:host "app.example.com"}
+                                                             :handler ok-handler}})
+                                 ["app.example.com"])))]
+      (is (= {:http [["app.example.com" 8080] ["app.example.com" 65535] :fallback]
+              :https-80 [["app.example.com" 80] :fallback]
+              :https-443 [["app.example.com" 443] :fallback]}
+             (entrypoint-hosts t)))
+      (is (= (merge {"/" :plain-app} challenge) (paths-of t "app.example.com" 65535)))
+      (is (= {"/" :tls-80} (paths-of t "app.example.com" 80)))
+      (is (= {"/" :tls-443} (paths-of t "app.example.com" 443)))))
+
+  (testing "a portless TLS host keeps port 65535 when another TLS entrypoint binds explicit port 443 and plain HTTP uses port 80"
+    (let [t (cfg/route-table
+             (cfg/load! (managed (assoc plain-and-tls
+                                        :entrypoints {:http {:bind "127.0.0.1:8080" :tls false}
+                                                      :https-portless {:bind "127.0.0.2:8443"
+                                                                       :tls {:tls-compatibility-mode :modern}}
+                                                      :https-443 {:bind "127.0.0.3:8443"
+                                                                  :tls {:tls-compatibility-mode :modern}}}
+                                        :dispatch {:plain-app {:entrypoints #{:http}
+                                                               :match {:host "app.example.com"}
+                                                               :handler ok-handler}
+                                                   :tls-portless {:entrypoints #{:https-portless}
+                                                                  :match {:host "app.example.com"}
+                                                                  :handler ok-handler}
+                                                   :tls-443 {:entrypoints #{:https-443}
+                                                             :match {:host "app.example.com:443"}
+                                                             :handler ok-handler}})
+                                 ["app.example.com"])))]
+      (is (= {:http [["app.example.com" 80] ["app.example.com" 8080] :fallback]
+              :https-portless [["app.example.com" 65535] :fallback]
+              :https-443 [["app.example.com" 443] :fallback]}
+             (entrypoint-hosts t)))
+      (is (= (merge {"/" :plain-app} challenge) (paths-of t "app.example.com" 80)))
+      (is (= {"/" :tls-portless} (paths-of t "app.example.com" 65535)))
+      (is (= {"/" :tls-443} (paths-of t "app.example.com" 443)))))
+
+  (testing "rejects four distinct default-port tables for one managed host because H2O has only ports 80, 443 and 65535"
+    (is (contains? (try
+                     (cfg/load! (managed (assoc plain-and-tls
+                                                :entrypoints {:http {:bind "127.0.0.1:8080" :tls false}
+                                                              :https-80 {:bind "127.0.0.2:80"
+                                                                         :tls {:tls-compatibility-mode :modern}}
+                                                              :https-portless {:bind "127.0.0.2:8443"
+                                                                               :tls {:tls-compatibility-mode :modern}}
+                                                              :https-443 {:bind "127.0.0.3:8443"
+                                                                          :tls {:tls-compatibility-mode :modern}}}
+                                                :dispatch {:plain-app {:entrypoints #{:http}
+                                                                       :match {:host "app.example.com"}
+                                                                       :handler ok-handler}
+                                                           :tls-80 {:entrypoints #{:https-80}
+                                                                    :match {:host "app.example.com:80"}
+                                                                    :handler ok-handler}
+                                                           :tls-portless {:entrypoints #{:https-portless}
+                                                                          :match {:host "app.example.com"}
+                                                                          :handler ok-handler}
+                                                           :tls-443 {:entrypoints #{:https-443}
+                                                                     :match {:host "app.example.com:443"}
+                                                                     :handler ok-handler}})
+                                         ["app.example.com"]))
+                     #{}
+                     (catch clojure.lang.ExceptionInfo e
+                       (set (map :error (:errors (ex-data e))))))
+                   ::routes/route-host-table-conflict)))
+
+  (testing "a wildcard name gets no challenge path, because HTTP-01 cannot validate it"
+    (let [dispatch {:app {:handler ok-handler}}]
+      (is (= (table dispatch) (managed-table ["*.example.com"] dispatch))))))
+
+(deftest challenge-path-errors-test
+  (testing "rejects a route at or under the challenge path on a managed plain HTTP host"
+    (are [route] (contains? (managed-error-ids ["app.example.com"] {:app (assoc route :handler ok-handler)})
+                            ::routes/route-challenge-path-reserved)
+      {:match {:host "app.example.com" :path "/.well-known/acme-challenge"}}
+      {:match {:host "app.example.com" :path "/.well-known/acme-challenge/"}}
+      {:match {:host "app.example.com" :path "/.well-known/acme-challenge/token"}}
+      {:match {:host "*.example.com" :path "/.well-known/acme-challenge"}}
+      {:match {:path "/.well-known/acme-challenge"}}))
+
+  (testing "rejects a plain entrypoint without a route for a managed host next to one with a route for it"
+    (is (contains? (try
+                     (cfg/load! (managed (assoc plain-and-tls
+                                                :entrypoints {:public {:bind ":8080" :tls false}
+                                                              :internal {:bind ":9100" :tls false}}
+                                                :dispatch {:app {:match {:host "app.example.com"}
+                                                                 :entrypoints #{:public}
+                                                                 :handler ok-handler}
+                                                           :other {:match {:host "other.example.com"}
+                                                                   :entrypoints #{:internal}
+                                                                   :handler ok-handler}})
+                                         ["app.example.com"]))
+                     #{}
+                     (catch clojure.lang.ExceptionInfo e
+                       (set (map :error (:errors (ex-data e))))))
+                   ::routes/route-host-table-conflict)))
+
+  (testing "accepts the challenge path on other hosts, on TLS entrypoints and next to it"
+    (are [route] (= #{} (managed-error-ids ["app.example.com"] {:app (assoc route :handler ok-handler)}))
+      {:match {:host "other.example.com" :path "/.well-known/acme-challenge"}}
+      {:match {:host "app.example.com" :path "/.well-known/acme-challenge"} :entrypoints #{:https}}
+      {:match {:host "app.example.com" :path "/.well-known/acme-challenges"}}
+      {:match {:host "app.example.com" :path "/.well-known"}})))
 
 (deftest route-handlers-test
   (testing "handlers resolve in route index order, with symbols resolved to their vars"

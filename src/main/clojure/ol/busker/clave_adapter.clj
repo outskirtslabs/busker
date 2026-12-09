@@ -159,11 +159,11 @@
           (automation/stop system)
           (throw t))))))
 
-(defn wrap-handler
-  [handler runtime]
-  (if-let [solver (:http-solver runtime)]
-    (http-solver/wrap-acme-challenge handler solver)
-    handler))
+(defn challenge-handler
+  "Returns the Ring handler of the HTTP-01 challenges of `runtime`. It
+  answers a pending challenge token with 200 and any other path with 404."
+  [runtime]
+  (http-solver/handler (:http-solver runtime)))
 
 (defn stop!
   [runtime]

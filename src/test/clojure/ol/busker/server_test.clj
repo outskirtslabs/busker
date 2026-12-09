@@ -1021,9 +1021,9 @@
                     clave-adapter/start! (fn [managed-plan]
                                            (swap! calls conj [:start managed-plan])
                                            runtime)
-                    clave-adapter/wrap-handler (fn [handler managed-runtime]
-                                                 (swap! calls conj [:wrap managed-runtime])
-                                                 handler)
+                    clave-adapter/challenge-handler (fn [managed-runtime]
+                                                      (swap! calls conj [:challenge managed-runtime])
+                                                      (fn [_] {:status 404}))
                     clave-adapter/stop! (fn [managed-runtime]
                                           (swap! calls conj [:stop managed-runtime])
                                           nil)]
@@ -1038,7 +1038,7 @@
           (is (= 200 (:status (req :get "/")))))
         (is (= [[:build ["example.com"]]
                 [:start plan]
-                [:wrap runtime]
+                [:challenge runtime]
                 [:stop runtime]]
                @calls))))))
 
@@ -1148,7 +1148,6 @@
                       (swap! events conj :freed))
                     clave-adapter/build-managed-plan (fn [_] nil)
                     clave-adapter/start! (fn [_] nil)
-                    clave-adapter/wrap-handler (fn [handler _] handler)
                     clave-adapter/stop! (fn [_] nil)]
         (with-server [_server (test-server (fn [_] {:status 200 :body "ok"})
                                            :entrypoints {:plain {:bind (str "127.0.0.1:" (plain-port))
@@ -1178,7 +1177,6 @@
                       {:subject-names ["fallback.example"]
                        :clave-config {:issuers [{:directory-url "https://acme.example/directory"}]}})
                     clave-adapter/start! (fn [_] runtime)
-                    clave-adapter/wrap-handler (fn [handler _] handler)
                     clave-adapter/stop! (fn [_] nil)]
         (with-server [_server (busker/start!
                                {:tls {:certificates {:manage ["fallback.example"]}
@@ -1215,7 +1213,6 @@
                       {:subject-names ["fallback.example"]
                        :clave-config {:issuers [{:directory-url "https://acme.example/directory"}]}})
                     clave-adapter/start! (fn [_] runtime)
-                    clave-adapter/wrap-handler (fn [handler _] handler)
                     clave-adapter/stop! (fn [_] nil)]
         (with-server [_server (busker/start!
                                {:tls {:certificates {:manage ["fallback.example"]}

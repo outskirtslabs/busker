@@ -403,7 +403,6 @@
                       {:subject-names ["fallback.example"]
                        :clave-config {:issuers [{:directory-url "https://acme.example/directory"}]}})
                     clave-adapter/start! (fn [_] runtime)
-                    clave-adapter/wrap-handler (fn [handler _] handler)
                     clave-adapter/stop! (fn [_] nil)]
         (let [server (busker/start!
                       {:tls {:certificates {:manage ["fallback.example"]}

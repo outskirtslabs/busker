@@ -112,6 +112,11 @@ A DNS subject name for which Busker should obtain and renew a certificate.
 Wildcard subject names are managed subject names as well.
 Avoid: Domain, hostname
 
+`Challenge path`:
+The path `/.well-known/acme-challenge` that each plain entrypoint serves for each managed subject name that is not a wildcard.
+libh2o sends its requests to the HTTP-01 handler of certificate automation, not to a route.
+Avoid: ACME route
+
 `Managed certificate`:
 A certificate obtained and renewed by certificate automation for a managed subject name.
 Avoid: Automatic certificate

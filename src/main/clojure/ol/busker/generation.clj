@@ -370,8 +370,9 @@
 (defn- prepare-generation-state
   [compiled-config cert-runtime listener-pool generation-id memory-ticket-service]
   (let [{:keys [n-workers max-connections]} compiled-config]
-    {::route-handlers (mapv #(some-> % (clave-adapter/wrap-handler cert-runtime))
-                            (config/route-handlers compiled-config))
+    {::route-handlers (cond-> (config/route-handlers compiled-config)
+                        (:challenge-index (config/route-table compiled-config))
+                        (conj (clave-adapter/challenge-handler cert-runtime)))
      ::generation-id generation-id
      ::config compiled-config
      ::cert-runtime cert-runtime

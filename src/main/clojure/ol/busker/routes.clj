@@ -15,10 +15,15 @@
   - A host without a port uses port 65535, which matches the default port of
     the request scheme. When plain and TLS entrypoints need different path
     tables for it, plain entrypoints use port 80 and TLS entrypoints use
-    port 443.
+    port 443. When an explicit port-80 TLS hostconf or an explicit port-443
+    hostconf already uses that port with a different path table, the
+    conflicting default-port side uses port 65535 instead when port 65535
+    is free.
   - Each distinct path table of `\"*\"` gets a separate hostconf. H2O picks
     `\"*\"` as the default host whatever its port, so these hostconfs use the
-    ports 65535, 65534 and so on."
+    ports 65535, 65534 and so on.
+  - Plain entrypoints bind the ACME HTTP-01 challenge path for each managed
+    name, see [[with-challenge-paths]]."
   (:require
    [clojure.string :as str]
    [ol.busker.route-headers :as route-headers])
@@ -29,6 +34,10 @@
 
 (def default-match
   {:host "*" :path "/"})
+
+(def challenge-path
+  "The path prefix of ACME HTTP-01 challenges, RFC 8555 section 8.3."
+  "/.well-known/acme-challenge")
 
 (def ^:private route-keys
   #{:entrypoints :match :handler :proxy :headers})
@@ -223,51 +232,6 @@
                   :host name
                   :ports (vec (sort-by str ports))})))
 
-(defn- placements
-  "Returns one placement for each host that each entrypoint binds, as
-  `{:entrypoint :host :table}`, in entrypoint order. `:table` is a sorted map
-  of normalized path to route id. `:host` has the `:port` of the hostconf
-  that the entrypoint uses."
-  [entrypoint-ids tls-entrypoint? bindings]
-  (let [entrypoint-index (zipmap entrypoint-ids (range))
-        placements (->> bindings
-                        (group-by (juxt :entrypoint (comp host-key :host)))
-                        (map (fn [[[entrypoint-id] same]]
-                               {:entrypoint entrypoint-id
-                                :host (:host (first same))
-                                :table (into (sorted-map) (map (juxt :path :route)) same)}))
-                        (sort-by (comp entrypoint-index :entrypoint)))
-        by-name (group-by (comp :name :host) placements)
-        port-of (fn [{:keys [entrypoint host table]}]
-                  (let [same-name (by-name (:name host))]
-                    (cond
-                      (:port host)
-                      (:port host)
-
-                      (= :any (:kind host))
-                      (- 65535 (.indexOf ^java.util.List (vec (distinct (map :table same-name))) table))
-
-                      :else
-                      (let [portless (remove (comp :port :host) same-name)
-                            split? (and (some (comp tls-entrypoint? :entrypoint) portless)
-                                        (not-every? (comp tls-entrypoint? :entrypoint) portless)
-                                        (< 1 (count (distinct (map :table portless)))))]
-                        (cond
-                          (not split?) 65535
-                          (tls-entrypoint? entrypoint) 443
-                          :else 80)))))]
-    (mapv #(assoc-in % [:host :port] (port-of %)) placements)))
-
-(defn- shared-host-errors
-  [placements]
-  (for [[{:keys [name port]} same] (group-by :host placements)
-        :when (< 1 (count (distinct (map :table same))))]
-    (route-error ::route-host-table-conflict
-                 "Entrypoints that share a host and port must bind the same paths to the same routes."
-                 {:host name
-                  :port port
-                  :entrypoints (mapv :entrypoint same)})))
-
 (defn- host-order
   "Sort key of a hostconf in an entrypoint's hosts array."
   [{:keys [name port kind]}]
@@ -276,43 +240,254 @@
     :wildcard [1 (- (count name)) name port]
     :any [2 0 name port]))
 
+(defn- host-placements
+  "Returns one placement for each host that each entrypoint binds, as
+  `{:entrypoint :host :table}`, in entrypoint order. `:table` is a sorted map
+  of normalized path to route id."
+  [entrypoint-ids bindings]
+  (let [entrypoint-index (zipmap entrypoint-ids (range))]
+    (->> bindings
+         (group-by (juxt :entrypoint (comp host-key :host)))
+         (map (fn [[[entrypoint-id] same]]
+                {:entrypoint entrypoint-id
+                 :host (:host (first same))
+                 :table (into (sorted-map) (map (juxt :path :route)) same)}))
+         (sort-by (comp entrypoint-index :entrypoint))
+         vec)))
+
+(defn- challenge-names
+  "Returns the managed certificate names that can get HTTP-01 challenges, as
+  host names in the form of [[parse-host]]. RFC 8555 section 8.3 does not
+  allow HTTP-01 for a wildcard name."
+  [managed-names]
+  (->> managed-names
+       (filter string?)
+       (keep #(parse-host (if (str/includes? % ":") (str "[" % "]") %)))
+       (filter #(and (= :exact (:kind %)) (nil? (:port %))))
+       (map :name)
+       distinct))
+
+(defn- selects?
+  "Returns true when H2O selects the hostconf of `host` for a plain HTTP
+  request to `host-name` and `port`, before it tries the hosts after it."
+  [{:keys [name port kind]} host-name request-port]
+  (case kind
+    :any true
+    :exact (and (= (or port 80) request-port)
+                (= name host-name))
+    :wildcard (and (= (or port 80) request-port)
+                   (< (dec (count name)) (count host-name))
+                   (str/ends-with? host-name (subs name 1)))))
+
+(defn- challenge-authorities
+  "Returns `{:entrypoint :name :port :source}` for each authority of a plain
+  entrypoint where a CA can send the HTTP-01 challenge of a managed name.
+  `:port` is 80, or a bind port of the entrypoint for a CA such as Pebble
+  that sends its challenges to another port, except a non-80 bind port that
+  a TLS entrypoint explicitly binds for that name. `:source` is the
+  placement that H2O selects for the authority without the challenge path,
+  or nil."
+  [{:keys [entrypoint-ids tls-entrypoint? bind-ports managed-names]} placements]
+  (let [names (challenge-names managed-names)
+        by-entrypoint (group-by :entrypoint placements)
+        tls-explicit (into #{}
+                           (for [{:keys [entrypoint host]} placements
+                                 :when (and (tls-entrypoint? entrypoint)
+                                            (= :exact (:kind host))
+                                            (:port host))]
+                             [(:name host) (:port host)]))]
+    (for [entrypoint-id entrypoint-ids
+          :when (not (tls-entrypoint? entrypoint-id))
+          :let [hosts (sort-by (comp host-order :host) (by-entrypoint entrypoint-id))
+                extra-ports (remove #{65535} (bind-ports entrypoint-id))]
+          name names
+          ;; H2O parses an authority port of 65535 or more as invalid.
+          port (distinct (cons 80 (remove #(contains? tls-explicit [name %]) extra-ports)))]
+      {:entrypoint entrypoint-id
+       :name name
+       :port port
+       :source (first (filter #(selects? (:host %) name port) hosts))})))
+
+(defn- challenge-path?
+  [path]
+  (or (= challenge-path path)
+      (str/starts-with? path (str challenge-path "/"))))
+
+(defn- placement-key
+  [{:keys [entrypoint host]}]
+  [entrypoint (host-key host)])
+
+(def ^:private challenge-marker
+  "Private non-keyword sentinel for the HTTP-01 challenge path in placement
+  tables so it cannot collide with any user route id keyword."
+  (Object.))
+
+(defn- with-challenge-paths
+  "Adds the challenge path for each authority of [[challenge-authorities]].
+  An existing exact placement for that name and port gets the challenge path
+  in place. When only a wildcard or `\"*\"` placement matches (or none
+  matches), the authority gets a new exact placement for that name and port
+  carrying any inherited paths from `source` plus the challenge path, leaving
+  the wildcard or `\"*\"` hostconf untouched for unmanaged hosts."
+  [placements authorities]
+  (reduce (fn [placements {:keys [entrypoint name port source]}]
+            (let [target-host {:name name :port (when (not= 80 port) port) :kind :exact}]
+              (if (and source
+                       (= :exact (get-in source [:host :kind]))
+                       (= (or (get-in source [:host :port]) 80) port))
+                (mapv #(cond-> %
+                         (= (placement-key source) (placement-key %))
+                         (update :table assoc challenge-path challenge-marker))
+                      placements)
+                (conj placements
+                      {:entrypoint entrypoint
+                       :host target-host
+                       :table (assoc (or (:table source) (sorted-map))
+                                     challenge-path challenge-marker)}))))
+          placements
+          authorities))
+
+(defn- assign-ports
+  "Sets the `:port` of the hostconf that each placement uses."
+  [tls-entrypoint? placements]
+  (let [by-name (group-by (comp :name :host) placements)
+        port-of (fn [{:keys [entrypoint host table]}]
+                  (let [same-name (by-name (:name host))
+                        tls-80-tables (when (not= :any (:kind host))
+                                        (into #{}
+                                              (comp (filter #(and (tls-entrypoint? (:entrypoint %))
+                                                                  (= 80 (get-in % [:host :port]))))
+                                                    (map :table))
+                                              same-name))
+                        plain-80-uses-default?
+                        (boolean
+                         (and (seq tls-80-tables)
+                              (some #(and (not (tls-entrypoint? (:entrypoint %)))
+                                          (contains? #{nil 80} (get-in % [:host :port]))
+                                          (not (contains? tls-80-tables (:table %))))
+                                    same-name)))
+                        explicit-443-tables (when (not= :any (:kind host))
+                                              (into #{}
+                                                    (comp (filter #(= 443 (get-in % [:host :port])))
+                                                          (map :table))
+                                                    same-name))
+                        tls-portless-uses-default?
+                        (boolean
+                         (and (not plain-80-uses-default?)
+                              (seq explicit-443-tables)
+                              (some #(and (tls-entrypoint? (:entrypoint %))
+                                          (nil? (get-in % [:host :port]))
+                                          (not (contains? explicit-443-tables (:table %))))
+                                    same-name)))]
+                    (cond
+                      (= :any (:kind host))
+                      (- 65535 (.indexOf ^java.util.List (vec (distinct (map :table same-name))) table))
+
+                      (and plain-80-uses-default?
+                           (= 80 (:port host))
+                           (not (tls-entrypoint? entrypoint)))
+                      65535
+
+                      (:port host)
+                      (:port host)
+
+                      :else
+                      (let [portless (remove (comp :port :host) same-name)
+                            split? (or plain-80-uses-default?
+                                       (and (some (comp tls-entrypoint? :entrypoint) portless)
+                                            (not-every? (comp tls-entrypoint? :entrypoint) portless)
+                                            (< 1 (count (distinct (map :table portless))))))]
+                        (cond
+                          (not split?) 65535
+                          (tls-entrypoint? entrypoint) (if tls-portless-uses-default? 65535 443)
+                          plain-80-uses-default? 65535
+                          :else 80)))))]
+    (mapv #(assoc-in % [:host :port] (port-of %)) placements)))
+
+(defn- placements
+  "Returns the challenge authorities and the placements of `bindings`, with
+  the challenge paths and the hostconf ports."
+  [{:keys [entrypoint-ids tls-entrypoint?] :as context} bindings]
+  (let [placements (host-placements entrypoint-ids bindings)
+        authorities (challenge-authorities context placements)]
+    {:authorities authorities
+     :placements (assign-ports tls-entrypoint? (with-challenge-paths placements authorities))}))
+
+(defn- challenge-path-errors
+  [authorities]
+  (distinct
+   (for [{:keys [entrypoint source]} authorities
+         [path route-id] (:table source)
+         :when (challenge-path? path)]
+     (route-error ::route-challenge-path-reserved
+                  "Routes must not bind /.well-known/acme-challenge or a path under it on a plain entrypoint and host that serve a managed certificate name."
+                  {:route route-id
+                   :entrypoint entrypoint
+                   :host (get-in source [:host :name])
+                   :path path}))))
+
+(defn- shared-host-errors
+  [placements]
+  (for [[{:keys [name port]} same] (group-by :host placements)
+        :when (< 1 (count (distinct (map :table same))))]
+    (route-error ::route-host-table-conflict
+                 (if (some #(contains? (:table %) challenge-path) same)
+                   "Plain entrypoints that serve the ACME challenges of a managed name share its hostconf, so they must bind the same paths to the same routes for it."
+                   "Entrypoints that share a host and port must bind the same paths to the same routes.")
+                 {:host name
+                  :port port
+                  :entrypoints (mapv :entrypoint same)})))
+
 (defn errors
-  "Returns the validation errors of `dispatch` for the entrypoint ids
-  `entrypoint-ids`, the predicate `tls-entrypoint?` of an entrypoint id, and
-  optional `compress?` flag."
-  ([entrypoint-ids tls-entrypoint? dispatch]
-   (errors entrypoint-ids tls-entrypoint? false dispatch))
-  ([entrypoint-ids tls-entrypoint? compress? dispatch]
-   (if-not (map? dispatch)
-     [(route-error ::dispatch-not-map
-                   ":dispatch must be a map of route id to route."
-                   {:dispatch-type (some-> dispatch class .getName)})]
-     (let [shape-errors (into [] (mapcat (partial route-shape-errors entrypoint-ids compress?)) dispatch)]
-       (if (seq shape-errors)
-         shape-errors
-         (let [bindings (bindings entrypoint-ids (sort (keys dispatch)) dispatch)]
-           (-> []
-               (into (duplicate-errors bindings))
-               (into (default-port-collision-errors bindings))
-               (into (shared-host-errors (placements entrypoint-ids tls-entrypoint? bindings))))))))))
+  "Returns the validation errors of `dispatch` in `context`, see
+  [[compile-table]]."
+  [{:keys [entrypoint-ids compress?] :as context} dispatch]
+  (if-not (map? dispatch)
+    [(route-error ::dispatch-not-map
+                  ":dispatch must be a map of route id to route."
+                  {:dispatch-type (some-> dispatch class .getName)})]
+    (let [shape-errors (into [] (mapcat (partial route-shape-errors entrypoint-ids compress?)) dispatch)]
+      (if (seq shape-errors)
+        shape-errors
+        (let [bindings (bindings entrypoint-ids (sort (keys dispatch)) dispatch)
+              {:keys [authorities placements]} (placements context bindings)]
+          (-> []
+              (into (duplicate-errors bindings))
+              (into (default-port-collision-errors bindings))
+              (into (challenge-path-errors authorities))
+              (into (shared-host-errors placements))))))))
 
 (defn compile-table
-  "Compiles a valid `dispatch` into the data for native registration:
+  "Compiles a valid `dispatch` into the data for native registration.
+  `context` is a map with:
+
+  - `:entrypoint-ids` - the entrypoint ids in entrypoint index order.
+  - `:tls-entrypoint?` - true for the id of a TLS entrypoint.
+  - `:bind-ports` - the TCP bind ports of each entrypoint id.
+  - `:managed-names` - the managed certificate names. Plain entrypoints
+    serve the HTTP-01 challenges of these names at
+    `/.well-known/acme-challenge`.
+  - `:compress?` - true when responses can be compressed.
+
+  Returns:
 
   - `:route-ids` - the route ids in route index order.
   - `:route-headers` - the static header commands of each route, in route
     index order, see [[ol.busker.route-headers/commands]].
+  - `:challenge-index` - the route index of the HTTP-01 challenge handler,
+    after the routes, or nil when no hostconf has a challenge path. This
+    index has no route id, headers or counters.
   - `:hostconfs` - each hostconf to register, in order, as `{:host :port
     :strict? :paths}`. `:paths` lists `[normalized-path route-index]`.
   - `:entrypoints` - for each id of `entrypoint-ids`, in order, `{:id
     :hosts :fallback?}`. `:hosts` lists hostconf indexes in the order of the
     entrypoint's hosts array. `:fallback?` is true when the array ends with
     `globalconf->fallback_host`."
-  [entrypoint-ids tls-entrypoint? dispatch]
+  [{:keys [entrypoint-ids] :as context} dispatch]
   (let [route-ids (vec (sort (keys dispatch)))
-        route-index (zipmap route-ids (range))
-        placements (placements entrypoint-ids tls-entrypoint?
-                               (bindings entrypoint-ids route-ids dispatch))
+        {:keys [authorities placements]} (placements context (bindings entrypoint-ids route-ids dispatch))
+        challenge-index (when (seq authorities) (count route-ids))
+        route-index (assoc (zipmap route-ids (range)) challenge-marker challenge-index)
         hostconfs (->> placements
                        (map (juxt :host :table))
                        distinct
@@ -322,6 +497,7 @@
         by-entrypoint (group-by :entrypoint placements)]
     {:route-ids route-ids
      :route-headers (mapv #(route-headers/commands (get-in dispatch [% :headers])) route-ids)
+     :challenge-index challenge-index
      :hostconfs (mapv (fn [[{:keys [name port kind]} table]]
                         {:host name
                          :port port

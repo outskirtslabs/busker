@@ -91,21 +91,28 @@
   ^MemorySegment [arena route-count]
   (ffi/alloc arena (* (long route-count) (long (route-metrics-size))) 64))
 
-(defn register-route-path
+(defn register-path
   "Registers `path` on the hostconf at `hostconf-ptr` with the header
-  commands `headers` from [[create-header-commands]], response compression
-  when `flat-config-ptr` enables it, and a logger that counts each request in
-  the counters of `route-index` in `route-metrics`. Returns the path for the
-  route's handler."
+  commands `headers` from [[create-header-commands]] and response compression
+  when `flat-config-ptr` enables it. Returns the path."
+  [hostconf-ptr path headers flat-config-ptr]
+  (let [pathconf (with-open [scratch (ffi/confined-arena)]
+                   (register-route-path* hostconf-ptr (ffi/string->ptr scratch path)
+                                         headers flat-config-ptr))]
+    (when (ffi/null? pathconf)
+      (throw (ex-info "Could not register a native path" {:path path})))
+    pathconf))
+
+(defn register-route-path
+  "Registers `path` as [[register-path]] does, with a logger that counts
+  each request in the counters of `route-index` in `route-metrics`. Returns
+  the path for the route's handler."
   [hostconf-ptr path headers flat-config-ptr route-metrics route-index]
-  (with-open [scratch (ffi/confined-arena)]
-    (let [pathconf (register-route-path* hostconf-ptr (ffi/string->ptr scratch path)
-                                         headers flat-config-ptr)
-          size (long (route-metrics-size))]
-      (when (or (ffi/null? pathconf)
-                (ffi/null? (register-route-logger*
-                            pathconf
-                            (ffi/slice route-metrics (* size (long route-index)) size))))
-        (throw (ex-info "Could not register the native path of a route"
-                        {:path path :route-index route-index})))
-      pathconf)))
+  (let [pathconf (register-path hostconf-ptr path headers flat-config-ptr)
+        size (long (route-metrics-size))]
+    (when (ffi/null? (register-route-logger*
+                      pathconf
+                      (ffi/slice route-metrics (* size (long route-index)) size)))
+      (throw (ex-info "Could not register the native path of a route"
+                      {:path path :route-index route-index})))
+    pathconf))
