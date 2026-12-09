@@ -1,14 +1,14 @@
 (ns ol.busker.proxy-test
   "A `:proxy` route forwards requests to its targets in C with stock
   `lib/handler/proxy.c`, on every downstream protocol, with no JVM upcall."
-  {:clj-kondo/config '{:lint-as {ol.busker.proxy-test/with-servers clojure.core/let}}}
+  {:clj-kondo/config '{:lint-as {ol.busker.proxy-fixtures/with-servers clojure.core/let}}}
   (:require
-   [clojure.edn :as edn]
-   [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [ol.busker :as busker]
    [ol.busker.generation :as generation]
+   [ol.busker.proxy-fixtures :refer [fetch fetch-edn localhost-ca-file proxy-server-config
+                                     start-proxy! start-upstream! upstream-url with-servers]]
    [ol.busker.request :as request]
    [ol.busker.test-utils :as util])
   (:import
@@ -18,107 +18,6 @@
    [java.nio.charset StandardCharsets]))
 
 (set! *warn-on-reflection* true)
-
-(def ^:private localhost-cert-dir
-  "src/test/fixtures/certs/localhost")
-
-(def ^:private localhost-ca-file
-  "The leaf certificate of `localhost` and the minica root that signs it."
-  (.getAbsolutePath (io/file localhost-cert-dir "chain.pem")))
-
-(defn- start-upstream!
-  "Starts a Busker server that answers every request with the EDN of `id`,
-  the URI, the query, the host and the request headers. With `:tls`, it
-  serves https with the `localhost` certificate, on both loopback addresses
-  because `localhost` can resolve to either. `:handler` replaces the default
-  handler."
-  [id & {:keys [tls handler]}]
-  (let [port (util/free-port)
-        handler (or handler
-                    (fn [req]
-                      {:status 200
-                       :headers {"content-type" "application/edn"}
-                       :body (pr-str {:id id
-                                      :uri (:uri req)
-                                      :query (:query-string req)
-                                      :host (:server-name req)
-                                      :headers (:headers req)})}))
-        server (busker/start!
-                (cond-> {:entrypoints {:up {:bind [(str "127.0.0.1:" port) (str "[::1]:" port)]
-                                            :tls (if tls {:tls-compatibility-mode :modern} false)
-                                            :http3? false}}
-                         :dispatch {:app {:handler handler}}}
-                  tls (assoc :tls {:certificates
-                                   {:load [{:type :pem
-                                            :cert-file (str localhost-cert-dir "/cert.pem")
-                                            :key-file (str localhost-cert-dir "/key.pem")}]}})))]
-    (if tls
-      (util/wait-for-curl-ready! :https :h1 port "/" :host "localhost")
-      (util/wait-for-curl-ready! :http :h1 port "/"))
-    {:server server :port port}))
-
-(defn- proxy-config
-  "Returns the config of a Busker server with plain and TLS entrypoints on
-  `ports`, and `config` merged over it."
-  [ports config]
-  (util/with-static-tls
-    (merge {:entrypoints {:http {:bind (str "127.0.0.1:" (:http ports)) :tls false}
-                          :https {:bind (str "127.0.0.1:" (:https ports))
-                                  :http3? true
-                                  :tls {:tls-compatibility-mode :modern}}}}
-           config)))
-
-(defn- start-proxy!
-  "Starts a Busker server with plain and TLS entrypoints and `config` merged
-  over it. Returns the server and the port of each scheme."
-  [config]
-  (let [ports {:http (util/free-port) :https (util/free-port)}
-        server (busker/start! (proxy-config ports config))]
-    (util/wait-for-port-open! "127.0.0.1" (:http ports))
-    (util/wait-for-port-open! "127.0.0.1" (:https ports))
-    {:server server :ports ports}))
-
-(defn- stop-server!
-  [{:keys [server]}]
-  (if (instance? ServerSocket server)
-    (.close ^ServerSocket server)
-    (busker/stop! server)))
-
-(defmacro ^:private with-servers
-  "Binds each name to the result of its start form, runs `body` and stops
-  every server in reverse order."
-  [bindings & body]
-  (if (empty? bindings)
-    `(do ~@body)
-    (let [[sym form & more] bindings]
-      `(let [~sym ~form]
-         (try
-           (with-servers [~@more] ~@body)
-           (finally
-             (stop-server! ~sym)))))))
-
-(defn- fetch
-  "Sends one request over `[scheme proto]`. Returns `{:status :body}`."
-  [[scheme proto] ports path & {:keys [args max-time] :or {max-time 10}}]
-  (let [result (util/curl scheme (if (= :h2c proto) nil proto) (ports scheme) path
-                          :max-time max-time
-                          :args (cond-> (into ["-w" "\n%{http_code}"] args)
-                                  (= :h2c proto) (conj "--http2-prior-knowledge")))
-        out (:out result)
-        split (str/last-index-of out "\n")]
-    (is (= 0 (:exit result)) (str "curl failed: " (:err result)))
-    {:status (parse-long (subs out (inc split)))
-     :body (subs out 0 split)}))
-
-(defn- fetch-edn
-  [protocol ports path & opts]
-  (let [{:keys [status body]} (apply fetch protocol ports path opts)]
-    (is (= 200 status) body)
-    (edn/read-string body)))
-
-(defn- upstream-url
-  [{:keys [port]} & {:keys [scheme host path] :or {scheme "http" host "127.0.0.1" path ""}}]
-  (str scheme "://" host ":" port path))
 
 (deftest protocols-and-request-headers-test
   (testing "every downstream protocol reaches the upstream with the route's header commands and the target path"
@@ -567,7 +466,7 @@
                    tunnel-up (start-tunnel-upstream!)]
       (let [ports {:http (util/free-port) :https (util/free-port)}
             config (fn [n]
-                     (proxy-config
+                     (proxy-server-config
                       ports
                       {:n-workers 4
                        :proxy {:tls {:ca-file localhost-ca-file}}
