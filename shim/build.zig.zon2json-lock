@@ -1,13 +1,13 @@
 {
-  "h2o-0.0.1-7Fp7SuR-AAAbSOYMfMwRgyoAEf5PY0B66iaBHvxgvWMQ": {
+  "h2o-0.0.1-7Fp7SlSFAADEXAQmfh4FnTZBP1Eqz3c3g9sKAqtI_CTj": {
     "name": "h2o-zig",
-    "url": "git+https://github.com/outskirtslabs/h2o-zig.git#fd667189c26885abd7744d31a023c87a31351d88",
-    "hash": "sha256-eydS4sJSv2gZICYpsSmnVvP/rsDDfTodGW3woUQUD5U="
+    "url": "git+https://github.com/outskirtslabs/h2o-zig.git#701d19fe20ddf6e099602b3f2db801a5ed9d48d3",
+    "hash": "sha256-K+Eq3ZsVm1W0pe625U9P8q7DdVdvORSmISq1BlDekJE="
   },
-  "N-V-__8AAE0UqgH8s_ROHnd7IKy9t2hzKsqk4PavH0jwER4g": {
+  "N-V-__8AAMjCrAEyxTtBak9i2KhQta2oZLqpVT5RjEXTu8LM": {
     "name": "h2o",
-    "url": "git+https://github.com/h2o/h2o.git?ref=master#d3e43fcf00c3e6b17826b95d2d362d646185918a",
-    "hash": "sha256-wj4Sqloqm5QWnWgb0kZwiAm3EGcLA/zAgOj+PITvDHM="
+    "url": "git+https://github.com/h2o/h2o.git?ref=master#52a347613224200d184b8272815bc5fa8cdd5878",
+    "hash": "sha256-j2RCYgRTFidDxebpKR4sqNmYsnAG/aX9K2iA+FYlELA="
   },
   "N-V-__8AADdLBADNETOk9pvYZ-k7F8a08-U43YCrYSlxu621": {
     "name": "wslay",
@@ -34,15 +34,15 @@
     "url": "git+https://github.com/facebook/zstd.git?ref=v1.5.7#f8745da6ff1ad1e7bab384bd1f9d742439278e99",
     "hash": "sha256-h35u+KqPsc9xZQ7xJu15M4etPnBIM33NUVG4NKzMZHw="
   },
-  "boringssl-0.20261105.0-EhtkNTQ1AADKx8ZO75HAt0GTksOmAT4-Shqwg7HjfofM": {
+  "boringssl-0.20261208.0-EhtkNTQ1AAAE4nmbR-1LuEELVHQCZIjskI42qF1zimpP": {
     "name": "boringssl",
-    "url": "git+https://github.com/Ramblurr/boringssl.git?ref=h2o-zig/boringssl-0.20261105.0-pic#37355b67728e80e48d11803cbf9d7c3a8ab82b9a",
-    "hash": "sha256-Wu6yup74FfWA/8R8gly4GedPAaV1XedSDQy1aB69y/w="
+    "url": "git+https://github.com/Ramblurr/boringssl.git?ref=h2o-zig/boringssl-0.20261208.0-pic#37421e0a2ec3c4628c734b2599f1b46e16360e15",
+    "hash": "sha256-R6aQS+ec9n0GEWMxcGiBR6/LHeDpri70bKkZI9vjZu0="
   },
-  "N-V-__8AAOmbgA5EZOl7Ab5SwaV3OYkpkxc8qGL5-G75QWBM": {
+  "N-V-__8AAMzIvA6fryyLx1g2AZDZbk0PI8w-RxA5gHAU5K4R": {
     "name": "boringssl",
-    "url": "https://github.com/google/boringssl/archive/3dc4b63808921e914a3fb1fa61869abc3938781b.tar.gz",
-    "hash": "sha256-ns4yfVn4PV5gU12y6re1RE5T5tamp9RQuHJ/Me9Pa0A="
+    "url": "https://github.com/google/boringssl/archive/c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94.tar.gz",
+    "hash": "sha256-Qqu6ENGbaowRIlbLz7rs5oTCiUos1UidUOcRN434Hh8="
   },
   "nasm-3.0.1-B_NnpSJUAABp8P_x6B1dPmYEcBVlfF06ZpyWcCvl461C": {
     "name": "nasm",
