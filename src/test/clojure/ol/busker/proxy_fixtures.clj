@@ -1,6 +1,6 @@
 (ns ol.busker.proxy-fixtures
-  "Upstream and proxy servers for the tests of `:proxy` routes and
-  `ol.busker.proxy/forward`."
+  "Upstream and proxy servers for the tests of `:proxy` routes,
+  `ol.busker.proxy/forward` and `ol.busker.client/request`."
   (:require
    [clojure.edn :as edn]
    [clojure.java.io :as io]
@@ -9,7 +9,11 @@
    [ol.busker :as busker]
    [ol.busker.test-utils :as util])
   (:import
-   [java.net ServerSocket]))
+   [java.io ByteArrayOutputStream InputStream IOException OutputStream]
+   [java.net InetAddress ServerSocket SocketException]
+   [java.nio.charset StandardCharsets]
+   [java.security MessageDigest]
+   [java.util.concurrent.atomic AtomicLong]))
 
 (set! *warn-on-reflection* true)
 
@@ -119,3 +123,92 @@
   "Returns the URL of the upstream server `up`."
   [{:keys [port]} & {:keys [scheme host path] :or {scheme "http" host "127.0.0.1" path ""}}]
   (str scheme "://" host ":" port path))
+
+(defn- read-head
+  "Reads one request head from `in` and, when `drain-body?` is true, skips its
+  body. Returns nil at the end of the stream."
+  [^InputStream in drain-body?]
+  (let [head (ByteArrayOutputStream.)]
+    (loop [crlfs 0]
+      (let [b (.read in)]
+        (when-not (neg? b)
+          (.write head b)
+          (let [crlfs (long (cond (and (= b 10) (= crlfs 1)) 2
+                                  (= b 10) 1
+                                  (= b 13) crlfs
+                                  :else 0))]
+            (if (= 2 crlfs)
+              (let [head (.toString head "ISO-8859-1")
+                    length (when drain-body?
+                             (some->> head (re-find #"(?im)^content-length:\s*(\d+)") second parse-long))]
+                (when length (.skipNBytes in length))
+                head)
+              (recur crlfs))))))))
+
+(defn start-raw-upstream!
+  "Starts a loopback server that calls `(respond head out socket)` with the
+  head of each request it reads, until the connection closes. Pass
+  `:drain-body? false` to respond as soon as the request head arrives without
+  draining its body. Returns the server socket."
+  [respond & {:keys [drain-body?] :or {drain-body? true}}]
+  (let [server (ServerSocket. 0 128 (InetAddress/getByName "127.0.0.1"))]
+    (Thread/startVirtualThread
+     (fn []
+       (try
+         (loop []
+           (let [socket (.accept server)]
+             (Thread/startVirtualThread
+              (fn []
+                (try
+                  (with-open [socket socket]
+                    (let [in (.getInputStream socket)
+                          out (.getOutputStream socket)]
+                      (loop []
+                        (when-let [head (read-head in drain-body?)]
+                          (respond head out socket)
+                          (when-not (.isClosed socket)
+                            (recur))))))
+                  (catch IOException _ nil))))
+             (recur)))
+         (catch SocketException _ nil))))
+    server))
+
+(defn write-ascii
+  "Writes `s` to `out` as ISO-8859-1 and flushes."
+  [^OutputStream out ^String s]
+  (.write out (.getBytes s StandardCharsets/ISO_8859_1))
+  (.flush out))
+
+(defn pattern-byte
+  "Returns byte `i` of the test body pattern, which repeats a to z."
+  ^long [^long i]
+  (+ 97 (mod i 26)))
+
+(defn write-pattern!
+  "Writes `n` pattern bytes to `out` and counts them in `written`."
+  [^OutputStream out ^long n ^AtomicLong written]
+  (let [chunk (byte-array 65536)]
+    (loop [sent 0]
+      (when (< sent n)
+        (let [len (int (min 65536 (- n sent)))]
+          (dotimes [i len]
+            (aset chunk i (unchecked-byte (pattern-byte (+ sent i)))))
+          (.write out chunk 0 len)
+          (.addAndGet written len)
+          (recur (+ sent len)))))
+    (.flush out)))
+
+(defn sha256
+  "Returns the SHA-256 of `bytes` in hex."
+  ^String [^bytes bytes]
+  (format "%064x" (BigInteger. 1 (.digest (MessageDigest/getInstance "SHA-256") bytes))))
+
+(defn pattern-sha256
+  "Returns the SHA-256 of the first `n` pattern bytes in hex."
+  [n]
+  (sha256 (byte-array (map #(unchecked-byte (pattern-byte %)) (range n)))))
+
+(defn raw-port
+  "Returns the port of the server of [[start-raw-upstream!]]."
+  [^ServerSocket server]
+  (.getLocalPort server))

@@ -355,7 +355,7 @@
 
 (deftest worker-cap-test
   (testing "a worker refuses a call over its limit before it touches native code"
-    (let [registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
+    (let [registry (client-call/->Registry (java.util.HashMap.) (java.util.concurrent.ConcurrentHashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
                                            (AtomicLong.) (AtomicInteger. 0) nil)]
       (dotimes [i client-call/max-calls-per-worker]
@@ -484,7 +484,8 @@
                                  oob-neg-len (try (.read body buf 0 -1) false (catch IndexOutOfBoundsException _ true))
                                  oob-over (try (.read body buf 3 2) false (catch IndexOutOfBoundsException _ true))
                                  zero-read (.read body buf 0 0)
-                                 state-after-zero (.get (.consumption ub))
+                                 state-after-zero (.get ^java.util.concurrent.atomic.AtomicReference
+                                                   (:consumption_ (.call ub)))
                                  content (slurp body)
                                  npe-after-eof (try (.read body nil 0 1) false (catch NullPointerException _ true))
                                  oob-after-eof (try (.read body buf 0 99) false (catch IndexOutOfBoundsException _ true))]
@@ -542,7 +543,7 @@
                    (count-msgs [_] 0)
                    (add-req [_ _ _] nil)
                    (reap-req [_ _] nil))
-          registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
+          registry (client-call/->Registry (java.util.HashMap.) (java.util.concurrent.ConcurrentHashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
                                            (AtomicLong.) (AtomicInteger. 0) nil)
           call (client-call/new-call worker registry 1 1 {:url "http://127.0.0.1:1/"})
@@ -569,7 +570,7 @@
                    (count-msgs [_] 0)
                    (add-req [_ _ _] nil)
                    (reap-req [_ _] nil))
-          registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
+          registry (client-call/->Registry (java.util.HashMap.) (java.util.concurrent.ConcurrentHashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
                                            (AtomicLong.) (AtomicInteger. 0) nil)
           call (client-call/new-call worker registry 1 1 {:url "http://127.0.0.1:1/"})

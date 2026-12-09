@@ -6,12 +6,14 @@
   (:require
    [babashka.ffi :as mem]
    [ol.busker.callback-dispatch :as callback-dispatch]
+   [ol.busker.client-call :as client-call]
    [ol.busker.config :as cfg]
    [ol.busker.fixed-final :as fixed-final]
    [ol.busker.worker-context :as worker-context]
    [ol.busker.internal.protocols :as pi]
    [ol.busker.native :as h2o]
    [ol.busker.native.proxy :as native-proxy]
+   [ol.busker.protocols :as p]
    [ol.busker.proxy-config :as proxy-config]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.response :as response]
@@ -252,7 +254,11 @@
                                       {::emitter emitter
                                        :ol.busker/entrypoint entrypoint})
                             ring-resp (run-handler ring-handler ring-req)]
-                        (response/send-ring-response! emitter ring-resp)))]
+                        (response/send-ring-response! emitter ring-resp)
+                        ;; An open emitter can still run handler code that
+                        ;; reads the bodies of client calls.
+                        (when-not (p/open? emitter)
+                          (client-call/sweep! (:client-calls dispatch) request-seq))))]
               (if-let [reuse (:request-dispatch worker)]
                 (request-dispatch/dispatch! reuse (h2o/request-connection-id req-ctx-ptr) request-task)
                 (.execute executor request-task)))

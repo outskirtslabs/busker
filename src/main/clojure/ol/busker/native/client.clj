@@ -3,8 +3,9 @@
   handlers with `h2o_httpclient_connect` on the event loop of their request.
 
   Every call here runs on that worker thread. [[start!]], [[read!]],
-  [[write!]] and [[release!]] must not run inside one of the client upcalls,
-  because the shim calls them from inside H2O callbacks of the call.
+  [[write!]], [[shortcut!]] and [[release!]] must not run inside one of the
+  client upcalls, because the shim calls them from inside H2O callbacks of the
+  call.
 
   ## Related Namespaces
 
@@ -22,6 +23,8 @@
 (defcfn ^:private read* "clj_client_read" [:pointer] :void)
 (defcfn ^:private write* "clj_client_write" [:pointer :pointer :long :int] :int)
 (defcfn ^:private release* "clj_client_release" [:pointer] :void)
+(defcfn ^:private shortcut* "clj_client_shortcut"
+  [:pointer :pointer :int :pointer :long :long :int :int] :int)
 (defcfn params-size "clj_client_params_size" [] :long)
 (defcfn callbacks-size "clj_client_callbacks_size" [] :long)
 
@@ -164,6 +167,16 @@
     (status-keyword (write* ptr (if (pos? len) (bytes->segment arena bytes len) ffi/null)
                             len (if end? 1 0))
                     :argument-invalid)))
+
+(defn shortcut!
+  "Sends the final response of the request whose native context is
+  `req-ctx-ptr` with `status`, the `headers-len` `clj_header_t` entries at
+  `headers-ptr`, and the response body of the call at `ptr`, which the shim
+  streams to the client. `ptr` is nil when the call ended. `content-length`
+  is -1 when unknown. Returns true when the response started."
+  [req-ctx-ptr ptr status headers-ptr headers-len content-length compress-hint suppress-body?]
+  (= 1 (shortcut* req-ctx-ptr (or ptr ffi/null) status headers-ptr headers-len
+                  content-length compress-hint (if suppress-body? 1 0))))
 
 (defn release!
   "Cancels the native call at `ptr` if it runs, and frees it."

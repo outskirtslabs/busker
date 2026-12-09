@@ -8,7 +8,8 @@ To forward requests with no Clojure code at all, use a `:proxy` route instead (s
 
 `request` returns a Ring response map whose `:body` is an input stream.
 A handler can return it unchanged, or change its status and headers first.
-The upstream body streams to the client, and libh2o stops reading from the upstream while the client is slow.
+When the handler returns the body without reading it, libh2o streams it from the upstream to the client and no body byte enters the JVM.
+libh2o stops reading from the upstream while the client is slow.
 
 [source,clojure]
 ----
@@ -24,6 +25,18 @@ The upstream body streams to the client, and libh2o stops reading from the upstr
 
 Busker drops `host`, `content-length`, `expect`, `proxy-authenticate`, `proxy-authorization`, the hop-by-hop headers, and every header name listed in `connection` from `:headers`, so the headers of the handler's request can pass through.
 The upstream gets the authority of the URL as its `host`.
+
+The response to the client takes its length from the upstream body:
+
+* A `content-length` header that the handler sets must match a known upstream length, or Busker answers 500.
+* When the upstream length is unknown, a `content-length` that the handler sets must match the bytes that arrive. A body that is shorter or longer fails the response.
+* A `HEAD` request, and a status of 204, 205 or 304, get no body, whatever the upstream sends. Busker cancels the call.
+* A status outside 200 to 999, or a body that the handler closed, gets 500.
+
+A body that the handler starts to read streams through the JVM instead.
+
+When the upstream body fails or times out after the head went to the client, the response fails: Busker closes an HTTP/1.1 connection and resets an HTTP/2 or HTTP/3 stream.
+A client that goes away cancels the call.
 
 == Read and change a body
 
@@ -44,6 +57,10 @@ Each read waits for the next chunk from the event loop.
 Close the body of a response that the handler does not read to its end.
 That cancels the call, closes its upstream connection, and frees one of the calls that a request can hold.
 Reading the body to EOF lets an idle HTTP/1.1 connection return to the pool.
+
+When the handler returns, Busker closes the calls whose bodies the handler did not read and did not return, so a call that the handler gave up on does not wait for the end of the request.
+It does this only when the response does not still run code of the handler, such as a response emitter that is still open.
+A body that the handler gave to an input stream that the response reads still works.
 
 == Stream a request body
 

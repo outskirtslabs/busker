@@ -223,11 +223,17 @@
   `:body` is a `java.io.InputStream`, which reads the response body from the
   event loop. libh2o stops reading from the upstream while the reader does
   not keep up. The handler can return the response, body included, as the
-  response to its request. Close the body of a response that the handler does
-  not read to its end, so that the call cancels, closes its upstream
-  connection, and frees its call slot at once. Reading the body to EOF lets
-  an idle HTTP/1.1 connection return to the pool. Reads throw after the
-  handler's request ends, because the request's end cancels its calls.
+  response to its request, with another status and other headers. When it
+  returns the body unread, libh2o streams it to the client, and no body byte
+  enters the JVM. A `content-length` header of the handler must then match
+  the upstream body, or the response fails, and a `HEAD` request or a status
+  of 204, 205 or 304 sends no body. Close the body of a response that the
+  handler does not read to its end, so that the call cancels, closes its
+  upstream connection, and frees its call slot at once. When the handler
+  returns and its response emitter is closed, Busker closes the calls whose
+  bodies the handler did not read. Reading the body to EOF lets an idle
+  HTTP/1.1 connection return to the pool. Reads throw after the handler's
+  request ends, because the request's end cancels its calls.
 
   Throws `java.io.IOException` when the connection, the request or the
   response fails or times out, when the upstream answers `101`, and when the

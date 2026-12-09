@@ -14,7 +14,10 @@
 
   The response body is an [[UpstreamBody]] input stream. The first read
   claims it for the JVM. Each read that needs bytes asks the worker for one
-  answer of at most 64 KiB, so the JVM holds at most one chunk of a call.
+  answer of at most 64 KiB, so the JVM holds at most one chunk of a call. A
+  handler that returns the body untouched as the body of its response claims
+  it for the shortcut instead: the shim streams it to the client with no body
+  bytes in the JVM, and the call stays until its request ends.
 
   A request body that is an input stream goes up through an [[Upload]]. A
   virtual thread of the call reads the stream, so a blocking read never
@@ -30,14 +33,16 @@
   - [[ol.busker.callback-dispatch]] holds the registry of each worker.
   - [[ol.busker.generation]] runs the mailbox commands."
   (:require
+   [babashka.ffi :as ffi]
    [ol.busker.internal.protocols :as p]
    [ol.busker.native.client :as native-client]
+   [ol.busker.response-head :as response-head]
    [ol.busker.worker-context :as worker-context]
    [taoensso.trove :as trove])
   (:import
    [java.io IOException InputStream InterruptedIOException]
    [java.util ArrayList HashMap Objects]
-   [java.util.concurrent CompletableFuture ConcurrentLinkedQueue ExecutionException Semaphore]
+   [java.util.concurrent CompletableFuture ConcurrentHashMap ConcurrentLinkedQueue ExecutionException Semaphore]
    [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong AtomicReference]
    [java.util.concurrent.locks ReentrantLock]))
 
@@ -55,15 +60,16 @@
   512)
 
 (definterface UpstreamBody
-  (callIdentity [])
-  (^java.util.concurrent.atomic.AtomicReference consumption [])
+  (call [])
   (contentLength []))
 
+;; `consumption_` is what took the response body: `:unclaimed`, then
+;; `:jvm-stream`, `:shortcut` or `:closed`.
 (defrecord ClientCall
            [worker registry ^long module-id ^long request-seq ^long id request
             ^CompletableFuture head ^AtomicReference native_ ^AtomicReference read_
             ^AtomicReference phase_ ^AtomicBoolean closed?_ ^AtomicReference terminal-error_
-            upload])
+            upload ^AtomicReference consumption_])
 
 ;; `length` is the declared Content-Length, or nil for a chunked body.
 ;; `credits` counts the write credits of the shim.
@@ -74,7 +80,9 @@
                    ^AtomicBoolean stopped?_ ^AtomicBoolean closed?_
                    ^AtomicReference thread_])
 
-(defrecord Registry [^HashMap calls ^HashMap by-request ^ArrayList finished
+;; Only the worker thread changes `by-request`. Handler threads read it to
+;; close the calls of their request.
+(defrecord Registry [^HashMap calls ^ConcurrentHashMap by-request ^ArrayList finished
                      ^ConcurrentLinkedQueue pending-closes ^AtomicLong next-id
                      ^AtomicInteger active-uploads callbacks-ptr])
 
@@ -141,8 +149,8 @@
   (when-not (identical? :released (.getAndSet ^AtomicReference (:phase_ call) :released))
     (stop-upload! call)
     (.remove ^HashMap (:calls registry) (:id call))
-    (let [^HashMap by-request (:by-request registry)
-          ^ArrayList calls (.get by-request (:request-seq call))]
+    (let [^ConcurrentHashMap by-request (:by-request registry)
+          ^ConcurrentLinkedQueue calls (.get by-request (:request-seq call))]
       (when calls
         (.remove calls call)
         (when (.isEmpty calls)
@@ -253,7 +261,7 @@
   "Creates the client call registry of one worker, with its upcall stubs in
   `arena`."
   [arena]
-  (let [registry (->Registry (HashMap.) (HashMap.) (ArrayList.) (ConcurrentLinkedQueue.)
+  (let [registry (->Registry (HashMap.) (ConcurrentHashMap.) (ArrayList.) (ConcurrentLinkedQueue.)
                              (AtomicLong. 0) (AtomicInteger. 0) nil)]
     (assoc registry :callbacks-ptr
            (native-client/create-callbacks arena
@@ -292,11 +300,11 @@
 (defn- register!
   [^Registry registry ^ClientCall call]
   (.put ^HashMap (:calls registry) (:id call) call)
-  (let [^HashMap by-request (:by-request registry)
-        ^ArrayList calls (or (.get by-request (:request-seq call))
-                             (let [calls (ArrayList.)]
-                               (.put by-request (:request-seq call) calls)
-                               calls))]
+  (let [^ConcurrentHashMap by-request (:by-request registry)
+        ^ConcurrentLinkedQueue calls (or (.get by-request (:request-seq call))
+                                         (let [calls (ConcurrentLinkedQueue.)]
+                                           (.put by-request (:request-seq call) calls)
+                                           calls))]
     (.add calls call)))
 
 (defn start!
@@ -304,7 +312,7 @@
   fails it when the call was closed, the request ended (nil), or a limit is
   reached."
   [^Registry registry ^ClientCall call req-ctx-ptr]
-  (let [^ArrayList siblings (.get ^HashMap (:by-request registry) (:request-seq call))]
+  (let [^ConcurrentLinkedQueue siblings (.get ^ConcurrentHashMap (:by-request registry) (:request-seq call))]
     (cond
       (.get ^AtomicBoolean (:closed?_ call))
       (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
@@ -379,11 +387,31 @@
           (close! registry call))))
   (release-finished! registry))
 
+(defn start-shortcut!
+  "Sends the response of request `req` with the response body of `call`,
+  which the shim streams from the upstream to the client. `head` has the
+  `:status`, the `:headers` pairs, the `:content-length` (-1 when unknown),
+  the `:compress-hint` and `:suppress-body?` of the response. A call that
+  ended before makes the response fail after its head, unless it has no
+  body. The call stays until its request ends, because the response uses
+  it."
+  [req ^ClientCall call {:keys [status headers content-length compress-hint suppress-body?]}]
+  (let [registry (:registry call)
+        ptr (when (identical? :started (.get ^AtomicReference (:phase_ call)))
+              (.get ^AtomicReference (:native_ call)))]
+    (when (or suppress-body? (nil? ptr))
+      (stop-upload! call))
+    (with-open [arena (ffi/confined-arena)]
+      (native-client/shortcut! (:req-ctx-ptr req) ptr status
+                               (response-head/headers-segment headers arena) (count headers)
+                               content-length compress-hint suppress-body?))
+    (release-finished! registry)))
+
 (defn release-request!
   "Settles and frees the calls of request `request-seq`, whose native cleanup
   already cancelled them. Runs when the worker retires the request."
   [^Registry registry request-seq]
-  (when-let [^ArrayList calls (.get ^HashMap (:by-request registry) request-seq)]
+  (when-let [^ConcurrentLinkedQueue calls (.get ^ConcurrentHashMap (:by-request registry) request-seq)]
     (doseq [call (vec calls)]
       (settle! call (call-failure call "failed: its request ended"))
       (release! registry call))))
@@ -402,7 +430,7 @@
   (doseq [call (vec (.values ^HashMap (:calls registry)))]
     (settle! call (call-failure call "failed: its worker stopped")))
   (.clear ^HashMap (:calls registry))
-  (.clear ^HashMap (:by-request registry))
+  (.clear ^ConcurrentHashMap (:by-request registry))
   (.clear ^ArrayList (:finished registry))
   (.clear ^ConcurrentLinkedQueue (:pending-closes registry)))
 
@@ -437,7 +465,8 @@
                 (when-let [{:keys [stream length]} (:upload request)]
                   (->Upload stream length (Semaphore. 0)
                             (AtomicBoolean. false) (AtomicBoolean. false)
-                            (AtomicReference.)))))
+                            (AtomicReference.)))
+                (AtomicReference. :unclaimed)))
 
 (defn- close-call!
   "Stops `call` from the handler side without blocking on mailbox capacity.
@@ -586,11 +615,51 @@
         :closed (throw (IOException. "Stream closed"))
         (throw (IOException. (str "The response body is " (name state))))))))
 
+(defn shortcut-call
+  "Returns the call whose response body is `body` when it is a call of
+  request `request-seq` of the dispatch module `module-id` on `worker`, else
+  nil."
+  [body worker module-id request-seq]
+  (when (instance? UpstreamBody body)
+    (let [^ClientCall call (.call ^UpstreamBody body)]
+      (when (and (identical? worker (:worker call))
+                 (= module-id (:module-id call))
+                 (= request-seq (:request-seq call)))
+        call))))
+
+(defn claim-shortcut!
+  "Claims the response body of `call` for the shortcut. Returns false when
+  the handler read the body. Throws an IOException when it is closed."
+  [^ClientCall call]
+  (let [^AtomicReference consumption (:consumption_ call)]
+    (loop []
+      (case (.get consumption)
+        :unclaimed (or (.compareAndSet consumption :unclaimed :shortcut) (recur))
+        :closed (throw (IOException. "The response body is closed"))
+        false))))
+
+(defn abandon-shortcut!
+  "Closes the body of `call` after its shortcut did not start."
+  [^ClientCall call]
+  (.set ^AtomicReference (:consumption_ call) :closed)
+  (close-call! call))
+
+(defn sweep!
+  "Closes the calls of request `request-seq` whose response bodies nothing
+  took, so that their upstream connections and call slots go at once rather
+  than at the end of the request. Call it when the response no longer runs
+  handler code, which could still read them. Never blocks."
+  [^Registry registry request-seq]
+  (when-let [^ConcurrentLinkedQueue calls (.get ^ConcurrentHashMap (:by-request registry) request-seq)]
+    (doseq [call calls]
+      (when (.compareAndSet ^AtomicReference (:consumption_ call) :unclaimed :closed)
+        (close-call! call)))))
+
 (defn- upstream-body
   "Returns the lazy body of `call`. Serializes concurrent readers with a lock
   so at most one read is in flight on the worker at a time."
   ^InputStream [^ClientCall call content-length]
-  (let [consumption (AtomicReference. :unclaimed)
+  (let [^AtomicReference consumption (:consumption_ call)
         read-lock (ReentrantLock.)
         chunk (volatile! nil)
         offset (volatile! 0)
@@ -671,12 +740,7 @@
                         (finally
                           (.unlock read-lock)))))
                 (recur))))))
-      (callIdentity []
-        {:worker (:worker call)
-         :module-id (:module-id call)
-         :request-seq (:request-seq call)
-         :client-id (:id call)})
-      (consumption [] consumption)
+      (call [] call)
       (contentLength [] content-length))))
 
 (defn content-length

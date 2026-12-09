@@ -125,6 +125,10 @@
     :h2o/client-write
     (let [[call bytes len end?] args]
       (client-call/write! (:registry call) call bytes len end?))
+
+    :h2o/respond-shortcut
+    (let [[module-id request-seq call head] args]
+      (with-live-request module-id request-seq #(client-call/start-shortcut! % call head)))
     nil))
 
 ;;; Worker

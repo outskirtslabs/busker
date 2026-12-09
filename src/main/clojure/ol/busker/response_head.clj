@@ -46,7 +46,9 @@
   [module-id request-seq status headers]
   (->InformationalCommand module-id request-seq status (vec headers)))
 
-(defn- headers-segment
+(defn headers-segment
+  "Returns the `clj_header_t` descriptors of the header pairs `headers`,
+  staged in `arena`, or a null pointer when there is none."
   [headers arena]
   (if (zero? (count headers))
     mem/null

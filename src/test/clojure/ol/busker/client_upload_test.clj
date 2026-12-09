@@ -492,7 +492,7 @@
                    (count-msgs [_] 0)
                    (add-req [_ _ _] nil)
                    (reap-req [_ _] nil))
-          registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
+          registry (client-call/->Registry (java.util.HashMap.) (java.util.concurrent.ConcurrentHashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
                                            (AtomicLong.) (AtomicInteger. 0) nil)
           entered-read (CountDownLatch. 1)
@@ -535,7 +535,7 @@
           stream (proxy [InputStream] []
                    (read ([] -1) ([_ _ _] -1))
                    (close [] (.incrementAndGet close-count)))
-          registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
+          registry (client-call/->Registry (java.util.HashMap.) (java.util.concurrent.ConcurrentHashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
                                            (AtomicLong.) (AtomicInteger. 0) nil)
           call (client-call/new-call nil registry 1 1

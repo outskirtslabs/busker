@@ -9,6 +9,9 @@
 
   Eligible complete responses use [[ol.busker.fixed-final]] slots. An ordinary
   Ring return on that path needs no streaming controller or public receipt.
+  A response whose body is the untouched body of a client call of the same
+  request goes to the shim, which streams that body to the client with no
+  body bytes in the JVM.
   Informational output and other bodies use [[ol.busker.response-queue]], which
   accepts bounded operations atomically and sends them on the platform worker.
   Close callbacks run on virtual threads; receipt settlement and native storage
@@ -16,6 +19,7 @@
   (:require
    [clojure.java.io :as io]
    [clojure.string :as str]
+   [ol.busker.client-call :as client-call]
    [ol.busker.config :as cfg]
    [ol.busker.fixed-final :as fixed-final]
    [ol.busker.internal.protocols :as pi]
@@ -30,13 +34,14 @@
    [ol.busker.util.headers :as hdr.util]
    [taoensso.trove :as trove])
   (:import
-   [java.io InputStream OutputStream]
+   [java.io IOException InputStream OutputStream]
    [java.nio ByteBuffer CharBuffer]
    [java.nio.charset Charset CharsetEncoder CodingErrorAction StandardCharsets]
    [java.util Arrays Iterator Map]
    [java.util.concurrent.atomic AtomicBoolean AtomicLongArray]
    [java.util.concurrent.locks LockSupport]
    [clojure.lang MapEntry RT]
+   [ol.busker.client_call UpstreamBody]
    [ol.busker.internal.protocols Request]
    [ol.busker.proxy_config Forward]
    [ol.busker.response_queue BlockOutput]))
@@ -808,12 +813,13 @@
    :headers {"content-type" "text/plain; charset=utf-8"}
    :body "Internal Server Error"})
 
-(defn- claim-for-forward!
-  "Closes the open and unused `emitter` with one state change, so that no
-  other output can follow a forward, and returns true. Returns false when it
-  is already closed. Throws an invalid response when the emitter has output, a
-  producer or a committed head."
-  [^H2OResponseEmitter emitter]
+(defn- claim-whole-response!
+  "Closes the open and unused `emitter` with one state change, with `marker`
+  as its committed head, so that no other output can follow, and returns
+  true. Returns false when it is already closed. Throws an invalid response
+  with `message` when the emitter has output, a producer or a committed
+  head."
+  [^H2OResponseEmitter emitter marker message]
   (let [lock (.lifecycle-lock emitter)
         lifecycle_ (.lifecycle_ emitter)]
     (locking lock
@@ -822,12 +828,41 @@
           (not= :open phase) false
 
           (or producer committed @(.writer_ emitter))
-          (throw (invalid-response "proxy/forward must be the whole response, but the response emitter was used" {}))
+          (throw (invalid-response message {}))
 
           :else
-          (do (swap! lifecycle_ assoc :committed ::forwarded)
+          (do (swap! lifecycle_ assoc :committed marker)
               (terminal! lock lifecycle_ (.callback-tail_ emitter) (.callback-dispatch emitter))
               true))))))
+
+(defn- post-whole-response!
+  "Posts `msg`, which answers the request of `emitter` on its worker, and
+  closes `emitter` with [[claim-whole-response!]]. Reserves worker mailbox
+  capacity before it calls `(before-claim!)` and closes the emitter, so an
+  interruption while waiting leaves the emitter open for error handling.
+  Returns true when it posted `msg`."
+  [^H2OResponseEmitter emitter msg marker message before-claim!]
+  (let [worker (:worker (.req emitter))
+        reserve! (:reserve-command! worker)
+        publish! (:publish-command! worker)
+        release! (:release-command! worker)]
+    (if (and reserve! publish! release!)
+      (let [permit (reserve! worker true #(not (p/open? emitter)))
+            published? (volatile! false)]
+        (when-not (= :closed permit)
+          (try
+            (before-claim!)
+            (when (claim-whole-response! emitter marker message)
+              (publish! worker permit msg)
+              (vreset! published? true))
+            (finally
+              (when-not @published?
+                (release! worker permit)))))
+        @published?)
+      (do
+        (before-claim!)
+        (and (claim-whole-response! emitter marker message)
+             (not= :closed (pi/send-required-msg worker msg)))))))
 
 (defn- check-forward-method!
   [req ^Forward forward]
@@ -843,44 +878,85 @@
 
 (defn- forward-request!
   "Asks the worker to hand the request of `emitter` to H2O's proxy for
-  `forward`, and returns without waiting. Reserves worker mailbox capacity
-  before claiming the body or closing the emitter, so an interruption while
-  waiting leaves the emitter open for error handling. Throws an invalid
-  response when the handler read the body, crossed HEAD framing, or used the
-  emitter."
+  `forward`, and returns without waiting. Throws an invalid response when the
+  handler read the body, crossed HEAD framing, or used the emitter."
   [^H2OResponseEmitter emitter ^Forward forward]
   (let [req (.req emitter)
-        worker (:worker req)
-        ^AtomicBoolean body-started (:started (:write-req req))]
+        ^AtomicBoolean body-started (:started (:write-req req))
+        claim-body! #(when (and body-started (not (.compareAndSet body-started false true)))
+                       (throw (invalid-response "proxy/forward needs the request body unread" {})))]
     (check-forward-method! req forward)
     (when (and body-started (.get body-started))
       (throw (invalid-response "proxy/forward needs the request body unread" {})))
-    (let [reserve! (:reserve-command! worker)
-          publish! (:publish-command! worker)
-          release! (:release-command! worker)
-          msg [:h2o/proxy-forward (:dispatch-module-id req)
-               (:dispatch-request-seq req) forward]]
-      (if (and reserve! publish! release!)
-        (let [permit (reserve! worker true #(not (p/open? emitter)))]
-          (when-not (= :closed permit)
-            (let [published? (volatile! false)]
-              (try
-                ;; Setting the flag before claiming the emitter stops a later
-                ;; read from starting body delivery after the forward is claimed.
-                (when (and body-started (not (.compareAndSet body-started false true)))
-                  (throw (invalid-response "proxy/forward needs the request body unread" {})))
-                (when (claim-for-forward! emitter)
-                  (publish! worker permit msg)
-                  (vreset! published? true))
-                (finally
-                  (when-not @published?
-                    (release! worker permit)))))))
-        (do
-          (when (and body-started (not (.compareAndSet body-started false true)))
-            (throw (invalid-response "proxy/forward needs the request body unread" {})))
-          (when (claim-for-forward! emitter)
-            (when (= :closed (pi/send-required-msg worker msg))
-              nil)))))))
+    ;; Setting the flag before closing the emitter stops a later read from
+    ;; starting body delivery after the forward is claimed.
+    (post-whole-response! emitter
+                          [:h2o/proxy-forward (:dispatch-module-id req) (:dispatch-request-seq req) forward]
+                          ::forwarded
+                          "proxy/forward must be the whole response, but the response emitter was used"
+                          claim-body!)))
+
+(defn- unused?
+  "Returns true when `emitter` is open with no output, producer or committed
+  head."
+  [^H2OResponseEmitter emitter]
+  (let [{:keys [phase producer committed]} @(.lifecycle_ emitter)]
+    (and (= :open phase) (nil? producer) (nil? committed) (nil? @(.writer_ emitter)))))
+
+(defn- shortcut-head
+  "Returns the head of `response` for an upstream body of `length` bytes, or
+  of unknown length when nil, with `:suppress-body?` for a HEAD request and
+  statuses 204, 205 and 304, whose response has no body whatever the
+  upstream sent. Throws an invalid response for a status outside 200 to 999,
+  or a content-length that differs from a known length of a body that goes
+  out."
+  [req response length]
+  (let [status (or (:status response) 200)]
+    (when-not (and (integer? status) (<= 200 status 999))
+      (throw (invalid-response "Unsupported response status" {:status status})))
+    (let [suppress? (or (h2o/head-method? (:req-ctx req))
+                        (= no-content-status status)
+                        (= reset-content-status status)
+                        (= not-modified-status status))
+          head (build-head response length false (get-compress-hint response))]
+      (when (and (some? length) (not suppress?)
+                 (not (== (long length) (long (:content-length head)))))
+        (throw (invalid-response "Response content-length does not match its body"
+                                 {:content-length (:content-length head) :body-length length})))
+      (assoc head :suppress-body? suppress?))))
+
+(defn- shortcut-response!
+  "Sends `response`, whose body is the untouched body of a client call of the
+  same request, from the shim, which streams that body to the client with no
+  body bytes in the JVM. Returns false, and sends nothing, when the body is
+  not of this request, the handler read it, or the emitter was used: the
+  response then takes the ordinary path. Closes the call when the response
+  does not use it. Throws an invalid response for a closed body, an invalid
+  head or framing."
+  [^H2OResponseEmitter emitter response body]
+  (let [req (.req emitter)
+        call (when (unused? emitter)
+               (client-call/shortcut-call body (:worker req) (:dispatch-module-id req)
+                                          (:dispatch-request-seq req)))]
+    (if-not (and call (try
+                        (client-call/claim-shortcut! call)
+                        (catch IOException e
+                          (throw (invalid-response (.getMessage e) {})))))
+      false
+      (let [posted? (volatile! false)]
+        (try
+          (let [head (shortcut-head req response (client-call/content-length body))]
+            (vreset! posted? (post-whole-response!
+                              emitter
+                              [:h2o/respond-shortcut (:dispatch-module-id req)
+                               (:dispatch-request-seq req) call head]
+                              ::shortcut
+                              "The response emitter was used"
+                              (constantly nil))))
+          true
+          (finally
+            (when-not @posted?
+              (client-call/abandon-shortcut! call))))))))
 
 (defn send-ring-response! [^H2OResponseEmitter emitter response]
   (let [lock (.lifecycle-lock emitter)
@@ -889,6 +965,9 @@
       (cond
         (instance? Forward response)
         (forward-request! emitter response)
+
+        (and (instance? UpstreamBody body) (shortcut-response! emitter response body))
+        nil
 
         ;; satisfies? allocates several KiB when it misses, so complete bodies skip it.
         (and body (not (string? body)) (not (instance? byte-array-class body))
