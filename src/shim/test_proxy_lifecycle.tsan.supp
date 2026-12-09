@@ -1,0 +1,3 @@
+# picotls computes a log point once under a mutex and then reads it with no
+# lock, in ptls_log_point_maybe_active of deps/picotls/include/picotls.h.
+race:ptls_log_point_maybe_active

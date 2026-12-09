@@ -8,6 +8,7 @@
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [ol.busker :as busker]
+   [ol.busker.generation :as generation]
    [ol.busker.request :as request]
    [ol.busker.test-utils :as util])
   (:import
@@ -56,18 +57,23 @@
       (util/wait-for-curl-ready! :http :h1 port "/"))
     {:server server :port port}))
 
+(defn- proxy-config
+  "Returns the config of a Busker server with plain and TLS entrypoints on
+  `ports`, and `config` merged over it."
+  [ports config]
+  (util/with-static-tls
+    (merge {:entrypoints {:http {:bind (str "127.0.0.1:" (:http ports)) :tls false}
+                          :https {:bind (str "127.0.0.1:" (:https ports))
+                                  :http3? true
+                                  :tls {:tls-compatibility-mode :modern}}}}
+           config)))
+
 (defn- start-proxy!
   "Starts a Busker server with plain and TLS entrypoints and `config` merged
   over it. Returns the server and the port of each scheme."
   [config]
   (let [ports {:http (util/free-port) :https (util/free-port)}
-        server (busker/start!
-                (util/with-static-tls
-                  (merge {:entrypoints {:http {:bind (str "127.0.0.1:" (:http ports)) :tls false}
-                                        :https {:bind (str "127.0.0.1:" (:https ports))
-                                                :http3? true
-                                                :tls {:tls-compatibility-mode :modern}}}}
-                         config)))]
+        server (busker/start! (proxy-config ports config))]
     (util/wait-for-port-open! "127.0.0.1" (:http ports))
     (util/wait-for-port-open! "127.0.0.1" (:https ports))
     {:server server :ports ports}))
@@ -507,3 +513,111 @@
           (is (= 1 (get-in metrics [:api :requests])))
           (is (= 1 (get-in metrics [:api :status :2xx])))
           (is (pos? (get-in metrics [:api :bytes-sent]))))))))
+
+;;; Reload
+
+(defn- status-codes
+  "Requests each of `paths` from the proxy at `ports` in one curl run over
+  `[scheme proto]`, and returns the status code of each, 0 when the request
+  ended with no response."
+  [[scheme proto] ports paths max-time]
+  (let [port (ports scheme)
+        host (if (= :https scheme) "localhost.examp1e.net" "127.0.0.1")
+        more (for [path (butlast paths)] (str (name scheme) "://" host ":" port path))
+        result (util/curl scheme proto port (last paths)
+                          :max-time max-time
+                          :args (concat (mapcat (fn [_] ["-o" "/dev/null"]) paths)
+                                        ["-w" "%{http_code}\n"]
+                                        more))]
+    (mapv parse-long (str/split-lines (:out result)))))
+
+(defn- open-tunnel!
+  "Opens a WebSocket tunnel through the proxy on `port` and returns its
+  socket, or nil when the upgrade fails."
+  ^Socket [port]
+  (let [socket (Socket. "127.0.0.1" (int port))]
+    (.setSoTimeout socket 5000)
+    (write-ascii (.getOutputStream socket)
+                 (str "GET /ws HTTP/1.1\r\nhost: app.example\r\nconnection: upgrade\r\n"
+                      "upgrade: websocket\r\nsec-websocket-version: 13\r\n"
+                      "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+    (if (str/starts-with? (read-head (.getInputStream socket)) "HTTP/1.1 101")
+      socket
+      (do (.close socket) nil))))
+
+(defn- echo-through
+  "Sends `payload` through the tunnel `socket` and returns what comes back."
+  [^Socket socket ^String payload]
+  (write-ascii (.getOutputStream socket) payload)
+  (String. (.readNBytes (.getInputStream socket) (count payload)) StandardCharsets/ISO_8859_1))
+
+(defn- traffic
+  "Calls `f` on another thread until `stop?` holds. Returns a future of the
+  result of each call."
+  [stop? f]
+  (future (loop [results []]
+            (if @stop?
+              results
+              (recur (conj results (f)))))))
+
+(deftest multi-worker-reload-test
+  (testing "rapid reloads and a stop of a proxy with four workers, during HTTP and HTTPS traffic, with keepalive upstream pools, open tunnels and cancelled DNS lookups"
+    (with-servers [up (start-upstream! :plain)
+                   tls-up (start-upstream! :tls :tls true)
+                   tunnel-up (start-tunnel-upstream!)]
+      (let [ports {:http (util/free-port) :https (util/free-port)}
+            config (fn [n]
+                     (proxy-config
+                      ports
+                      {:n-workers 4
+                       :proxy {:tls {:ca-file localhost-ca-file}}
+                       :dispatch {:plain {:match {:path "/plain"}
+                                          :proxy {:targets (upstream-url up)
+                                                  :request-headers {:set {"x-reload" (str n)}}}}
+                                  :tls {:match {:path "/tls"}
+                                        :proxy {:targets (upstream-url tls-up :scheme "https" :host "localhost")}}
+                                  :named {:match {:path "/named"}
+                                          :proxy {:targets (upstream-url up :host "localhost")
+                                                  :keepalive-timeout-ms 0}}
+                                  :unresolvable {:match {:path "/unresolvable"}
+                                                 :proxy {:targets "http://busker-test.invalid:1"}}
+                                  :ws {:match {:path "/ws"}
+                                       :proxy {:targets (upstream-url tunnel-up) :tunnel? true}}}}))
+            kept-before (count @@#'generation/failed-retirements_)
+            server (busker/start! (config 0))
+            stop? (atom false)]
+        (util/wait-for-port-open! "127.0.0.1" (:http ports))
+        (util/wait-for-port-open! "127.0.0.1" (:https ports))
+        (let [held (open-tunnel! (:http ports))
+              loads [(traffic stop? #(status-codes [:http :h1] ports ["/plain" "/plain" "/tls" "/tls"] 10))
+                     (traffic stop? #(status-codes [:https :h2] ports ["/plain" "/tls" "/plain" "/tls"] 10))
+                     (traffic stop? #(status-codes [:http :h1] ports ["/named" "/unresolvable"] 0.05))
+                     (traffic stop? #(status-codes [:http :h1] ports ["/named" "/unresolvable"] 10))
+                     (traffic stop? #(with-open [socket (open-tunnel! (:http ports))]
+                                       (echo-through socket "ping")))]
+              reloads (try
+                        (vec (for [n (range 1 11)]
+                               (do (Thread/sleep 100)
+                                   (busker/reload! server (config n)))))
+                        (finally
+                          (reset! stop? true)))
+              [plain-h1 plain-h2 aborted named tunnels] (mapv deref loads)]
+          (is (= (repeat 10 :activated) reloads))
+          (testing "the tunnel opened before the reloads still echoes"
+            (is (some? held))
+            (when held
+              (is (= "held" (echo-through held "held")))
+              (.close held)))
+          (testing "every request to a static upstream succeeds"
+            (doseq [codes [plain-h1 plain-h2]]
+              (is (seq codes))
+              (is (= #{200} (set (flatten codes))))))
+          (testing "lookups of a named upstream succeed, or fail with 502 for a name that does not resolve"
+            (is (every? (fn [[named unresolvable]] (and (= 200 named) (= 502 unresolvable))) named)))
+          (testing "short-timeout lookup requests either complete or abort without breaking reloads"
+            (is (seq aborted))
+            (is (every? #{0 200 502} (flatten aborted))))
+          (is (every? #{"ping"} tunnels))
+          (is (seq tunnels))
+          (is (nil? (busker/stop! server)))
+          (is (= kept-before (count @@#'generation/failed-retirements_))))))))

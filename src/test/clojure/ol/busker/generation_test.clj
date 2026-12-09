@@ -1179,6 +1179,7 @@
                                            :shutting-down? (AtomicBoolean. true)
                                            :statuses (AtomicReferenceArray.
                                                       ^objects (object-array [{:stage :draining}]))
+                                           :accepting-workers (AtomicReferenceArray. 1)
                                            :worker-idx 0
                                            :stopped-accepting_ (promise)})})
                        (catch Throwable error

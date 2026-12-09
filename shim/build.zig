@@ -92,10 +92,26 @@ pub fn build(b: *std.Build) void {
     const tsan_step = b.step("test-tsan", "Run the native tests that use several threads under ThreadSanitizer (Linux x86-64)");
     const host = b.graph.host.result;
     if (host.os.tag == .linux and host.cpu.arch == .x86_64) {
-        const threaded_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "route_path" };
+        // The proxy test checks races inside H2O's socket pools, so it links
+        // an H2O built with ThreadSanitizer. The other tests check the shim.
+        // The explicit option makes Zig build this H2O apart from test_h2o.
+        const tsan_h2o = b.dependency("h2o-zig", .{
+            .target = b.graph.host,
+            .optimize = optimize,
+            .@"use-aegis" = false,
+        }).artifact("h2o-evloop");
+        tsan_h2o.root_module.sanitize_thread = true;
+        const threaded_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "route_path", "proxy_lifecycle" };
         for (threaded_tests) |test_name| {
-            const run_test = addNativeTest(b, test_h2o, optimize, test_name, true);
-            run_test.setEnvironmentVariable("TSAN_OPTIONS", "halt_on_error=1");
+            const h2o = if (std.mem.eql(u8, test_name, "proxy_lifecycle")) tsan_h2o else test_h2o;
+            const run_test = addNativeTest(b, h2o, optimize, test_name, true);
+            if (h2o == tsan_h2o) {
+                const suppressions = b.fmt("../src/shim/test_{s}.tsan.supp", .{test_name});
+                run_test.addFileInput(b.path(suppressions));
+                run_test.setEnvironmentVariable("TSAN_OPTIONS", b.fmt("halt_on_error=1 suppressions={s}", .{suppressions}));
+            } else {
+                run_test.setEnvironmentVariable("TSAN_OPTIONS", "halt_on_error=1");
+            }
             // TSan replaces malloc, so the heap statistics do not follow allocations.
             run_test.setEnvironmentVariable("CLJ_SKIP_HEAP_TESTS", "1");
             tsan_step.dependOn(&run_test.step);

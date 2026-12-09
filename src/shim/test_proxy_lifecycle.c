@@ -3,10 +3,15 @@
    The pinned H2O keeps about 90 bytes per h2o_config_init and
    h2o_config_dispose pair, so the check compares with cycles without a proxy.
    Also check that clj_proxy_context_dispose frees DNS replies of cancelled
-   lookups. Argument: a PEM certificate file to trust. */
+   lookups, and that worker contexts that share socket pools dispose one at a
+   time after every worker drained. Argument: a PEM certificate file to
+   trust. */
 #include "proxy.c"
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #define CHECK(condition)                                                       \
@@ -280,6 +285,150 @@ static void check_drain_failure(void) {
   h2o_config_dispose(&conf);
 }
 
+#define WORKERS 4
+#define CONNECTS 16
+
+typedef struct {
+  pthread_mutex_t mutex;
+  pthread_cond_t cond;
+  h2o_globalconf_t conf;
+  h2o_context_t ctxs[WORKERS];
+  h2o_loop_t *loops[WORKERS];
+  h2o_url_t upstream;
+  int drained;
+  int turn;
+} shared_pool_test_t;
+
+typedef struct {
+  shared_pool_test_t *test;
+  int idx;
+  int done;
+  int connected;
+} pool_worker_t;
+
+static void on_pool_connect(h2o_socket_t *sock, const char *errstr,
+                            void *data, h2o_url_t *url) {
+  (void)url;
+  pool_worker_t *worker = data;
+  if (errstr == NULL) {
+    ++worker->connected;
+    h2o_socketpool_return(&worker->test->conf.proxy.global_socketpool, sock);
+  }
+  worker->done = 1;
+}
+
+static void serve_upstream_requests(pool_worker_t *worker) {
+  shared_pool_test_t *test = worker->test;
+  h2o_context_t *ctx = &test->ctxs[worker->idx];
+  for (int i = 0; i < CONNECTS; ++i) {
+    h2o_socketpool_connect_request_t *req;
+    worker->done = 0;
+    h2o_socketpool_connect(&req, &test->conf.proxy.global_socketpool,
+                           &test->upstream, ctx->loop,
+                           &ctx->receivers.hostinfo_getaddr,
+                           h2o_iovec_init(NULL, 0), on_pool_connect, worker);
+    while (!worker->done)
+      h2o_evloop_run(ctx->loop, 10);
+  }
+  CHECK(worker->connected == CONNECTS);
+}
+
+static void *run_pool_worker(void *arg) {
+  pool_worker_t *worker = arg;
+  shared_pool_test_t *test = worker->test;
+  /* Workers 1 and up share the global socket pool while worker 0, whose loop
+     the pools registered first, does not run. H2O reads the clock of that
+     loop with no lock in destroy_expired_locked, so a run of worker 0 here
+     would race in H2O itself. */
+  if (worker->idx != 0)
+    serve_upstream_requests(worker);
+
+  pthread_mutex_lock(&test->mutex);
+  ++test->drained;
+  pthread_cond_broadcast(&test->cond);
+  while (test->drained < WORKERS || test->turn != worker->idx)
+    pthread_cond_wait(&test->cond, &test->mutex);
+  pthread_mutex_unlock(&test->mutex);
+
+  h2o_context_t *ctx = &test->ctxs[worker->idx];
+  queue_cancelled_reply(ctx);
+  CHECK(clj_proxy_context_dispose(ctx) == 0);
+
+  pthread_mutex_lock(&test->mutex);
+  ++test->turn;
+  pthread_cond_broadcast(&test->cond);
+  pthread_mutex_unlock(&test->mutex);
+  return NULL;
+}
+
+static int listen_upstream(uint16_t *port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  CHECK(listen(fd, 128) == 0);
+  socklen_t len = sizeof(addr);
+  CHECK(getsockname(fd, (struct sockaddr *)&addr, &len) == 0);
+  *port = ntohs(addr.sin_port);
+  return fd;
+}
+
+/* Worker contexts of one configuration share its socket pools, and
+   h2o_socketpool_unregister_loop changes a pool with no lock. Each worker
+   disposes its context on its thread, after every worker drained, one at a
+   time. ThreadSanitizer reports a race when two disposals overlap. */
+static void check_serialized_disposal(void) {
+  static shared_pool_test_t test;
+  uint8_t *storage = malloc(clj_proxy_headers_size(2));
+  CHECK(storage != NULL);
+  uint16_t port;
+  int upstream_fd = listen_upstream(&port);
+  char url[64];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u/", (unsigned)port);
+  h2o_mem_pool_t url_pool;
+  h2o_mem_init_pool(&url_pool);
+  CHECK(h2o_url_parse(&url_pool, url, SIZE_MAX, &test.upstream) == 0);
+
+  pthread_mutex_init(&test.mutex, NULL);
+  pthread_cond_init(&test.cond, NULL);
+  h2o_config_init(&test.conf);
+  h2o_hostconf_t *hostconf = h2o_config_register_host(
+      &test.conf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+  SSL_CTX *ssl_ctx = clj_proxy_client_ssl_ctx_create(1, ca_file);
+  CHECK(ssl_ctx != NULL);
+  clj_proxy_configure_global(&test.conf, &timeouts, ssl_ctx);
+  clj_proxy_route_t route = route_with(storage);
+  CHECK(clj_proxy_register(h2o_config_register_path(hostconf, "/api", 0),
+                           &route, ssl_ctx) == 0);
+  clj_proxy_client_ssl_ctx_release(ssl_ctx);
+
+  for (int i = 0; i < WORKERS; ++i) {
+    test.loops[i] = h2o_evloop_create();
+    h2o_context_init(&test.ctxs[i], test.loops[i], &test.conf);
+  }
+  pthread_t threads[WORKERS];
+  pool_worker_t workers[WORKERS];
+  for (int i = 0; i < WORKERS; ++i) {
+    workers[i] = (pool_worker_t){.test = &test, .idx = i};
+    CHECK(pthread_create(&threads[i], NULL, run_pool_worker, &workers[i]) ==
+          0);
+  }
+  for (int i = 0; i < WORKERS; ++i)
+    CHECK(pthread_join(threads[i], NULL) == 0);
+  CHECK(test.turn == WORKERS);
+  CHECK(test.conf.proxy.global_socketpool._interval_cb.loop == NULL);
+
+  for (int i = 0; i < WORKERS; ++i)
+    h2o_evloop_destroy(test.loops[i]);
+  h2o_config_dispose(&test.conf);
+  h2o_mem_clear_pool(&url_pool);
+  pthread_cond_destroy(&test.cond);
+  pthread_mutex_destroy(&test.mutex);
+  close(upstream_fd);
+  free(storage);
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   ca_file = argv[1];
@@ -293,6 +442,7 @@ int main(int argc, char **argv) {
   ERR_clear_error();
   check_queue_layout();
   check_drain_failure();
+  check_serialized_disposal();
 
   const char *skip = heap_skip_reason();
   if (skip != NULL) {

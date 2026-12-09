@@ -6,16 +6,24 @@
   generation node and `[kind worker-idx]` for a worker node. A node state is
   `:acquired`, `:released` or `:unfinished`, a release that started and did
   not end. An observation is `{:workers [status ...]}`, one status per worker
-  index: `{:thread :none|:alive|:ended, :stage ..., :drained? ..., :nodes {kind state}}`.")
+  index: `{:thread :none|:alive|:ended, :stage ..., :nodes {kind state}}`.
+
+  A worker thread publishes its status, with no `:thread`. Its `:stage` is
+  `:unstarted` before the thread starts, then `:serving`, `:draining`
+  (listeners closed, connections not yet closed), `:drained` (no
+  connection, response, command, block or callback entry left, and none can
+  come) and `:released`. A failed worker adds `:failure`.")
 
 (set! *warn-on-reflection* true)
 
 (defn worker-turn
-  "Returns the lifecycle action of one loop turn. Allocates nothing."
+  "Returns the lifecycle action of one loop turn. Allocates nothing. A worker
+  that found itself drained once stays `:drained` and does not check again."
   [stage stop-requested? drained?]
   (case stage
     :serving (if stop-requested? :begin-drain :serve)
     :draining (if drained? :release :wait)
+    :drained :release
     :released :idle))
 
 (def resources
@@ -24,8 +32,9 @@
   - `:needs`: the nodes that must stay acquired while this node is acquired.
     A worker node needs the node of the same worker.
   - `:release-at`: for a worker node, when its worker may release it:
-    `:drain` (stop accepting), `:drained` (no connection left) or
-    `:thread-end` (only the stopping thread, after the worker thread ended).
+    `:drain` (stop accepting), `:drained` (no connection left), `:turn`
+    (drained, and [[context-turn?]] holds) or `:thread-end` (only the
+    stopping thread, after the worker thread ended).
 
   `:thread` is the worker thread. It needs no node, because the worker
   thread releases the nodes of that worker while it runs, and its release does nothing,
@@ -40,7 +49,7 @@
    :ssl-ctxs {:needs #{:ticket-manager}}
    :h3-contexts {:needs #{:config :ticket-manager :ssl-ctxs}}
    :callback-dispatch {:release-at :thread-end :needs #{:close-executor :arena}}
-   :context {:release-at :drained
+   :context {:release-at :turn
              :needs #{:config :loops :ssl-ctxs :arena :callback-dispatch}}
    :response-receiver {:release-at :drained :needs #{:context}}
    :pool {:release-at :drained}
@@ -50,11 +59,11 @@
 
 (def worker-release-order
   "The release order of the nodes of one worker. [[resources]] decides first,
-  and the order breaks ties. The order also keeps the drain check of the
-  worker safe. That check reads the HTTP/3 and context counts with no
-  [[readable?]] check. The releases that can return not yet,
-  `:response-receiver` and `:pool`, come before `:h3` and `:context`. So while
-  the worker waits for them, nothing has freed the nodes that the check reads."
+  and the order breaks ties. The drain check of the worker reads the HTTP/3
+  and context counts with no [[readable?]] check. It runs only in stage
+  `:draining`, and the worker releases no node of `:release-at` `:drained` or
+  `:turn` before stage `:drained`. So no release frees a node that the check
+  reads."
   [:listeners :response-receiver :pool :h3 :context :callback-dispatch :thread])
 
 (def generation-release-order
@@ -118,6 +127,26 @@
                     (:context-connections? facts)
                     (:h3-connections? facts))))))
 
+(defn context-turn?
+  "Returns true when the worker at `idx` may dispose its context, by the
+  published `statuses` of every worker of the generation.
+  `h2o_context_dispose` clears the event loop of a shared socket pool with no
+  lock, in `h2o_socketpool_unregister_loop`, and a worker that serves reads
+  that loop. So every other worker must be drained or not run, and each worker
+  before `idx` that runs must have released its context. The disposals then
+  run one at a time, in worker order. A failed worker or a worker that never
+  started does not run, and the stopping thread releases its context after
+  every worker thread ended."
+  [statuses idx]
+  (every? (fn [i]
+            (let [{:keys [stage failure nodes]} (nth statuses i)]
+              (or (= i idx)
+                  (some? failure)
+                  (= :unstarted stage)
+                  (= :released (:context nodes))
+                  (and (> i idx) (= :drained stage)))))
+          (range (count statuses))))
+
 (defn quiet?
   "Returns true when `releaser`, `:stopping` or a worker index, may release
   node `id` by observation `obs`. The worker thread alone releases its nodes
@@ -143,7 +172,8 @@
       (and (= releaser idx)
            (case at
              :drain (not= :serving (:stage status))
-             :drained (and (= :draining (:stage status)) (boolean (:drained? status)))
+             :drained (= :drained (:stage status))
+             :turn (and (= :drained (:stage status)) (context-turn? (:workers obs) idx))
              false)))))
 
 (defn- releasable?
@@ -166,13 +196,15 @@
     (first (filter #(releasable? nodes obs releaser not-yet %) order))))
 
 (defn worker-release
-  "Returns the kind of the next node that the worker thread may release, by
-  the `status` of that worker and `drained?`, or nil. A node that is not in the
-  `:nodes` of `status` is acquired."
-  [status drained?]
-  (let [nodes (into {} (map (fn [kind] [[kind 0] (get (:nodes status) kind :acquired)]))
+  "Returns the kind of the next node that the worker thread at `idx` may
+  release, or nil, by the published `statuses` of every worker of the
+  generation. A node that is not in the `:nodes` of the worker's status is
+  acquired."
+  [statuses idx]
+  (let [status (nth statuses idx)
+        nodes (into {} (map (fn [kind] [[kind idx] (get (:nodes status) kind :acquired)]))
                     worker-release-order)]
-    (kind-of (next-release nodes {:workers [(assoc status :drained? drained?)]} 0 #{}))))
+    (kind-of (next-release nodes {:workers statuses} idx #{}))))
 
 (defn worker-released?
   "Returns true when the worker with `status` released every node it

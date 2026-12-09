@@ -30,7 +30,7 @@ Final release requires:
 
 1. Stop new request admission and drain native connections while dispatch remains available to admitted requests.
 2. Establish that requests, producers, mailbox permits and native payload references have finished.
-3. Unregister receivers before disposing their H2O contexts.
+3. Wait until every started worker has drained, then unregister each worker's receivers, drain queued hostinfo replies, and dispose worker H2O contexts one at a time in worker index order on each worker's thread.
 4. Stop and join every event-loop worker.
 5. Dispose remaining native structures that can retain callback pointers.
 6. Close the generation's shared arena and release its callback stubs.

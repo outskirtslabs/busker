@@ -155,6 +155,7 @@
        (zero? (bp/checked-out (:stream-pool worker)))
        (callback-dispatch/no-live-entries? (:callback-dispatch worker))))
 
+(def ^:private unstarted-status {:stage :unstarted})
 (def ^:private serving-status {:stage :serving})
 
 (defn- publish-status!
@@ -179,6 +180,10 @@
 
 (declare release-node)
 
+(defn- published-statuses
+  [^AtomicReferenceArray statuses]
+  (mapv #(.get statuses (int %)) (range (.length statuses))))
+
 (defn- release-worker-nodes!
   "Releases, on the worker thread, each node of `worker` that the core lets it
   release now. Publishes the node as `:unfinished` before each release and its
@@ -186,24 +191,29 @@
   because its throws are caught. The first publish covers an `Error`, for
   example a `StackOverflowError`, between the end of the release and the
   second publish: the thread then ends with the node `:unfinished`, and the
-  stopping thread does not release it again. Returns the last status. Stops
-  at a release that returns not yet, and throws the error of a release that
-  threw, which fails the worker."
-  [worker state status drained?]
+  stopping thread does not release it again. A released context wakes the
+  other workers, because the next worker in [[gen/context-turn?]] waits for
+  it. Returns the last status. Stops at a release that returns not yet, and
+  throws the error of a release that threw, which fails the worker."
+  [worker {:keys [statuses worker-idx accepting-workers] :as state}]
   (let [handles (assoc state :worker worker)]
-    (loop [status status]
-      (if-let [kind (gen/worker-release status drained?)]
-        (let [_ (publish-status! state (assoc-in status [:nodes kind] :unfinished))
-              outcome (try
-                        (release-node handles kind 0)
-                        (catch Throwable t {:error t}))
-              status (assoc-in status [:nodes kind] (gen/release-state outcome))]
-          (publish-status! state status)
-          (cond
-            (:error outcome) (throw (:error outcome))
-            (= :not-yet outcome) status
-            :else (recur status)))
-        status))))
+    (loop []
+      (let [published (published-statuses statuses)
+            status (nth published worker-idx)]
+        (if-let [kind (gen/worker-release published worker-idx)]
+          (let [_ (publish-status! state (assoc-in status [:nodes kind] :unfinished))
+                outcome (try
+                          (release-node handles kind 0)
+                          (catch Throwable t {:error t}))
+                status (assoc-in status [:nodes kind] (gen/release-state outcome))]
+            (publish-status! state status)
+            (when (identical? :context kind)
+              (accept/wake-other-workers! accepting-workers worker-idx))
+            (cond
+              (:error outcome) (throw (:error outcome))
+              (= :not-yet outcome) status
+              :else (recur)))
+          status)))))
 
 (defn- begin-drain!
   "Stops the worker reading its listeners, closes them and asks H2O to close
@@ -217,19 +227,21 @@
       (h2o/socket-read-stop sock-ptr)))
   (run! h2o/http3-stop-accepting http3-ctxs)
   (h2o/evloop-run loop-ptr 0)
-  (let [status (assoc (.get statuses (int worker-idx)) :stage :draining)]
-    (publish-status! state status)
-    (release-worker-nodes! worker state status false))
+  (publish-status! state (assoc (.get statuses (int worker-idx)) :stage :draining))
+  (release-worker-nodes! worker state)
   (h2o/context-request-shutdown ctx-ptr)
   :draining)
 
 (defn- finish-drain!
-  "Releases the nodes of a drained worker. Returns `:released` once the core
-  sees the worker released, else `:draining`."
+  "Marks the worker drained and releases its nodes. Returns `:released` once
+  the core sees the worker released, else `:drained`."
   [worker {:keys [^AtomicReferenceArray statuses worker-idx] :as state}]
-  (let [status (release-worker-nodes! worker state (.get statuses (int worker-idx)) true)]
+  (let [status (.get statuses (int worker-idx))]
+    (when-not (identical? :drained (:stage status))
+      (publish-status! state (assoc status :stage :drained))))
+  (let [status (release-worker-nodes! worker state)]
     (if-not (gen/worker-released? status)
-      :draining
+      :drained
       (do
         (publish-status! state (assoc status :stage :released))
         (when (= :overloaded (p/send-msg worker evloop/stop-msg))
@@ -300,6 +312,18 @@
         (request-dispatch/sweep! request-dispatch)))
     (fn [] (h2o/evloop-run loop-ptr 0))))
 
+(defn- start-worker-thread!
+  "Publishes the status of worker `i` as serving and calls `start`, which
+  starts its thread. Publishes it as unstarted again when `start` throws, so
+  that no other worker waits for it in [[gen/context-turn?]]."
+  [^AtomicReferenceArray statuses i start]
+  (.set statuses (int i) serving-status)
+  (try
+    (start)
+    (catch Throwable t
+      (.set statuses (int i) unstarted-status)
+      (throw t))))
+
 (defn- acquire-thread
   "Starts the thread of worker `i` of generation map `g`. Every other node of
   the worker is acquired. Returns `g` with the worker."
@@ -323,35 +347,37 @@
                       :limit-waiting limit-waiting
                       :statuses worker-statuses
                       :stopped-accepting_ stopped-accepting_})
-        worker (evloop/start-worker!
-                (fn [worker stage mailbox-work?]
-                  (worker-loop worker stage mailbox-work? state))
-                evloop-msg-processor
-                (nth wakeup-receivers i)
-                :loop-state :serving
-                :stream-pool (nth stream-pools i)
-                :on-native-failure!
-                (fn [worker cause]
-                  (try
-                    (worker-native-failure! worker cause)
-                    (finally
-                      (.set ^AtomicLongArray worker-connection-counts (int i) Long/MAX_VALUE)
-                      (let [status (.get ^AtomicReferenceArray worker-statuses (int i))]
-                        (publish-status! state (assoc status :failure cause))
-                        (withdraw-http3-worker! status (:http3-ctxs state))
-                        (accept/wake-other-workers! accepting-workers i)))))
-                :discard-command! (fn [[op _ _ st record]]
-                                    (when (= :h2o/output op)
-                                      (rq/discard-record! st record)))
-                :response-receiver (nth response-receivers i)
-                :response-slots (nth response-slots i)
-                :response-slot-payload-capacity payload-capacity
-                :fixed-body-limit fixed-body-limit
-                :large-head-warnings large-head-warnings
-                :callback-dispatch (nth callback-dispatches i)
-                :request-dispatch request-dispatch
-                :zero-wait-turn! (zero-wait-turn-fn loop-ptr request-dispatch)
-                :hot-poll-ns (* 1000 (long (:worker-hot-poll-micros config))))]
+        worker (start-worker-thread!
+                worker-statuses i
+                #(evloop/start-worker!
+                  (fn [worker stage mailbox-work?]
+                    (worker-loop worker stage mailbox-work? state))
+                  evloop-msg-processor
+                  (nth wakeup-receivers i)
+                  :loop-state :serving
+                  :stream-pool (nth stream-pools i)
+                  :on-native-failure!
+                  (fn [worker cause]
+                    (try
+                      (worker-native-failure! worker cause)
+                      (finally
+                        (.set ^AtomicLongArray worker-connection-counts (int i) Long/MAX_VALUE)
+                        (let [status (.get ^AtomicReferenceArray worker-statuses (int i))]
+                          (publish-status! state (assoc status :failure cause))
+                          (withdraw-http3-worker! status (:http3-ctxs state))
+                          (accept/wake-other-workers! accepting-workers i)))))
+                  :discard-command! (fn [[op _ _ st record]]
+                                      (when (= :h2o/output op)
+                                        (rq/discard-record! st record)))
+                  :response-receiver (nth response-receivers i)
+                  :response-slots (nth response-slots i)
+                  :response-slot-payload-capacity payload-capacity
+                  :fixed-body-limit fixed-body-limit
+                  :large-head-warnings large-head-warnings
+                  :callback-dispatch (nth callback-dispatches i)
+                  :request-dispatch request-dispatch
+                  :zero-wait-turn! (zero-wait-turn-fn loop-ptr request-dispatch)
+                  :hot-poll-ns (* 1000 (long (:worker-hot-poll-micros config)))))]
     (.set ^AtomicReferenceArray accepting-workers (int i) worker)
     (assoc-in g [::workers i] worker)))
 
@@ -403,7 +429,7 @@
      ::limit-waiting (AtomicBoolean. false)
      ::large-head-warnings (when (:large-response-head-warnings? compiled-config)
                              (doto (AtomicLongArray. 2) (.set 0 (System/nanoTime))))
-     ::worker-statuses (AtomicReferenceArray. ^objects (object-array (repeat n-workers serving-status)))
+     ::worker-statuses (AtomicReferenceArray. ^objects (object-array (repeat n-workers unstarted-status)))
      ::stopped-accepting_ (promise)
      ::n-workers n-workers
      ::max-connections max-connections}))

@@ -19,7 +19,7 @@
 (def ^:private failed-holding
   (assoc failed-idle :facts {:context-connections? true}))
 
-(def ^:private never-started {:thread :none})
+(def ^:private never-started {:thread :none :stage :unstarted})
 
 (defn- world [& statuses]
   {:workers (vec statuses) :releases [] :kept-actions [] :signals 0 :interrupts 0})
@@ -29,7 +29,7 @@
   [world idx]
   (loop [world world]
     (let [status (get-in world [:workers idx])]
-      (if-let [kind (gen/worker-release status (:drained? status))]
+      (if-let [kind (gen/worker-release (:workers world) idx)]
         (recur (-> world
                    (assoc-in [:workers idx :nodes kind] :released)
                    (update :releases conj [idx [kind idx]])))
@@ -47,9 +47,18 @@
           :begin-drain (recur (-> world
                                   (assoc-in [:workers idx :stage] :draining)
                                   (worker-releases idx)))
-          :release (recur (worker-releases world idx))
+          :release (let [next (-> world
+                                  (update-in [:workers idx :stage] #(if (= :draining %) :drained %))
+                                  (worker-releases idx))]
+                     (if (= next world) world (recur next)))
           :idle (assoc-in world [:workers idx :thread] :ended)
           (:serve :wait) world)))))
+
+(defn- run-workers
+  "Runs the turns of every worker until none can go on."
+  [world]
+  (let [next (reduce run-worker world (range (count (:workers world))))]
+    (if (= next world) world (recur next))))
 
 (defn- start-worker [world progress idx]
   (assoc-in world [:workers idx]
@@ -70,7 +79,7 @@
                                                            (assoc :stop-requested? true))))
                       (= :ok outcome) (update :signals inc))
        :interrupt-handlers (cond-> world (= :ok outcome) (update :interrupts inc))
-       :join-workers (reduce run-worker world (range (count (:workers world))))
+       :join-workers (run-workers world)
        :release (cond-> world (= :ok outcome) (update :releases conj [:stopping arg]))
        :close-kept-udp (update world :kept-actions conj arg)
        world)
@@ -179,7 +188,9 @@
 (deftest a-worker-alive-at-the-deadline-keeps-everything-until-a-later-stop-test
   (let [stuck (assoc serving :drained? false)
         r (run (world serving stuck) (started 2))]
-    (is (= {:outcome :not-joined :alive-workers [1]} (gen/result (:progress r))))
+    (testing "the drained worker waits for the other worker before it disposes its context"
+      (is (= {:outcome :not-joined :alive-workers [0 1]} (gen/result (:progress r))))
+      (is (= #{[:listeners 0] [:response-receiver 0] [:pool 0] [:h3 0]} (released-by 0 r))))
     (is (empty? (released-by :stopping r)))
     (is (= :kept (gen/phase (:progress r))))
     (testing "a later stop releases everything once and signals no second stop"
@@ -243,8 +254,8 @@
 
 (deftest an-ended-worker-is-released-only-when-it-left-nothing-to-finish-test
   (let [outcome (fn [status]
-                  (:outcome (gen/result (:progress (run (world status serving) (started 2))))))
-        ended (assoc serving :thread :ended)]
+                  (:outcome (gen/result (:progress (run (world serving status) (started 2))))))
+        ended (assoc serving :thread :ended :stage :drained)]
     (is (= :stopped (outcome ended)))
     (doseq [fact [:commands? :responses? :blocks?]]
       (is (= :kept (outcome (assoc ended :facts {fact true}))) (str fact))
@@ -262,35 +273,77 @@
   (is (not (gen/readable? {[:context 0] :unfinished} {} :context 0)))
   (is (not (gen/readable? {} {} :context 0))))
 
+(defn- alone [status] (gen/worker-release [status] 0))
+
 (deftest the-worker-releases-its-nodes-in-stage-order-test
-  (is (= :listeners (gen/worker-release {:stage :draining} false)))
-  (is (nil? (gen/worker-release {:stage :serving} true)))
-  (is (nil? (gen/worker-release {:stage :draining :nodes {:listeners :released}} false)))
-  (is (= :response-receiver (gen/worker-release {:stage :draining :nodes {:listeners :released}} true)))
+  (is (= :listeners (alone {:stage :draining})))
+  (is (nil? (alone {:stage :serving})))
+  (is (nil? (alone {:stage :draining :nodes {:listeners :released}})))
+  (is (= :response-receiver (alone {:stage :drained :nodes {:listeners :released}})))
   (testing "a node that did not finish keeps what it needs"
-    (is (= :pool (gen/worker-release {:stage :draining
-                                      :nodes {:listeners :released :response-receiver :unfinished}}
-                                     true))))
-  (let [statuses (for [stage [:serving :draining :released]
+    (is (= :pool (alone {:stage :drained
+                         :nodes {:listeners :released :response-receiver :unfinished}}))))
+  (let [statuses (for [stage [:serving :draining :drained :released]
                        states (reduce (fn [acc kind]
                                         (for [m acc state [:acquired :released :unfinished]]
                                           (assoc m kind state)))
                                       [{}]
                                       gen/worker-release-order)]
                    {:stage stage :nodes states})]
-    (testing "while the receiver or the pool waits, the worker frees no node the drain check reads"
+    (testing "before stage :drained, the worker frees no node that the drain check reads"
       (is (empty? (for [status statuses
-                        :when (some #(= :acquired (get-in status [:nodes %])) [:response-receiver :pool])
-                        drained? [false true]
-                        :when (#{:h3 :context} (gen/worker-release status drained?))]
+                        :when (#{:serving :draining} (:stage status))
+                        :when (#{:response-receiver :pool :h3 :context} (alone status))]
                     status))))
     (testing "the worker never releases its callback dispatch or its thread"
       (is (empty? (for [status statuses
-                        drained? [false true]
-                        :when (#{:callback-dispatch :thread} (gen/worker-release status drained?))]
+                        :when (#{:callback-dispatch :thread} (alone status))]
                     status)))))
   (is (not (gen/worker-released? {:nodes {:listeners :released}})))
   (is (gen/worker-released? {:nodes {:context :released}})))
+
+;;; Context disposal turn
+
+(def ^:private drained-status {:stage :drained})
+(def ^:private disposed-status {:stage :drained :nodes {:context :released}})
+
+(deftest a-worker-disposes-its-context-only-after-every-worker-drained-test
+  (doseq [stage [:serving :draining]]
+    (testing (str "a worker in " stage " stops every other worker")
+      (is (not (gen/context-turn? [drained-status {:stage stage}] 0)))
+      (is (not (gen/context-turn? [disposed-status drained-status {:stage stage}] 1)))
+      (is (not (gen/context-turn? [{:stage stage} drained-status] 1)))))
+  (is (gen/context-turn? [drained-status drained-status drained-status] 0)))
+
+(deftest contexts-dispose-one-at-a-time-in-worker-order-test
+  (testing "a worker waits until each worker before it has released its context"
+    (is (not (gen/context-turn? [drained-status drained-status] 1)))
+    (is (not (gen/context-turn? [{:stage :drained :nodes {:context :unfinished}} drained-status] 1)))
+    (is (gen/context-turn? [disposed-status drained-status] 1))
+    (is (gen/context-turn? [{:stage :released :nodes {:context :released}} disposed-status drained-status] 2)))
+  (testing "in a stop, the workers release their contexts in worker order, each after every worker drained"
+    (let [r (run (world serving serving serving) (started 3))
+          releases (map second (:releases (:world r)))
+          index-of (fn [id] (.indexOf ^java.util.List releases id))]
+      (is (= {:outcome :stopped} (gen/result (:progress r))))
+      (is (= [[:context 0] [:context 1] [:context 2]]
+             (filter #(= :context (gen/kind-of %)) releases)))
+      (is (every? #(< (index-of [:pool %]) (index-of [:context 0])) [0 1 2])))))
+
+(deftest a-worker-that-does-not-run-does-not-hold-back-a-context-test
+  (let [failed {:stage :draining :failure boom}]
+    (testing "a failed worker, also one that failed while it disposed its context"
+      (is (gen/context-turn? [failed drained-status] 1))
+      (is (gen/context-turn? [drained-status failed] 0))
+      (is (gen/context-turn? [(assoc failed :stage :drained :nodes {:context :unfinished}) drained-status] 1)))
+    (testing "a worker whose thread never started"
+      (is (gen/context-turn? [{:stage :unstarted} drained-status] 1))
+      (is (gen/context-turn? [drained-status {:stage :unstarted}] 0))))
+  (testing "in a stop, the other workers dispose their contexts while a failed worker holds a connection"
+    (let [r (run (world serving failed-holding serving) (started 3))]
+      (is (= #{[:context 0]} (set (filter #(= :context (gen/kind-of %)) (released-by 0 r)))))
+      (is (= #{[:context 2]} (set (filter #(= :context (gen/kind-of %)) (released-by 2 r)))))
+      (is (= {:outcome :kept :unfinished-workers [1] :errors []} (gen/result (:progress r)))))))
 
 (deftest an-acquire-that-could-not-free-its-partial-work-keeps-the-generation-test
   (let [steps (:steps (gen/start 2))
