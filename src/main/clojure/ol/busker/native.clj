@@ -314,10 +314,19 @@
   "h2o_context_init"
   [:pointer :pointer :pointer] :void)
 
-(defcfn context-dispose
-  "Dispose h2o context and free resources"
-  "h2o_context_dispose"
-  [:pointer] :void)
+(defcfn ^:private context-dispose*
+  "clj_proxy_context_dispose"
+  [:pointer] :int)
+
+(defn context-dispose
+  "Frees the DNS replies queued for the h2o context, then disposes it. Call it
+  while no other thread runs the loop of the context. Throws when queued
+  replies could not be drained, leaving the context undisposed."
+  [ctx-ptr]
+  (let [rc (context-dispose* ctx-ptr)]
+    (when-not (zero? rc)
+      (throw (ex-info "Could not drain queued DNS replies before disposing native context"
+                      {:code rc})))))
 
 (defcfn context-request-shutdown
   "Request graceful shutdown of all connections in this context (sends GOAWAY)"

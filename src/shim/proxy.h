@@ -79,4 +79,11 @@ size_t clj_proxy_headers_size(uint32_t header_count);
 int clj_proxy_register(h2o_pathconf_t *pathconf,
                        const clj_proxy_route_t *route, SSL_CTX *ssl_ctx);
 
+/* Runs the loop of `ctx` until every DNS reply queued for it is freed, then
+ * calls h2o_context_dispose. Call it while no other thread runs that loop,
+ * after every connection of `ctx` closed, so that every lookup is cancelled.
+ * Returns 0 on success, or -1 if queued replies could not be drained (leaving
+ * `ctx` undisposed and its queue free of temporary references). */
+int clj_proxy_context_dispose(h2o_context_t *ctx);
+
 #endif /* CLJ_H2O_PROXY_H */

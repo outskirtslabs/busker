@@ -2,9 +2,12 @@
    and its heap memory in h2o_config_dispose, over many start and stop cycles.
    The pinned H2O keeps about 90 bytes per h2o_config_init and
    h2o_config_dispose pair, so the check compares with cycles without a proxy.
-   Argument: a PEM certificate file to trust. */
+   Also check that clj_proxy_context_dispose frees DNS replies of cancelled
+   lookups. Argument: a PEM certificate file to trust. */
 #include "proxy.c"
+#include <pthread.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #define CHECK(condition)                                                       \
   do {                                                                         \
@@ -178,6 +181,105 @@ static void check_target_urls(void) {
   CHECK(clj_proxy_target_url_check(NULL) == CLJ_PROXY_URL_INVALID);
 }
 
+
+static void check_queue_layout(void) {
+  h2o_loop_t *loop = h2o_evloop_create();
+  h2o_multithread_queue_t *queue = h2o_multithread_create_queue(loop);
+  clj_queue_fence_t fence;
+  h2o_multithread_register_receiver(queue, &fence.receiver, on_queue_fence);
+  CHECK(queue->receivers.inactive.next == &fence.receiver._link);
+  CHECK(queue->receivers.active.next == &queue->receivers.active);
+  CHECK(pthread_mutex_trylock(&queue->mutex) == 0);
+  CHECK(pthread_mutex_unlock(&queue->mutex) == 0);
+  fence.message = (h2o_multithread_message_t){{NULL}};
+  fence.seen = 0;
+  h2o_multithread_send_message(&fence.receiver, &fence.message);
+  CHECK(queue->receivers.active.next == &fence.receiver._link);
+  while (!fence.seen)
+    h2o_evloop_run(loop, 10);
+  CHECK(queue->receivers.inactive.next == &fence.receiver._link);
+  h2o_multithread_unregister_receiver(queue, &fence.receiver);
+  h2o_multithread_destroy_queue(queue);
+  h2o_evloop_destroy(loop);
+}
+
+static void on_cancelled_lookup(h2o_hostinfo_getaddr_req_t *req,
+                                const char *errstr, struct addrinfo *res,
+                                void *data) {
+  (void)req, (void)errstr, (void)res, (void)data;
+  fprintf(stderr, "a cancelled lookup called its callback\n");
+  exit(1);
+}
+
+/* Leaves the reply of a lookup that ended before its cancel queued on the
+   hostinfo receiver of `ctx`, which no loop turn delivered. */
+static void queue_cancelled_reply(h2o_context_t *ctx) {
+  h2o_hostinfo_getaddr_req_t *req = h2o_hostinfo_getaddr(
+      &ctx->receivers.hostinfo_getaddr, h2o_iovec_init(H2O_STRLIT("localhost")),
+      h2o_iovec_init(H2O_STRLIT("80")), AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP,
+      AI_ADDRCONFIG | AI_NUMERICSERV, on_cancelled_lookup, NULL);
+  for (int i = 0; !hostinfo_replies_queued(ctx); ++i) {
+    CHECK(i < 10000);
+    usleep(1000);
+  }
+  h2o_hostinfo_getaddr_cancel(req);
+}
+
+static void cancelled_lookup_cycle(void) {
+  static h2o_globalconf_t conf;
+  static h2o_context_t ctx;
+  h2o_config_init(&conf);
+  h2o_config_register_host(&conf, h2o_iovec_init(H2O_STRLIT("default")),
+                           65535);
+  h2o_loop_t *loop = h2o_evloop_create();
+  h2o_context_init(&ctx, loop, &conf);
+  queue_cancelled_reply(&ctx);
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+}
+
+static size_t count_linklist(const h2o_linklist_t *anchor) {
+  size_t n = 0;
+  for (const h2o_linklist_t *node = anchor->next; node != anchor;
+       node = node->next)
+    ++n;
+  return n;
+}
+
+static void check_drain_failure(void) {
+  static h2o_globalconf_t conf;
+  static h2o_context_t ctx;
+  h2o_config_init(&conf);
+  h2o_config_register_host(&conf, h2o_iovec_init(H2O_STRLIT("default")),
+                           65535);
+  h2o_loop_t *loop = h2o_evloop_create();
+  h2o_context_init(&ctx, loop, &conf);
+  queue_cancelled_reply(&ctx);
+
+  pthread_mutex_lock(&ctx.queue->mutex);
+  size_t active_before = count_linklist(&ctx.queue->receivers.active);
+  size_t inactive_before = count_linklist(&ctx.queue->receivers.inactive);
+  pthread_mutex_unlock(&ctx.queue->mutex);
+
+  /* Stop the queue's async read socket so the fence never arrives. */
+  h2o_socket_cb saved_read = ctx.queue->async.read->_cb.read;
+  h2o_socket_read_stop(ctx.queue->async.read);
+  CHECK(clj_proxy_context_dispose(&ctx) == -1);
+
+  pthread_mutex_lock(&ctx.queue->mutex);
+  CHECK(count_linklist(&ctx.queue->receivers.active) == active_before);
+  CHECK(count_linklist(&ctx.queue->receivers.inactive) == inactive_before);
+  pthread_mutex_unlock(&ctx.queue->mutex);
+  CHECK(hostinfo_replies_queued(&ctx) == 1);
+
+  /* Restore queue delivery and dispose cleanly with no leaked context. */
+  h2o_socket_read_start(ctx.queue->async.read, saved_read);
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   ca_file = argv[1];
@@ -189,11 +291,15 @@ int main(int argc, char **argv) {
   check_rejected_routes();
   CHECK(clj_proxy_client_ssl_ctx_create(1, "/nonexistent/ca.pem") == NULL);
   ERR_clear_error();
+  check_queue_layout();
+  check_drain_failure();
 
   const char *skip = heap_skip_reason();
   if (skip != NULL) {
-    for (int i = 0; i < WARMUP_ROUNDS; ++i)
+    for (int i = 0; i < WARMUP_ROUNDS; ++i) {
       start_stop_cycle();
+      cancelled_lookup_cycle();
+    }
     printf("proxy lifecycle heap check skipped: %s\n", skip);
     puts("proxy lifecycle tests passed");
     return 0;
@@ -205,6 +311,14 @@ int main(int argc, char **argv) {
             "proxy start and stop: heap grew by %zu bytes over %d rounds, "
             "%zu bytes without a proxy\n",
             proxy, ROUNDS, bare);
+    return 1;
+  }
+  size_t cancelled = growth(cancelled_lookup_cycle);
+  if (cancelled > bare + HEAP_ALLOWED_GROWTH) {
+    fprintf(stderr,
+            "cancelled lookups: heap grew by %zu bytes over %d rounds, "
+            "%zu bytes without a lookup\n",
+            cancelled, ROUNDS, bare);
     return 1;
   }
   puts("proxy lifecycle tests passed");

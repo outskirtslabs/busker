@@ -1,6 +1,7 @@
 #include "proxy.h"
 #include "h2o/balancer.h"
 #include "h2o/socketpool.h"
+#include <errno.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stddef.h>
@@ -229,5 +230,100 @@ int clj_proxy_register(h2o_pathconf_t *pathconf,
       .protocol_ratio = {.http2 = 0, .http3 = 0},
   };
   h2o_proxy_register_reverse_proxy(pathconf, &config, sockpool);
+  return 0;
+}
+
+/* Completes H2O's forward-declared struct st_h2o_multithread_queue_t from
+ * lib/common/multithread.c of the pinned H2O evloop build. H2O keeps the
+ * definition private, and the drain checks a receiver's message list under
+ * the queue mutex, matching how senders write it. test_proxy_lifecycle.c
+ * verifies this layout. */
+struct st_h2o_multithread_queue_t {
+  struct {
+    int write;
+    h2o_socket_t *read;
+  } async;
+  pthread_mutex_t mutex;
+  struct {
+    h2o_linklist_t active;
+    h2o_linklist_t inactive;
+  } receivers;
+};
+
+typedef struct {
+  h2o_multithread_receiver_t receiver;
+  h2o_multithread_message_t message;
+  int seen;
+} clj_queue_fence_t;
+
+static void on_queue_fence(h2o_multithread_receiver_t *receiver,
+                           h2o_linklist_t *messages) {
+  clj_queue_fence_t *fence =
+      H2O_STRUCT_FROM_MEMBER(clj_queue_fence_t, receiver, receiver);
+  h2o_linklist_unlink(messages->next);
+  fence->seen = 1;
+}
+
+static int hostinfo_replies_queued(h2o_context_t *ctx) {
+  pthread_mutex_lock(&ctx->queue->mutex);
+  int queued = !h2o_linklist_is_empty(&ctx->receivers.hostinfo_getaddr._messages);
+  pthread_mutex_unlock(&ctx->queue->mutex);
+  return queued;
+}
+
+static void detach_queue_fence(h2o_multithread_queue_t *queue,
+                               clj_queue_fence_t *fence) {
+  pthread_mutex_lock(&queue->mutex);
+  if (h2o_linklist_is_linked(&fence->message.link))
+    h2o_linklist_unlink(&fence->message.link);
+  if (h2o_linklist_is_linked(&fence->receiver._link))
+    h2o_linklist_unlink(&fence->receiver._link);
+  pthread_mutex_unlock(&queue->mutex);
+}
+
+/* h2o_context_dispose asserts that the hostinfo receiver holds no message. A
+ * lookup that ended before its cancel leaves its reply queued until a loop
+ * turn delivers it, and one h2o_evloop_run call does not show that the turn
+ * read the queue. The queue delivers active receivers in the order they
+ * became active, so the fence arrives after every reply queued before it.
+ * Fails cleanly without disposing `ctx` if the event loop errors or the fence
+ * does not arrive within bounded polls. */
+int clj_proxy_context_dispose(h2o_context_t *ctx) {
+  if (ctx == NULL)
+    return -1;
+  if (!hostinfo_replies_queued(ctx)) {
+    h2o_context_dispose(ctx);
+    return 0;
+  }
+  clj_queue_fence_t fence;
+  h2o_multithread_register_receiver(ctx->queue, &fence.receiver,
+                                    on_queue_fence);
+  int ok = 1;
+  for (int round = 0; ok && round < 16; ++round) {
+    fence.message = (h2o_multithread_message_t){{NULL}};
+    fence.seen = 0;
+    h2o_multithread_send_message(&fence.receiver, &fence.message);
+    int polls = 0;
+    while (!fence.seen) {
+      errno = 0;
+      int rc = h2o_evloop_run(ctx->loop, 10);
+      if (rc != 0 && errno != EINTR) {
+        ok = 0;
+        break;
+      }
+      if (++polls >= 20 && !fence.seen) {
+        ok = 0;
+        break;
+      }
+    }
+    if (ok && !hostinfo_replies_queued(ctx))
+      break;
+  }
+  if (ok && hostinfo_replies_queued(ctx))
+    ok = 0;
+  detach_queue_fence(ctx->queue, &fence);
+  if (!ok)
+    return -1;
+  h2o_context_dispose(ctx);
   return 0;
 }
