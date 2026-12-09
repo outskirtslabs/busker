@@ -14,6 +14,7 @@
   } while (0)
 #endif
 
+#include "proxy.h"
 #include <h2o.h>
 #include <h2o/socket/evloop.h>
 #include <stdatomic.h>
@@ -373,6 +374,23 @@ void clj_h2o_proceed_req(clj_req_ctx_t *ctx);
 int clj_h2o_start_body_read(clj_req_ctx_t *ctx);
 
 int clj_h2o_cancel_request(clj_req_ctx_t *ctx);
+
+typedef enum {
+  CLJ_FORWARD_OK = 0,
+  /* Request cleanup already ran, for example after a disconnect or a 408 */
+  CLJ_FORWARD_GONE = 1,
+  /* A response, a body read or the arguments prevent the forward. The shim
+     answered 500 and closes the connection. */
+  CLJ_FORWARD_REJECTED = 2
+} clj_forward_status_t;
+
+/* Hands the request to lib/core/proxy.c for `forward` with
+   h2o_reprocess_request, after request cleanup. Call it on the worker loop,
+   only when no response has started and the handler did not read the body.
+   Returns a clj_forward_status_t. */
+int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
+                          const clj_proxy_forward_t *forward);
+
 void clj_h2o_sendvec(clj_req_ctx_t *ctx, h2o_sendvec_t *bufs, size_t bufcnt,
                      h2o_send_state_t state);
 

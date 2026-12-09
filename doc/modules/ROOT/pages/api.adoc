@@ -1,6 +1,6 @@
 = API Reference
 
-This release publishes 3 namespaces.
+This release publishes 4 namespaces.
 
 [cols="1,3",options="header",stripes=hover]
 |===
@@ -14,5 +14,8 @@ This release publishes 3 namespaces.
 
 | xref:api/ol-busker-protocols.adoc[`ol.busker.protocols`]
 | Public response-body and response-emitter protocols for Ring applications.
+
+| xref:api/ol-busker-proxy.adoc[`ol.busker.proxy`]
+| Forwards a request from a Ring handler to another HTTP server.
 
 |===

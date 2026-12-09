@@ -4,6 +4,7 @@
    statistics or when CLJ_SKIP_HEAP_TESTS=1 asks for it (valgrind, a replaced
    allocator). The macOS statistics have not been checked on a Mac.
    Arguments: certificate and private key PEM files. */
+#include "proxy.c"
 #include "shim.c"
 
 #define CHECK(condition)                                                       \

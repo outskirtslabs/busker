@@ -18,9 +18,11 @@
    [clojure.string :as str]
    [ol.busker.config :as cfg]
    [ol.busker.fixed-final :as fixed-final]
+   [ol.busker.internal.protocols :as pi]
    [ol.busker.native :as h2o]
    [ol.busker.protocols :as p]
    [ol.busker.protocols.content-length]
+   [ol.busker.proxy-config]
    [ol.busker.response-head :as response-head]
    [ol.busker.response-queue :as response-queue]
    [ol.busker.response-serialization :as serialization]
@@ -32,10 +34,11 @@
    [java.nio ByteBuffer CharBuffer]
    [java.nio.charset Charset CharsetEncoder CodingErrorAction StandardCharsets]
    [java.util Arrays Iterator Map]
-   [java.util.concurrent.atomic AtomicLongArray]
+   [java.util.concurrent.atomic AtomicBoolean AtomicLongArray]
    [java.util.concurrent.locks LockSupport]
    [clojure.lang MapEntry RT]
    [ol.busker.internal.protocols Request]
+   [ol.busker.proxy_config Forward]
    [ol.busker.response_queue BlockOutput]))
 
 (set! *warn-on-reflection* true)
@@ -805,15 +808,95 @@
    :headers {"content-type" "text/plain; charset=utf-8"}
    :body "Internal Server Error"})
 
+(defn- claim-for-forward!
+  "Closes the open and unused `emitter` with one state change, so that no
+  other output can follow a forward, and returns true. Returns false when it
+  is already closed. Throws an invalid response when the emitter has output, a
+  producer or a committed head."
+  [^H2OResponseEmitter emitter]
+  (let [lock (.lifecycle-lock emitter)
+        lifecycle_ (.lifecycle_ emitter)]
+    (locking lock
+      (let [{:keys [phase producer committed]} @lifecycle_]
+        (cond
+          (not= :open phase) false
+
+          (or producer committed @(.writer_ emitter))
+          (throw (invalid-response "proxy/forward must be the whole response, but the response emitter was used" {}))
+
+          :else
+          (do (swap! lifecycle_ assoc :committed ::forwarded)
+              (terminal! lock lifecycle_ (.callback-tail_ emitter) (.callback-dispatch emitter))
+              true))))))
+
+(defn- check-forward-method!
+  [req ^Forward forward]
+  (when-let [override (.-method forward)]
+    (let [req-ctx (:req-ctx req)
+          downstream-head? (h2o/head-method? req-ctx)
+          upstream-head? (= "HEAD" override)]
+      (when (not= downstream-head? upstream-head?)
+        (throw (invalid-response
+                "proxy/forward cannot change between HEAD and a non-HEAD method"
+                {:request-method (:request-method req-ctx)
+                 :method override}))))))
+
+(defn- forward-request!
+  "Asks the worker to hand the request of `emitter` to H2O's proxy for
+  `forward`, and returns without waiting. Reserves worker mailbox capacity
+  before claiming the body or closing the emitter, so an interruption while
+  waiting leaves the emitter open for error handling. Throws an invalid
+  response when the handler read the body, crossed HEAD framing, or used the
+  emitter."
+  [^H2OResponseEmitter emitter ^Forward forward]
+  (let [req (.req emitter)
+        worker (:worker req)
+        ^AtomicBoolean body-started (:started (:write-req req))]
+    (check-forward-method! req forward)
+    (when (and body-started (.get body-started))
+      (throw (invalid-response "proxy/forward needs the request body unread" {})))
+    (let [reserve! (:reserve-command! worker)
+          publish! (:publish-command! worker)
+          release! (:release-command! worker)
+          msg [:h2o/proxy-forward (:dispatch-module-id req)
+               (:dispatch-request-seq req) forward]]
+      (if (and reserve! publish! release!)
+        (let [permit (reserve! worker true #(not (p/open? emitter)))]
+          (when-not (= :closed permit)
+            (let [published? (volatile! false)]
+              (try
+                ;; Setting the flag before claiming the emitter stops a later
+                ;; read from starting body delivery after the forward is claimed.
+                (when (and body-started (not (.compareAndSet body-started false true)))
+                  (throw (invalid-response "proxy/forward needs the request body unread" {})))
+                (when (claim-for-forward! emitter)
+                  (publish! worker permit msg)
+                  (vreset! published? true))
+                (finally
+                  (when-not @published?
+                    (release! worker permit)))))))
+        (do
+          (when (and body-started (not (.compareAndSet body-started false true)))
+            (throw (invalid-response "proxy/forward needs the request body unread" {})))
+          (when (claim-for-forward! emitter)
+            (when (= :closed (pi/send-required-msg worker msg))
+              nil)))))))
+
 (defn send-ring-response! [^H2OResponseEmitter emitter response]
   (let [lock (.lifecycle-lock emitter)
-        body (:body response)]
+        body (when-not (instance? Forward response) (:body response))]
     (try
-      ;; satisfies? allocates several KiB when it misses, so complete bodies skip it.
-      (if (and body (not (string? body)) (not (instance? byte-array-class body))
-               (not (instance? ByteBuffer body))
-               (satisfies? p/ResponseEmitter body))
+      (cond
+        (instance? Forward response)
+        (forward-request! emitter response)
+
+        ;; satisfies? allocates several KiB when it misses, so complete bodies skip it.
+        (and body (not (string? body)) (not (instance? byte-array-class body))
+             (not (instance? ByteBuffer body))
+             (satisfies? p/ResponseEmitter body))
         (when (:status response) (p/emit! emitter (dissoc response :body)))
+
+        :else
         (if-let [plan (when (and (p/open? emitter) (nil? @(.writer_ emitter)))
                         (ordinary-fixed-plan (.req emitter) response))]
           (when (and (#{::touched :overloaded} (publish-untouched! emitter plan))
@@ -840,11 +923,17 @@
               (finally (release-producer! (.lifecycle-lock emitter) (.lifecycle_ emitter)))))
           (p/emit! emitter response {:end? true})))
       (catch Throwable error
-        ;; The 500 cannot fail this way, so this recursion ends.
-        (if (and (::invalid-response (ex-data error))
-                 (p/open? emitter) (not (p/committed? emitter)))
-          (send-ring-response! emitter internal-error-response)
-          (when-let [writer (ensure-writer! emitter)]
-            (response-queue/fail! writer error {:if-open? true})))
+        (let [interrupted? (instance? InterruptedException error)]
+          (try
+            ;; The 500 cannot fail this way, so this recursion ends.
+            (if (and (p/open? emitter) (not (p/committed? emitter))
+                     (not (identical? response internal-error-response))
+                     (or (::invalid-response (ex-data error)) interrupted?))
+              (send-ring-response! emitter internal-error-response)
+              (when-let [writer (ensure-writer! emitter)]
+                (response-queue/fail! writer error {:if-open? true})))
+            (finally
+              (when interrupted?
+                (.interrupt (Thread/currentThread))))))
         (trove/log! {:level :error :id ::response-failed :error error})))
     nil))

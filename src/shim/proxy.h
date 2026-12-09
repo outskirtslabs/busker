@@ -29,9 +29,9 @@ typedef struct {
   uint64_t max_buffer_size;
 } clj_proxy_timeouts_t;
 
-/* One header command of a route: the H2O_HEADERS_CMD_* value in `cmds[i]`,
- * the lowercase name in `names[i]`, and the value in `values[i]` (NULL for
- * H2O_HEADERS_CMD_UNSET). */
+/* Header command `i` of a route is the H2O_HEADERS_CMD_* value in
+ * `header_cmds[i]`, the lowercase name in `header_names[i]`, and the value in
+ * `header_values[i]` (NULL for H2O_HEADERS_CMD_UNSET). */
 typedef struct {
   clj_proxy_timeouts_t timeouts;
   const char *const *target_urls;
@@ -50,9 +50,44 @@ typedef struct {
 } clj_proxy_route_t;
 
 /* Returns whether H2O can use `url` as a target of a reverse proxy socket
- * pool: an http or https URL, with a Unix socket path that fits
- * sockaddr_un. */
+ * pool: an http or https URL of printable ASCII without a query or fragment,
+ * with a Unix socket path that fits sockaddr_un. */
 clj_proxy_url_status_t clj_proxy_target_url_check(const char *url);
+
+/* Returns whether clj_proxy_forward_plan accepts `url`: a URL that
+ * clj_proxy_target_url_check accepts, which can also have a query. */
+clj_proxy_url_status_t clj_proxy_forward_url_check(const char *url);
+
+/* A request that a Ring handler forwards to an external URL. Strings end with
+ * NUL. `method` NULL keeps the method of the request. Header command `i` is
+ * the H2O_HEADERS_CMD_* value in `header_cmds[i]`, the lowercase name in
+ * `header_names[i]` and the value in `header_values[i]`, which is NULL for
+ * H2O_HEADERS_CMD_UNSET. */
+typedef struct {
+  const char *url;
+  const char *method;
+  const int32_t *header_cmds;
+  const char *const *header_names;
+  const char *const *header_values;
+  uint32_t header_count;
+} clj_proxy_forward_t;
+
+/* The arguments of h2o_reprocess_request for a forward. */
+typedef struct {
+  h2o_iovec_t method;
+  const h2o_url_scheme_t *scheme;
+  h2o_iovec_t authority;
+  h2o_iovec_t path;
+  h2o_req_overrides_t *overrides;
+} clj_proxy_forward_plan_t;
+
+/* Fills `plan` for `forward`, with `method` when forward->method is NULL.
+ * Copies the URL, the method and the header commands into `pool`, because
+ * lib/core/proxy.c reads them until the request is disposed. Returns 0, or -1
+ * when clj_proxy_forward_url_check rejects the URL or a command is invalid. */
+int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
+                           const clj_proxy_forward_t *forward,
+                           clj_proxy_forward_plan_t *plan);
 
 /* Returns a new client SSL_CTX for upstream TLS, or NULL. With `verify_peer`
  * it verifies the peer certificate and name against the PEM bundle at

@@ -232,6 +232,36 @@ One application caller can keep the last receipt in an atom and skip writes whil
 
 A scheduled heartbeat can pass `":\n\n"` to this function. Do not queue missed heartbeats. Use `on-close!` to remove closed connections. See xref:configuration.adoc#_http1_streaming_timeouts[HTTP/1 streaming timeouts] for what heartbeats are for and how to choose their interval.
 
+== Forwarding requests
+
+A handler can return xref:api/ol-busker-proxy.adoc#forward[`ol.busker.proxy/forward`] in place of a response map to send the request to another HTTP server.
+libh2o's reverse proxy then sends the request and streams the request body and the response between the client and the upstream.
+The handler thread ends at once, and no body byte passes through the JVM.
+
+[source,clojure]
+----
+(require '[ol.busker.proxy :as proxy])
+
+(defn bff-handler [req]
+  (if-let [user (authenticate req)]
+    (proxy/forward {:url (str "http://127.0.0.1:9000/v2" (:uri req))
+                    :headers {:set {"x-user-id" (str (:id user))}
+                              :unset ["authorization"]}})
+    {:status 401 :body "Unauthorized"}))
+----
+
+The handler can choose the URL, the method and changes to the request headers.
+Absolute `http` and `https` URLs with printable ASCII paths, queries and non-Unix authorities work, and `http://[unix:/path/to.sock]/` connects to a Unix socket (including UTF-8 socket filenames).
+`:method` cannot switch between `HEAD` and a non-`HEAD` method.
+Busker does not limit the targets, so a handler that builds the URL from request data must check it.
+The handler must not read `:body` or emit output before it returns the forward.
+If it does, Busker logs an error and answers `500`.
+The returned value is opaque and not a map, so Ring response middleware cannot modify it.
+To change the request body or the response, read the body and make the upstream request in the handler.
+
+The upstream connections use the timeouts and TLS trust of the top-level `:proxy` map, see xref:configuration.adoc#_reverse_proxy_routes[Reverse proxy routes].
+The route's `:headers` change the forwarded response, and its `:on-log` gets the access log of the exchange.
+
 == Content length
 
 Busker uses an explicit `content-length` response header when present.

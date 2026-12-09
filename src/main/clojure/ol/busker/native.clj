@@ -909,11 +909,22 @@
 
 (def ^:private ^bytes http-bytes (bytes-of "http"))
 (def ^:private ^bytes https-bytes (bytes-of "https"))
+(def ^:private ^bytes head-method-bytes (bytes-of "HEAD"))
 
 (defn- region-equals?
   [^bytes bytes ^long start ^long length ^bytes expected]
   (and (= length (alength expected))
        (Arrays/equals bytes (int start) (int (+ start length)) expected 0 (int length))))
+
+(defn ^:no-doc head-method?
+  "Returns true when the wire method in `req-ctx` is exact uppercase \"HEAD\".
+  Falls back to `:request-method` for test contexts without copied wire bytes."
+  [req-ctx]
+  (if-let [^bytes bytes (:bytes req-ctx)]
+    (let [^longs ends (:ends req-ctx)
+          start (aget ends 0)]
+      (region-equals? bytes start (- (aget ends 1) start) head-method-bytes))
+    (= :head (:request-method req-ctx))))
 
 (defn- method-keyword-at
   "Returns the Ring `:request-method` keyword for the `length` method bytes at

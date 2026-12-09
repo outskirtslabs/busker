@@ -8,7 +8,11 @@
   HTTP/1.1.
 
   Busker does not offer a connection limit for a route, because H2O does not
-  enforce the capacity of a socket pool when it connects."
+  enforce the capacity of a socket pool when it connects.
+
+  It also validates and compiles the options of `ol.busker.proxy/forward`
+  into a [[Forward]], which the response of a Ring handler hands to stock
+  `lib/core/proxy.c`."
   (:require
    [clojure.java.io :as io]
    [clojure.string :as str]
@@ -28,13 +32,22 @@
 (def ^:private route-keys
   (into default-keys #{:targets :balancer :preserve-host? :tunnel? :request-headers}))
 
-(def ^:private header-command-keys
-  "The `:request-headers` commands, in the order H2O runs them."
-  [:unset :set :add :merge])
+(def ^:private header-rules
+  "The upstream request header edits of a `:proxy` route and of
+  `proxy/forward`. `:commands` lists the commands in the order H2O runs
+  them."
+  {:request-headers {:label ":request-headers"
+                     :commands [:unset :set :add :merge]
+                     :invalid ::request-headers-invalid
+                     :prohibited ::request-header-prohibited}
+   :forward {:label ":headers"
+             :commands [:unset :set :append]
+             :invalid ::forward-headers-invalid
+             :prohibited ::forward-header-prohibited}})
 
 (def ^:private prohibited-header-names
-  "Names that `h2o_headers_is_prohibited_name` rejects, and `host`, which
-  `:preserve-host?` controls."
+  "Names that `h2o_headers_is_prohibited_name` rejects, and `host`, which is
+  the authority of the target unless `:preserve-host?` keeps it."
   #{"connection" "content-length" "transfer-encoding" "date" "server" "host"})
 
 (def ^:private max-target-weight
@@ -47,13 +60,15 @@
    :error error
    :data data})
 
-(defn- header-name-valid?
+(defn- token?
+  "RFC 9110 section 5.6.2: a header name or a method is a token."
   [s]
   (and (string? s) (some? (re-matches #"[!#$%&'*+\-.^_`|~0-9A-Za-z]+" s))))
 
 (defn- header-value-valid?
+  "RFC 9110 section 5.5 allows HTAB but no other control character."
   [s]
-  (and (string? s) (not (re-find #"[\r\n\u0000]" s))))
+  (and (string? s) (not (re-find #"[\u0000-\u0008\u000a-\u001f\u007f]" s))))
 
 (defn- lower-case
   ^String [^String s]
@@ -89,33 +104,46 @@
                   ":targets must be a URL string or a non-empty vector of URL strings or {:url :weight} maps."
                   (assoc where :targets targets))]))
 
-(defn- request-header-errors
-  [where request-headers]
+(defn- header-errors
+  "Returns the errors of the header edits `headers` under `rule` of
+  [[header-rules]]. The errors name headers but not values, which can be
+  secrets."
+  [where {:keys [label commands invalid prohibited]} headers]
   (let [shape-errors
-        (if-not (and (map? request-headers)
-                     (every? (set header-command-keys) (keys request-headers)))
-          [(proxy-error ::request-headers-invalid
-                        ":request-headers must be a map with the keys :set, :unset, :add and :merge."
-                        (assoc where :request-headers request-headers))]
-          (for [[command headers] request-headers
+        (if-not (and (map? headers) (every? (set commands) (keys headers)))
+          [(proxy-error invalid
+                        (str label " must be a map with the keys " (str/join ", " commands) ".")
+                        (assoc where :commands (when (map? headers) (vec (keys headers)))))]
+          (for [[command edits] headers
                 :when (if (= :unset command)
-                        (not (and (sequential? headers) (every? header-name-valid? headers)))
-                        (not (and (map? headers)
-                                  (every? header-name-valid? (keys headers))
-                                  (every? header-value-valid? (vals headers)))))]
-            (proxy-error ::request-headers-invalid
+                        (not (and (sequential? edits) (every? token? edits)))
+                        (not (and (map? edits)
+                                  (every? token? (keys edits))
+                                  (every? header-value-valid? (vals edits)))))]
+            (proxy-error invalid
                          (if (= :unset command)
                            ":unset must be a vector of header names."
-                           (str command " must map header names to values without CR, LF or NUL."))
-                         (assoc where :command command :headers headers))))]
+                           (str command " must map header names to string values without control characters."))
+                         (assoc where :command command))))]
     (if (seq shape-errors)
       shape-errors
-      (for [[command headers] request-headers
-            header-name (if (= :unset command) headers (keys headers))
+      (for [[command edits] headers
+            header-name (if (= :unset command) edits (keys edits))
             :when (contains? prohibited-header-names (lower-case header-name))]
-        (proxy-error ::request-header-prohibited
-                     "Proxy :request-headers must not change connection, content-length, transfer-encoding, date, server or host."
+        (proxy-error prohibited
+                     (str "Proxy " label " must not change connection, content-length, transfer-encoding, date, server or host.")
                      (assoc where :command command :header header-name))))))
+
+(defn- compile-headers
+  "Returns the header edits `headers` under `rule` of [[header-rules]] as
+  `[command lowercase-name value]` in the order H2O runs them."
+  [{:keys [commands]} headers]
+  (vec (for [command commands
+             :let [edits (get headers command)]
+             [header-name value] (if (= :unset command)
+                                   (map vector edits (repeat nil))
+                                   (sort-by key edits))]
+         [command (lower-case header-name) value])))
 
 (defn- tls-errors
   [where default-verify? tls]
@@ -193,7 +221,7 @@
                       (str "Proxy " k " must be a boolean.")
                       (assoc where :key k :value (get options k))))
        (when (contains? options :request-headers)
-         (request-header-errors where (:request-headers options)))))))
+         (header-errors where (:request-headers header-rules) (:request-headers options)))))))
 
 (defn errors
   "Returns the validation errors of the top-level `:proxy` defaults of
@@ -241,15 +269,79 @@
           :balancer (:balancer options :round-robin)
           :preserve-host? (:preserve-host? options false)
           :tunnel? (:tunnel? options false)
-          :headers (vec (for [command header-command-keys
-                              :let [headers (get-in options [:request-headers command])]
-                              [header-name value] (if (= :unset command)
-                                                    (map vector headers (repeat nil))
-                                                    (sort-by key headers))]
-                          [command (lower-case header-name) value]))}))
+          :headers (compile-headers (:request-headers header-rules) (:request-headers options))}))
 
 (defn tls-policies
   "Returns the set of distinct trust policies of compiled `defaults` and
   compiled `routes`. Busker builds one client `SSL_CTX` for each."
   [defaults routes]
   (into #{(:tls defaults)} (map :tls) (remove nil? routes)))
+
+;;; proxy/forward
+
+(deftype Forward [^String url ^String method headers])
+
+(defn forward->map
+  "Returns `{:url :method :headers}` for a compiled [[Forward]]."
+  [^Forward forward]
+  {:url (.-url forward)
+   :method (.-method forward)
+   :headers (.-headers forward)})
+
+(def ^:private forward-keys
+  #{:url :method :headers})
+
+(defn- method-name
+  "Returns the request method of the `:method` option `method`, a keyword in
+  upper case or a string as it is, or nil when it is not a token."
+  [method]
+  (let [s (cond
+            (keyword? method) (.toUpperCase ^String (name method) Locale/ROOT)
+            (string? method) method)]
+    (when (token? s) s)))
+
+(defn- forward-url-status
+  [url]
+  (when (string? url)
+    ;; A C string ends at NUL, so H2O would see only the part before it.
+    (if (str/includes? url "\u0000")
+      :invalid
+      (native-proxy/forward-url-status url))))
+
+(defn- forward-errors
+  "Returns the errors of the `proxy/forward` options `opts`. The errors leave
+  out the URL and header values, which can hold secrets."
+  [opts]
+  (if-not (map? opts)
+    [(proxy-error ::forward-invalid "proxy/forward takes a map of :url, :method and :headers." {})]
+    (concat
+     (for [k (sort-by str (remove forward-keys (keys opts)))]
+       (proxy-error ::forward-option-unsupported
+                    (str "proxy/forward option " k " is not supported.")
+                    {:key k}))
+     (let [status (forward-url-status (:url opts))]
+       (when-not (= :ok status)
+         [(proxy-error ::forward-url-invalid
+                       "proxy/forward :url must be an absolute http or https URL that H2O parses, of printable ASCII and without a fragment."
+                       {:url-status status})]))
+     (when (and (some? (:method opts)) (nil? (method-name (:method opts))))
+       [(proxy-error ::forward-method-invalid
+                     "proxy/forward :method must be a keyword or a method name."
+                     {:method (:method opts)})])
+     (when (some? (:headers opts))
+       (header-errors {} (:forward header-rules) (:headers opts))))))
+
+(defn compile-forward
+  "Returns the [[Forward]] of the `ol.busker.proxy/forward` options `opts`:
+  the `:url`, the `:method` as a string or nil to keep the method of the
+  request, and the `:headers` edits as `[command lowercase-name value]` in
+  the order H2O runs them. Throws `ex-info` with the `:errors` of invalid
+  options."
+  [opts]
+  (let [errors (vec (forward-errors opts))]
+    (when (seq errors)
+      (throw (ex-info (str "Invalid proxy/forward options: " (str/join " " (map :msg errors)))
+                      {:errors errors})))
+    (->Forward (:url opts)
+               (some-> (:method opts) method-name)
+               (compile-headers (:forward header-rules) (:headers opts)))))

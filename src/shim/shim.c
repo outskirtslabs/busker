@@ -1109,18 +1109,23 @@ static void end_unread_body(clj_req_ctx_t *ctx) {
   }
 }
 
-/* Sends a 408 timeout response and closes the connection. Starting the 408
-   before calling proceed_req keeps req->_generator non-NULL so libh2o does not
-   replace the queued 408 with a 502 when an earlier 1xx write is still in
-   flight. */
-static void send_timeout_408(clj_req_ctx_t *ctx, const char *err_reason) {
+/* Lets go of the request, sends `status` with the text `reason` and closes the
+   connection. Starting the response before calling proceed_req keeps
+   req->_generator non-NULL so libh2o does not replace the queued response
+   with a 502 when an earlier 1xx write is still in flight. */
+static void send_error_and_close(clj_req_ctx_t *ctx, int status,
+                                 const char *reason, const char *err_reason) {
   h2o_req_t *req = ctx->req;
   cleanup_request(ctx);
   if (ctx->response_started) {
     if (req->proceed_req != NULL) {
-      req->http1_is_persistent = 0;
-      req->proceed_req(req, err_reason);
-      arm_write_io_timeout(ctx);
+      if (req->version < 0x200) {
+        req->http1_is_persistent = 0;
+        req->proceed_req(req, err_reason);
+        arm_write_io_timeout(ctx);
+      } else if (req->version < 0x300) {
+        req->proceed_req(req, h2o_httpclient_error_is_eos);
+      }
     }
     if (req->_generator != NULL)
       h2o_sendvec(req, NULL, 0, H2O_SEND_STATE_ERROR);
@@ -1129,13 +1134,12 @@ static void send_timeout_408(clj_req_ctx_t *ctx, const char *err_reason) {
   ctx->response_started = 1;
   ctx->body_state = CLJ_BODY_DISCARDED;
   req->http1_is_persistent = 0;
-  static const char body_text[] = "Request Timeout";
-  h2o_iovec_t body = h2o_iovec_init(body_text, sizeof(body_text) - 1);
+  h2o_iovec_t body = h2o_iovec_init(reason, strlen(reason));
   bool allows_body =
       !h2o_memis(req->input.method.base, req->input.method.len,
                  H2O_STRLIT("HEAD"));
-  req->res.status = 408;
-  req->res.reason = "Request Timeout";
+  req->res.status = status;
+  req->res.reason = reason;
   req->res.content_length = body.len;
   req->compress_hint = H2O_COMPRESS_HINT_DISABLE;
   h2o_add_header(&req->pool, &req->res.headers, H2O_TOKEN_CONTENT_TYPE, NULL,
@@ -1145,8 +1149,13 @@ static void send_timeout_408(clj_req_ctx_t *ctx, const char *err_reason) {
   ctx->generator.stop = NULL;
   h2o_start_response(req, &ctx->generator);
   if (req->proceed_req != NULL) {
-    req->proceed_req(req, err_reason);
-    arm_write_io_timeout(ctx);
+    if (req->version < 0x200) {
+      req->http1_is_persistent = 0;
+      req->proceed_req(req, err_reason);
+      arm_write_io_timeout(ctx);
+    } else if (req->version < 0x300) {
+      req->proceed_req(req, h2o_httpclient_error_is_eos);
+    }
   }
   h2o_send(req, allows_body ? &body : NULL, allows_body ? 1 : 0,
            H2O_SEND_STATE_FINAL);
@@ -1158,13 +1167,15 @@ static void send_timeout_408(clj_req_ctx_t *ctx, const char *err_reason) {
 static void on_decision_timeout(h2o_timer_t *timer) {
   clj_req_ctx_t *ctx =
       H2O_STRUCT_FROM_MEMBER(clj_req_ctx_t, decision_timer, timer);
-  send_timeout_408(ctx, "request decision timed out");
+  send_error_and_close(ctx, 408, "Request Timeout",
+                       "request decision timed out");
 }
 
 static void on_body_io_timeout(h2o_timer_t *timer) {
   clj_req_ctx_t *ctx =
       H2O_STRUCT_FROM_MEMBER(clj_req_ctx_t, decision_timer, timer);
-  send_timeout_408(ctx, "request body io timed out");
+  send_error_and_close(ctx, 408, "Request Timeout",
+                       "request body io timed out");
 }
 
 /* libh2o clears its connection I/O timer when an HTTP/1.1 1xx write completes
@@ -1388,6 +1399,34 @@ int clj_h2o_cancel_request(clj_req_ctx_t *ctx) {
     clj_h2o_sendvec(ctx, NULL, 0, H2O_SEND_STATE_ERROR);
   }
   return 1;
+}
+
+/* The JVM closed the response emitter before it sent the forward, so only the
+   shim can answer a request that cannot be forwarded. Busker never installed
+   write_req.cb on an unread upload, and cleanup_request does not change
+   write_req or proceed_req, so lib/core/proxy.c takes the upload over in
+   on_connect as when it is the first handler. Request cleanup runs before
+   h2o_reprocess_request, so pool disposal finds it done. */
+int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
+                          const clj_proxy_forward_t *forward) {
+  if (ctx == NULL || ctx->cleanup)
+    return CLJ_FORWARD_GONE;
+  h2o_req_t *req = ctx->req;
+  clj_proxy_forward_plan_t plan;
+  bool forwardable =
+      !ctx->response_started && req->_generator == NULL &&
+      ctx->fixed_slot == NULL && ctx->body_state == CLJ_BODY_UNREAD &&
+      !req->res_is_delegated &&
+      clj_proxy_forward_plan(&req->pool, req->method, forward, &plan) == 0;
+  if (!forwardable) {
+    send_error_and_close(ctx, 500, "Internal Server Error",
+                         "request forward failed");
+    return CLJ_FORWARD_REJECTED;
+  }
+  cleanup_request(ctx);
+  h2o_reprocess_request(req, plan.method, plan.scheme, plan.authority,
+                        plan.path, plan.overrides, 0);
+  return CLJ_FORWARD_OK;
 }
 
 static void clj_mt_wakeup_on_recv(h2o_multithread_receiver_t *receiver,

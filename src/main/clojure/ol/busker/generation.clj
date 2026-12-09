@@ -99,6 +99,10 @@
     (let [[module-id request-seq] args]
       (with-live-request module-id request-seq request/start-body-read!))
 
+    :h2o/proxy-forward
+    (let [[module-id request-seq forward] args]
+      (with-live-request module-id request-seq #(request/forward! % forward)))
+
     :h2o/output
     (let [[module-id request-seq st record] args
           worker (worker-context/get-current-worker)]

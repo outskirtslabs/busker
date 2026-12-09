@@ -1,6 +1,7 @@
 /* Check the header commands, filter order, request counters and log callback
    of a route path. */
 #include "route_path.c"
+#include "proxy.c"
 #include "shim.c"
 #include <pthread.h>
 

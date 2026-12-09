@@ -11,6 +11,8 @@
    [ol.busker.worker-context :as worker-context]
    [ol.busker.internal.protocols :as pi]
    [ol.busker.native :as h2o]
+   [ol.busker.native.proxy :as native-proxy]
+   [ol.busker.proxy-config :as proxy-config]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.response :as response]
    [taoensso.trove :as trove])
@@ -132,6 +134,16 @@
   [req]
   (when-not (zero? (h2o/start-body-read (:req-ctx-ptr req)))
     ((:fail! (:write-req req)) (IOException. "Request body discarded"))))
+
+(defn forward!
+  "Hands `req` to H2O's proxy for the compiled `forward` on its event-loop
+  worker. Request cleanup runs first and retires `req`. Logs an error when
+  the shim answers 500 instead."
+  [req forward]
+  (let [plan (if (map? forward) forward (proxy-config/forward->map forward))]
+    (when (= :rejected (native-proxy/forward! (:req-ctx-ptr req) plan))
+      (trove/log! {:level :error :id ::forward-rejected
+                   :msg "proxy/forward found a response or a body read on the worker, and answered 500"}))))
 
 (defn run-handler
   "Run the handler given the ring request map. Must return a ring response map."

@@ -1,6 +1,7 @@
 (ns ^:no-doc ol.busker.native.proxy
   "FFM calls that register static reverse proxy routes with stock
-  `lib/handler/proxy.c`.
+  `lib/handler/proxy.c`, and that hand a request to stock `lib/core/proxy.c`
+  for `ol.busker.proxy/forward`.
 
   Busker builds one client `SSL_CTX` for each upstream trust policy of a
   generation. Socket pools hold references to it via `h2o_socketpool_set_ssl_ctx`,
@@ -25,6 +26,8 @@
 (defcfn configure-global* "clj_proxy_configure_global" [:pointer :pointer :pointer] :void)
 (defcfn headers-size "clj_proxy_headers_size" [:uint32] :long)
 (defcfn register* "clj_proxy_register" [:pointer :pointer :pointer] :int)
+(defcfn forward-url-check* "clj_proxy_forward_url_check" [:string] :int)
+(defcfn forward* "clj_h2o_proxy_forward" [:pointer :pointer] :int)
 
 (def ^:private ffi-clj-proxy-timeouts-t
   [:struct [[:connect_timeout :long]
@@ -47,6 +50,14 @@
             [:preserve_host :uint32]
             [:tunnel :uint32]]])
 
+(def ^:private ffi-clj-proxy-forward-t
+  [:struct [[:url :pointer]
+            [:method :pointer]
+            [:header_cmds :pointer]
+            [:header_names :pointer]
+            [:header_values :pointer]
+            [:header_count :uint32]]])
+
 (def ^:private url-status
   {0 :ok
    1 :invalid
@@ -60,6 +71,7 @@
 (def ^:private header-cmd-code
   "The H2O_HEADERS_CMD_* values."
   {:add 1
+   :append 2
    :merge 3
    :set 4
    :unset 6})
@@ -69,6 +81,13 @@
   `:invalid`, `:scheme-unsupported` or `:unix-path-invalid`."
   [url]
   (url-status (target-url-check* url) :invalid))
+
+(defn forward-url-status
+  "Returns `:ok` when `ol.busker.proxy/forward` can send a request to `url`,
+  a target URL that can also have a query, else `:invalid`,
+  `:scheme-unsupported` or `:unix-path-invalid`."
+  [url]
+  (url-status (forward-url-check* url) :invalid))
 
 (defn- create-client-ssl-ctx
   [{:keys [verify? ca-file] :as tls}]
@@ -120,21 +139,26 @@
         (ffi/write ptr [:array type n] (vec values))
         ptr))))
 
+(defn- write-strings
+  "Writes `strings` as C strings and returns an array of their pointers, with
+  NULL for nil."
+  [arena strings]
+  (write-array arena :pointer (map #(if % (ffi/string->ptr arena %) ffi/null) strings)))
+
 (defn register!
   "Attaches a reverse proxy handler for the compiled proxy `route` to the
   `h2o_pathconf_t` at `pathconf-ptr`. An https target uses `ssl-ctx`. `arena`
   must stay open until the global configuration is disposed."
   [arena pathconf-ptr route ssl-ctx]
   (let [{:keys [targets balancer preserve-host? tunnel? headers]} route
-        strings #(write-array arena :pointer (map (fn [s] (if s (ffi/string->ptr arena s) ffi/null)) %))
         route-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-route-t))]
     (ffi/write route-ptr ffi-clj-proxy-route-t
                {:timeouts (timeouts (:timeouts route))
-                :target_urls (strings (map :url targets))
+                :target_urls (write-strings arena (map :url targets))
                 :target_weights (write-array arena :uint32 (map :weight targets))
                 :header_cmds (write-array arena :int (map (comp header-cmd-code first) headers))
-                :header_names (strings (map second headers))
-                :header_values (strings (map #(nth % 2) headers))
+                :header_names (write-strings arena (map second headers))
+                :header_values (write-strings arena (map #(nth % 2) headers))
                 :headers_storage (if (seq headers)
                                    (ffi/alloc arena (headers-size (count headers)))
                                    ffi/null)
@@ -146,3 +170,25 @@
     (when-not (zero? (register* pathconf-ptr route-ptr (or ssl-ctx ffi/null)))
       (throw (ex-info "Could not register a native proxy route"
                       {:route route})))))
+
+(def ^:private forward-status
+  {0 :ok
+   1 :gone
+   2 :rejected})
+
+(defn forward!
+  "Hands the request at `req-ctx-ptr` to `lib/core/proxy.c` for the compiled
+  `forward` of [[ol.busker.proxy-config/compile-forward]]. Call it on the
+  worker thread of the request. Returns `:ok`, `:gone` when request cleanup
+  already ran, or `:rejected` when the shim answered 500 instead."
+  [req-ctx-ptr {:keys [url method headers]}]
+  (with-open [arena (ffi/confined-arena)]
+    (let [forward-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-forward-t))]
+      (ffi/write forward-ptr ffi-clj-proxy-forward-t
+                 {:url (ffi/string->ptr arena url)
+                  :method (if method (ffi/string->ptr arena method) ffi/null)
+                  :header_cmds (write-array arena :int (map (comp header-cmd-code first) headers))
+                  :header_names (write-strings arena (map second headers))
+                  :header_values (write-strings arena (map #(nth % 2) headers))
+                  :header_count (count headers)})
+      (forward-status (forward* req-ctx-ptr forward-ptr) :rejected))))

@@ -24,4 +24,6 @@
     "emit!" "emit-BANG-",
     "flush!" "flush-BANG-",
     "on-close!" "on-close-BANG-",
-    "open?" "open-QMARK-"}}}}
+    "open?" "open-QMARK-"}},
+  "ol.busker.proxy"
+  {:page "api/ol-busker-proxy.adoc", :vars {"forward" "forward"}}}}

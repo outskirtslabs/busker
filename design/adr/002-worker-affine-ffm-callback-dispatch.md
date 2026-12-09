@@ -18,7 +18,7 @@ The shim stores both values in `clj_req_ctx_t` and passes them by value through 
 
 Request admission constructs request and emitter state, registers the entry, installs the identity and stable request-body callback, then permits native body delivery. Admission failure retires any registered entry before returning. Streaming response state is initialized only when needed.
 
-H2O request-pool cleanup retires a dispatch entry. Response stop/reset closes response admission and settles receipts but does not retire the request or release a potentially live native send. Cleanup clears native target callback pointers before JVM retirement. Exact-identity removal happens once; the removed entry closes request input and cleans up response state. Input cleanup failure cannot suppress output cleanup or close callbacks. Later callbacks miss the entry and return.
+H2O request-pool cleanup retires a dispatch entry. An external `proxy/forward` also retires the JVM dispatch entry before H2O disposes the native request so `h2o_reprocess_request` takes over the exchange with no active JVM callback state. Response stop/reset closes response admission and settles receipts but does not retire the request or release a potentially live native send. Cleanup clears native target callback pointers before JVM retirement. Exact-identity removal happens once. The removed entry closes request input and cleans up response state. Input cleanup failure cannot suppress output cleanup or close callbacks. Later callbacks miss the entry and return.
 
 Queued native request operations carry the dispatch identity and revalidate it on the event-loop worker immediately before native access. A check before enqueue is insufficient because cleanup can precede mailbox delivery.
 

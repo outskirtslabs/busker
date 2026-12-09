@@ -1,4 +1,5 @@
 /* Exercise the private callbacks without adding test-only shim exports. */
+#include "proxy.c"
 #include "shim.c"
 #include <dirent.h>
 #include <netinet/ip.h>

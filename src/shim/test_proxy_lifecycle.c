@@ -4,8 +4,8 @@
    h2o_config_dispose pair, so the check compares with cycles without a proxy.
    Also check that clj_proxy_context_dispose frees DNS replies of cancelled
    lookups, and that worker contexts that share socket pools dispose one at a
-   time after every worker drained. Argument: a PEM certificate file to
-   trust. */
+   time after every worker drained, and check the URL checks and the plan of
+   a forward to an external URL. Argument: a PEM certificate file to trust. */
 #include "proxy.c"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -184,6 +184,132 @@ static void check_target_urls(void) {
   CHECK(clj_proxy_target_url_check(long_unix) ==
         CLJ_PROXY_URL_UNIX_PATH_INVALID);
   CHECK(clj_proxy_target_url_check(NULL) == CLJ_PROXY_URL_INVALID);
+  CHECK(clj_proxy_target_url_check("http://127.0.0.1:8080/\xc3\xa9") ==
+        CLJ_PROXY_URL_INVALID);
+
+  CHECK(clj_proxy_forward_url_check("http://127.0.0.1:8080/api?a=1") ==
+        CLJ_PROXY_URL_OK);
+  CHECK(clj_proxy_forward_url_check("https://example.com?a=1") ==
+        CLJ_PROXY_URL_OK);
+  CHECK(clj_proxy_forward_url_check("http://[unix:/run/app.sock]/x?y") ==
+        CLJ_PROXY_URL_OK);
+  CHECK(clj_proxy_forward_url_check("http://127.0.0.1:8080/api#frag") ==
+        CLJ_PROXY_URL_INVALID);
+  CHECK(clj_proxy_forward_url_check("http://127.0.0.1:8080/a\r\nb") ==
+        CLJ_PROXY_URL_INVALID);
+  CHECK(clj_proxy_forward_url_check("/relative") == CLJ_PROXY_URL_INVALID);
+  CHECK(clj_proxy_forward_url_check("http:///no-host") ==
+        CLJ_PROXY_URL_INVALID);
+  CHECK(clj_proxy_forward_url_check("masque://example.com/") ==
+        CLJ_PROXY_URL_SCHEME_UNSUPPORTED);
+  CHECK(clj_proxy_forward_url_check(long_unix) ==
+        CLJ_PROXY_URL_UNIX_PATH_INVALID);
+}
+
+static int header_is(const h2o_headers_t *headers, const char *name,
+                     const char *value) {
+  ssize_t i = h2o_find_header_by_str(headers, name, strlen(name), -1);
+  return i != -1 && h2o_memis(headers->entries[i].value.base,
+                              headers->entries[i].value.len, value,
+                              strlen(value));
+}
+
+static void check_forward_plan(void) {
+  h2o_mem_pool_t pool;
+  h2o_mem_init_pool(&pool);
+  h2o_iovec_t get = h2o_iovec_init(H2O_STRLIT("GET"));
+  char url[] = "http://127.0.0.1:8080/v2/items?a=1";
+  char method[] = "PUT";
+  char user_name[] = "x-user";
+  char user_value[] = "7";
+  int32_t cmds[] = {H2O_HEADERS_CMD_UNSET, H2O_HEADERS_CMD_SET,
+                    H2O_HEADERS_CMD_APPEND};
+  const char *names[] = {"user-agent", user_name, "x-trace"};
+  const char *values[] = {NULL, user_value, "b"};
+  clj_proxy_forward_t forward = {.url = url,
+                                 .method = method,
+                                 .header_cmds = cmds,
+                                 .header_names = names,
+                                 .header_values = values,
+                                 .header_count = 3};
+  clj_proxy_forward_plan_t plan;
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == 0);
+  /* The plan keeps copies, as lib/core/proxy.c reads them after the JVM
+     arguments are freed */
+  memset(url, 'x', sizeof(url) - 1);
+  method[0] = 'X';
+  user_name[0] = 'y';
+  user_value[0] = '9';
+  CHECK(h2o_memis(plan.method.base, plan.method.len, H2O_STRLIT("PUT")));
+  CHECK(plan.scheme == &H2O_URL_SCHEME_HTTP);
+  CHECK(h2o_memis(plan.authority.base, plan.authority.len,
+                  H2O_STRLIT("127.0.0.1:8080")));
+  CHECK(h2o_memis(plan.path.base, plan.path.len, H2O_STRLIT("/v2/items?a=1")));
+
+  h2o_req_overrides_t *o = plan.overrides;
+  CHECK(o->client_ctx == NULL && o->connpool == NULL && o->upstream == NULL);
+  CHECK(o->location_rewrite.match == NULL);
+  CHECK(h2o_memis(o->location_rewrite.path_prefix.base,
+                  o->location_rewrite.path_prefix.len, H2O_STRLIT("/")));
+  CHECK(o->proxy_expect_mode == H2O_PROXY_EXPECT_FORWARD);
+  CHECK(o->proxy_client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_DROP);
+  CHECK(!o->use_proxy_protocol && !o->proxy_preserve_host &&
+        !o->forward_close_connection);
+
+  h2o_headers_t headers = {NULL};
+  h2o_add_header(&pool, &headers, H2O_TOKEN_USER_AGENT, NULL,
+                 H2O_STRLIT("curl"));
+  h2o_add_header_by_str(&pool, &headers, H2O_STRLIT("x-trace"), 0, NULL,
+                        H2O_STRLIT("a"));
+  size_t n = 0;
+  for (h2o_headers_command_t *cmd = o->headers_cmds;
+       cmd->cmd != H2O_HEADERS_CMD_NULL; ++cmd, ++n)
+    h2o_rewrite_headers(&pool, &headers, cmd);
+  CHECK(n == 3);
+  CHECK(h2o_find_header(&headers, H2O_TOKEN_USER_AGENT, -1) == -1);
+  CHECK(header_is(&headers, "x-user", "7"));
+  CHECK(header_is(&headers, "x-trace", "a, b"));
+
+  forward = (clj_proxy_forward_t){.url = "http://[unix:/run/app.sock]/x"};
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == 0);
+  CHECK(plan.method.base == get.base);
+  CHECK(h2o_memis(plan.authority.base, plan.authority.len,
+                  H2O_STRLIT("[unix:/run/app.sock]")));
+  CHECK(h2o_memis(plan.path.base, plan.path.len, H2O_STRLIT("/x")));
+  CHECK(plan.overrides->headers_cmds == NULL);
+
+  forward = (clj_proxy_forward_t){.url = "http://[unix:/run/caf\xc3\xa9.sock]/x"};
+  CHECK(clj_proxy_target_url_check(forward.url) == CLJ_PROXY_URL_OK);
+  CHECK(clj_proxy_forward_url_check(forward.url) == CLJ_PROXY_URL_OK);
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == 0);
+  CHECK(clj_proxy_forward_url_check("http://127.0.0.1/caf\xc3\xa9") ==
+        CLJ_PROXY_URL_INVALID);
+
+  h2o_iovec_t head = h2o_iovec_init(H2O_STRLIT("HEAD"));
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = "HEAD"};
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  CHECK(clj_proxy_forward_plan(&pool, head, &forward, &plan) == 0);
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = "GET"};
+  CHECK(clj_proxy_forward_plan(&pool, head, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/"};
+  CHECK(clj_proxy_forward_plan(&pool, head, &forward, &plan) == 0);
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = "GE T"};
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/#f"};
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/", .method = ""};
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  int32_t set[] = {H2O_HEADERS_CMD_SET};
+  const char *set_names[] = {"x-a"};
+  const char *no_values[] = {NULL};
+  forward = (clj_proxy_forward_t){.url = "http://127.0.0.1/",
+                                  .header_cmds = set,
+                                  .header_names = set_names,
+                                  .header_values = no_values,
+                                  .header_count = 1};
+  CHECK(clj_proxy_forward_plan(&pool, get, &forward, &plan) == -1);
+  h2o_mem_clear_pool(&pool);
 }
 
 
@@ -437,6 +563,7 @@ int main(int argc, char **argv) {
   CHECK(marker_index >= 0);
 
   check_target_urls();
+  check_forward_plan();
   check_rejected_routes();
   CHECK(clj_proxy_client_ssl_ctx_create(1, "/nonexistent/ca.pem") == NULL);
   ERR_clear_error();

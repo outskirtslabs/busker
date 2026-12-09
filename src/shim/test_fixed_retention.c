@@ -1,4 +1,5 @@
 /* Exercise slot lifetime with a real H2O final-send callback. */
+#include "proxy.c"
 #include "shim.c"
 
 #define CHECK(condition)                                                       \

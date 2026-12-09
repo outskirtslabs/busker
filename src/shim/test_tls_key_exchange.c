@@ -4,6 +4,7 @@
    resumes without early data when the QUIC settings change, and that every
    resumption has a new key exchange.
    Arguments: certificate and private key PEM files. */
+#include "proxy.c"
 #include "shim.c"
 
 #define CHECK(condition)                                                       \

@@ -1,5 +1,6 @@
 /* Exercise the private token callbacks without adding test-only shim exports.
    Arguments: certificate and private key PEM files for the accept tests. */
+#include "proxy.c"
 #include "shim.c"
 #include <openssl/aead.h>
 #include <openssl/hkdf.h>

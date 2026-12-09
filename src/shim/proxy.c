@@ -14,38 +14,70 @@ _Static_assert(offsetof(clj_proxy_route_t, target_count) == 88,
                "FFM proxy route count offset");
 _Static_assert(offsetof(clj_proxy_route_t, tunnel) == 104,
                "FFM proxy route tunnel offset");
+_Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 16,
+               "FFM proxy forward header offset");
+_Static_assert(offsetof(clj_proxy_forward_t, header_count) == 40,
+               "FFM proxy forward count offset");
+_Static_assert(sizeof(clj_proxy_forward_t) == 48, "FFM proxy forward size");
 
 typedef struct {
   h2o_headers_command_arg_t arg;
   h2o_iovec_t name;
 } clj_proxy_header_arg_t;
 
-clj_proxy_url_status_t clj_proxy_target_url_check(const char *url) {
+/* lib/core/proxy.c writes parsed->path onto the HTTP/1.1 request line as it is,
+ * so path and query bytes must be printable ASCII. Non-Unix authorities go
+ * into the Host header and must also be printable ASCII, while Unix socket
+ * authorities allow UTF-8 socket filenames copied by h2o_url_host_to_sun. */
+static clj_proxy_url_status_t parse_url(h2o_mem_pool_t *pool, const char *url,
+                                        int allow_query, h2o_url_t *parsed) {
   if (url == NULL || url[0] == '\0')
     return CLJ_PROXY_URL_INVALID;
   for (const unsigned char *p = (const unsigned char *)url; *p != '\0'; ++p) {
-    if (*p <= 0x20 || *p == 0x7f || *p == '?' || *p == '#')
+    if (*p <= 0x20 || *p == 0x7f || *p == '#' || (*p == '?' && !allow_query))
       return CLJ_PROXY_URL_INVALID;
   }
+  if (h2o_url_parse(pool, url, SIZE_MAX, parsed) != 0)
+    return CLJ_PROXY_URL_INVALID;
+  if (parsed->scheme != &H2O_URL_SCHEME_HTTP &&
+      parsed->scheme != &H2O_URL_SCHEME_HTTPS)
+    return CLJ_PROXY_URL_SCHEME_UNSUPPORTED;
+  for (size_t i = 0; i < parsed->path.len; ++i) {
+    unsigned char c = (unsigned char)parsed->path.base[i];
+    if (c <= 0x20 || c >= 0x7f)
+      return CLJ_PROXY_URL_INVALID;
+  }
+  /* h2o_socketpool_create_target asserts that a Unix socket host converts to
+     a sockaddr_un */
+  struct sockaddr_un sa;
+  const char *err = h2o_url_host_to_sun(parsed->host, &sa);
+  if (err != NULL && err != h2o_url_host_to_sun_err_is_not_unix_socket)
+    return CLJ_PROXY_URL_UNIX_PATH_INVALID;
+  if (err == h2o_url_host_to_sun_err_is_not_unix_socket) {
+    for (size_t i = 0; i < parsed->authority.len; ++i) {
+      unsigned char c = (unsigned char)parsed->authority.base[i];
+      if (c <= 0x20 || c >= 0x7f)
+        return CLJ_PROXY_URL_INVALID;
+    }
+  }
+  return CLJ_PROXY_URL_OK;
+}
+
+static clj_proxy_url_status_t check_url(const char *url, int allow_query) {
   h2o_mem_pool_t pool;
   h2o_mem_init_pool(&pool);
   h2o_url_t parsed;
-  clj_proxy_url_status_t status = CLJ_PROXY_URL_OK;
-  if (h2o_url_parse(&pool, url, SIZE_MAX, &parsed) != 0) {
-    status = CLJ_PROXY_URL_INVALID;
-  } else if (parsed.scheme != &H2O_URL_SCHEME_HTTP &&
-             parsed.scheme != &H2O_URL_SCHEME_HTTPS) {
-    status = CLJ_PROXY_URL_SCHEME_UNSUPPORTED;
-  } else {
-    /* h2o_socketpool_create_target asserts that a Unix socket host
-       converts to a sockaddr_un */
-    struct sockaddr_un sa;
-    const char *err = h2o_url_host_to_sun(parsed.host, &sa);
-    if (err != NULL && err != h2o_url_host_to_sun_err_is_not_unix_socket)
-      status = CLJ_PROXY_URL_UNIX_PATH_INVALID;
-  }
+  clj_proxy_url_status_t status = parse_url(&pool, url, allow_query, &parsed);
   h2o_mem_clear_pool(&pool);
   return status;
+}
+
+clj_proxy_url_status_t clj_proxy_target_url_check(const char *url) {
+  return check_url(url, 0);
+}
+
+clj_proxy_url_status_t clj_proxy_forward_url_check(const char *url) {
+  return check_url(url, 1);
 }
 
 SSL_CTX *clj_proxy_client_ssl_ctx_create(int verify_peer, const char *ca_file) {
@@ -111,30 +143,47 @@ size_t clj_proxy_headers_size(uint32_t header_count) {
          (size_t)header_count * sizeof(clj_proxy_header_arg_t);
 }
 
-/* Fills the headers storage of `route` with its commands, terminated by
- * H2O_HEADERS_CMD_NULL. H2O compares a token name by its address, so a
- * name that is a token uses the token's buffer. */
-static h2o_headers_command_t *
-init_headers(const clj_proxy_route_t *route) {
-  uint32_t n = route->header_count;
-  h2o_headers_command_t *cmds = (h2o_headers_command_t *)route->headers_storage;
+/* Fills `storage`, of clj_proxy_headers_size(n) bytes, with `n` commands
+ * terminated by H2O_HEADERS_CMD_NULL. The commands point to the names and
+ * values. H2O compares a token name by its address, so a name that is a token
+ * uses the token's buffer. */
+static h2o_headers_command_t *init_headers(uint8_t *storage, uint32_t n,
+                                           const int32_t *header_cmds,
+                                           const char *const *names,
+                                           const char *const *values) {
+  h2o_headers_command_t *cmds = (h2o_headers_command_t *)storage;
   clj_proxy_header_arg_t *args = (clj_proxy_header_arg_t *)(cmds + n + 1);
   for (uint32_t i = 0; i < n; ++i) {
-    const char *name = route->header_names[i];
-    const char *value = route->header_values[i];
+    const char *name = names[i];
+    const char *value = values[i];
     const h2o_token_t *token = h2o_lookup_token(name, strlen(name));
     args[i].name = h2o_iovec_init(name, strlen(name));
     args[i].arg.name =
         token != NULL ? (h2o_iovec_t *)&token->buf : &args[i].name;
     args[i].arg.value = value != NULL ? h2o_iovec_init(value, strlen(value))
                                       : h2o_iovec_init(NULL, 0);
-    cmds[i] = (h2o_headers_command_t){.cmd = route->header_cmds[i],
+    cmds[i] = (h2o_headers_command_t){.cmd = header_cmds[i],
                                       .args = &args[i].arg,
                                       .num_args = 1,
                                       .when = H2O_HEADERS_CMD_WHEN_ALL};
   }
   cmds[n] = (h2o_headers_command_t){.cmd = H2O_HEADERS_CMD_NULL};
   return cmds;
+}
+
+static int headers_valid(uint32_t n, const int32_t *cmds,
+                         const char *const *names, const char *const *values) {
+  if (n == 0)
+    return 1;
+  if (cmds == NULL || names == NULL || values == NULL)
+    return 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (names[i] == NULL || names[i][0] == '\0' ||
+        cmds[i] <= H2O_HEADERS_CMD_NULL || cmds[i] > H2O_HEADERS_CMD_UNSET ||
+        (cmds[i] != H2O_HEADERS_CMD_UNSET && values[i] == NULL))
+      return 0;
+  }
+  return 1;
 }
 
 static int has_tls_target(const clj_proxy_route_t *route) {
@@ -158,19 +207,10 @@ static int route_valid(const clj_proxy_route_t *route, SSL_CTX *ssl_ctx) {
   }
   if (ssl_ctx == NULL && has_tls_target(route))
     return 0;
-  if (route->header_count == 0)
-    return 1;
-  if (route->headers_storage == NULL || route->header_cmds == NULL ||
-      route->header_names == NULL || route->header_values == NULL)
+  if (route->header_count != 0 && route->headers_storage == NULL)
     return 0;
-  for (uint32_t i = 0; i < route->header_count; ++i) {
-    int32_t cmd = route->header_cmds[i];
-    if (route->header_names[i] == NULL || cmd <= H2O_HEADERS_CMD_NULL ||
-        cmd > H2O_HEADERS_CMD_UNSET ||
-        (cmd != H2O_HEADERS_CMD_UNSET && route->header_values[i] == NULL))
-      return 0;
-  }
-  return 1;
+  return headers_valid(route->header_count, route->header_cmds,
+                       route->header_names, route->header_values);
 }
 
 /* Returns the target of `url`, which clj_proxy_target_url_check accepts. */
@@ -221,15 +261,127 @@ int clj_proxy_register(h2o_pathconf_t *pathconf,
            .connection_attempt_delay =
                H2O_DEFAULT_HAPPY_EYEBALLS_CONNECTION_ATTEMPT_DELAY},
       .expect_mode = H2O_PROXY_EXPECT_OFF,
+      .client_cert_headers = H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
       .preserve_host = route->preserve_host != 0,
       .tunnel_enabled = route->tunnel != 0,
-      .headers_cmds =
-          route->header_count > 0 ? init_headers(route) : NULL,
+      .headers_cmds = route->header_count > 0
+                          ? init_headers(route->headers_storage,
+                                         route->header_count,
+                                         route->header_cmds,
+                                         route->header_names,
+                                         route->header_values)
+                          : NULL,
       .http2 = {.max_concurrent_streams =
                     H2O_DEFAULT_PROXY_HTTP2_MAX_CONCURRENT_STREAMS},
       .protocol_ratio = {.http2 = 0, .http3 = 0},
   };
   h2o_proxy_register_reverse_proxy(pathconf, &config, sockpool);
+  return 0;
+}
+
+static h2o_headers_command_t *
+copy_forward_headers(h2o_mem_pool_t *pool, const clj_proxy_forward_t *forward) {
+  uint32_t n = forward->header_count;
+  const char **names = h2o_mem_alloc_pool(pool, const char *, n);
+  const char **values = h2o_mem_alloc_pool(pool, const char *, n);
+  for (uint32_t i = 0; i < n; ++i) {
+    names[i] = h2o_strdup(pool, forward->header_names[i], SIZE_MAX).base;
+    values[i] =
+        forward->header_values[i] != NULL
+            ? h2o_strdup(pool, forward->header_values[i], SIZE_MAX).base
+            : NULL;
+  }
+  uint8_t *storage = h2o_mem_alloc_pool_aligned(
+      pool, H2O_ALIGNOF(h2o_headers_command_t), clj_proxy_headers_size(n));
+  return init_headers(storage, n, forward->header_cmds, names, values);
+}
+
+static int token_char(unsigned char c) {
+  if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+      (c >= 'a' && c <= 'z'))
+    return 1;
+  switch (c) {
+  case '!':
+  case '#':
+  case '$':
+  case '%':
+  case '&':
+  case '\'':
+  case '*':
+  case '+':
+  case '-':
+  case '.':
+  case '^':
+  case '_':
+  case '`':
+  case '|':
+  case '~':
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int method_valid(const char *method) {
+  if (method == NULL || method[0] == '\0')
+    return 0;
+  for (const unsigned char *p = (const unsigned char *)method; *p != '\0'; ++p)
+    if (!token_char(*p))
+      return 0;
+  return 1;
+}
+
+int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
+                           const clj_proxy_forward_t *forward,
+                           clj_proxy_forward_plan_t *plan) {
+  if (pool == NULL || forward == NULL || plan == NULL ||
+      forward->url == NULL ||
+      (forward->method != NULL && !method_valid(forward->method)) ||
+      !headers_valid(forward->header_count, forward->header_cmds,
+                     forward->header_names, forward->header_values))
+    return -1;
+  if (forward->method != NULL) {
+    int downstream_head = h2o_memis(method.base, method.len, H2O_STRLIT("HEAD"));
+    int upstream_head =
+        h2o_memis(forward->method, strlen(forward->method), H2O_STRLIT("HEAD"));
+    if (downstream_head != upstream_head)
+      return -1;
+  }
+  /* The parsed authority and path point into this copy */
+  h2o_iovec_t url = h2o_strdup(pool, forward->url, SIZE_MAX);
+  h2o_url_t parsed;
+  if (parse_url(pool, url.base, 1, &parsed) != CLJ_PROXY_URL_OK)
+    return -1;
+  h2o_req_overrides_t *overrides =
+      h2o_mem_alloc_pool(pool, h2o_req_overrides_t, 1);
+  /* NULL client_ctx and connpool select the worker's proxy client context and
+     global_socketpool. lib/core/proxy.c sets location_rewrite.match to the
+     origin, whose path is "/", so the prefix "/" keeps the slash between the
+     authority and the path of a rewritten absolute Location. */
+  *overrides = (h2o_req_overrides_t){
+      .client_ctx = NULL,
+      .connpool = NULL,
+      .upstream = NULL,
+      .location_rewrite = {.match = NULL,
+                           .path_prefix = h2o_iovec_init(H2O_STRLIT("/"))},
+      .proxy_expect_mode = H2O_PROXY_EXPECT_FORWARD,
+      .proxy_client_cert_headers = H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
+      .use_proxy_protocol = 0,
+      .proxy_preserve_host = 0,
+      .forward_close_connection = 0,
+      .headers_cmds = forward->header_count != 0
+                          ? copy_forward_headers(pool, forward)
+                          : NULL,
+  };
+  *plan = (clj_proxy_forward_plan_t){
+      .method = forward->method != NULL
+                    ? h2o_strdup(pool, forward->method, SIZE_MAX)
+                    : method,
+      .scheme = parsed.scheme,
+      .authority = parsed.authority,
+      .path = parsed.path,
+      .overrides = overrides,
+  };
   return 0;
 }
 
