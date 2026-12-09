@@ -39,15 +39,36 @@ typedef void (*clj_client_body_cb)(uint64_t client_id, const char *bytes,
  * rejected head, or the deadline. */
 typedef void (*clj_client_error_cb)(uint64_t client_id, const char *error);
 
+typedef enum {
+  CLJ_CLIENT_UPLOAD_READY = 0,
+  CLJ_CLIENT_UPLOAD_ENDED = 1
+} clj_client_upload_state_t;
+
+/* News of a streamed request body: the upstream took the last write, so one
+ * clj_client_write may follow (CLJ_CLIENT_UPLOAD_READY), or the upload failed
+ * after the response ended and takes no more writes (CLJ_CLIENT_UPLOAD_ENDED).
+ * Other failures end the call through the other callbacks. */
+typedef void (*clj_client_proceed_cb)(uint64_t client_id, int32_t state);
+
 typedef struct {
   clj_client_head_cb on_head;
   clj_client_body_cb on_body;
   clj_client_error_cb on_error;
+  clj_client_proceed_cb on_proceed;
 } clj_client_callbacks_t;
 
-/* The request of one call. The function copies every string. With
- * `has_body`, the request carries the `body_len` bytes of `body` and a
- * Content-Length. `timeout_ms` of 0 sets no deadline. */
+typedef enum {
+  CLJ_CLIENT_REQ_BODY_NONE = 0,
+  CLJ_CLIENT_REQ_BODY_BYTES = 1,
+  CLJ_CLIENT_REQ_BODY_STREAM = 2
+} clj_client_req_body_t;
+
+/* The request of one call. The function copies every string.
+ *
+ * `body_kind` CLJ_CLIENT_REQ_BODY_BYTES sends the `body_len` bytes of `body`
+ * with a Content-Length. CLJ_CLIENT_REQ_BODY_STREAM sends the body with
+ * clj_client_write: with a Content-Length of `stream_length`, or chunked when
+ * `stream_length` is UINT64_MAX. `timeout_ms` of 0 sets no deadline. */
 typedef struct {
   uint64_t id;
   uint64_t timeout_ms;
@@ -59,7 +80,8 @@ typedef struct {
   size_t headers_len;
   const char *body;
   size_t body_len;
-  int32_t has_body;
+  uint64_t stream_length;
+  int32_t body_kind;
 } clj_client_params_t;
 
 typedef enum {
@@ -68,7 +90,9 @@ typedef enum {
   CLJ_CLIENT_SCHEME_UNSUPPORTED = 2,
   CLJ_CLIENT_UNIX_PATH_INVALID = 3,
   CLJ_CLIENT_REQUEST_ENDED = 4,
-  CLJ_CLIENT_ARGUMENT_INVALID = 5
+  CLJ_CLIENT_ARGUMENT_INVALID = 5,
+  CLJ_CLIENT_UPLOAD_REFUSED = 6,
+  CLJ_CLIENT_WRITE_FAILED = 7
 } clj_client_status_t;
 
 /* Starts the call of `params` on the event loop of the request of `parent`,
@@ -86,6 +110,19 @@ clj_client_req_t *clj_client_start(clj_req_ctx_t *parent,
  * body bytes or the end are ready, else when they arrive. Call it once per
  * answer, after the response head. */
 void clj_client_read(clj_client_req_t *c);
+
+/* Writes `len` bytes of the streamed request body of `c`, and ends the body
+ * when `is_end` is set. Call it once per CLJ_CLIENT_UPLOAD_READY. `len` is 0
+ * only to end the body. The function copies the bytes, and the loop's next
+ * turn gives them to H2O. Returns CLJ_CLIENT_OK, CLJ_CLIENT_UPLOAD_REFUSED
+ * when the upload has no write credit or the native client is gone,
+ * CLJ_CLIENT_ARGUMENT_INVALID when the write breaks the framing of the body,
+ * or CLJ_CLIENT_WRITE_FAILED when the copy failed. After any status but
+ * CLJ_CLIENT_OK, the upload takes no more writes and the caller releases the
+ * call. When H2O refuses the bytes later, the call fails through `on_error`
+ * or `on_body`. */
+int32_t clj_client_write(clj_client_req_t *c, const char *bytes, size_t len,
+                         int32_t is_end);
 
 /* Cancels the native call if it runs and frees `c`. Never call it from a
  * callback of this file. */

@@ -45,6 +45,40 @@ Close the body of a response that the handler does not read to its end.
 That cancels the call, closes its upstream connection, and frees one of the calls that a request can hold.
 Reading the body to EOF lets an idle HTTP/1.1 connection return to the pool.
 
+== Stream a request body
+
+Pass a `java.io.InputStream` as `:body` to stream it to the upstream.
+A virtual thread of the call reads it in chunks of at most 64 KiB and sends the next chunk only when the upstream took the last one, so a large upload holds little memory and a blocking read never blocks the event loop.
+A `content-length` in `:headers` declares the length of the body, and the call fails with `java.io.IOException` when the stream is shorter or longer.
+Without one, the body goes chunked.
+
+[source,clojure]
+----
+(defn handler [req]
+  (client/request req {:url "http://127.0.0.1:9000/upload"
+                       :method :put
+                       :headers {"content-length" (str (.length file))}
+                       :body (java.io.FileInputStream. file)}))
+----
+
+To forward the body of the handler's request, pass `(:body req)`.
+Busker's Ring request has no `content-length` header, so the body goes chunked unless the handler adds one.
+
+[source,clojure]
+----
+(defn handler [req]
+  (client/request req {:url (str "http://127.0.0.1:9000" (:uri req))
+                       :method (:request-method req)
+                       :headers (:headers req)
+                       :body (:body req)}))
+----
+
+The response can arrive before the upload ends, for example a `413` or a `401`.
+The upload goes on while the handler reads the response.
+Reading the response body to EOF, closing it, a failure or the deadline stops the upload.
+Busker closes the stream when the upload ends, fails or stops.
+A stream can be read once, so a retry needs a new stream.
+
 == Try another upstream
 
 A failed connection, a timeout or a broken response throws `java.io.IOException`.
@@ -84,7 +118,7 @@ Start a virtual thread for each call and wait for all of them.
 == Limits
 
 * A request holds at most 32 calls at once, and an event loop 512. A call counts until its body ends, fails or closes, or its request ends. A call over a limit throws `clojure.lang.ExceptionInfo` with `:ol.busker.client/error :too-many-calls`.
-* `:timeout-ms` limits the wait for the connection and the head together, and then each pause of the body, also when the handler does not read. It defaults to the `:io-timeout-ms` of the top-level `:proxy` map.
+* `:timeout-ms` limits the wait for the connection and the head together, and then each pause of the body, also when the handler does not read. While a streamed body goes up, each chunk that the upstream takes starts the wait again. It defaults to the `:io-timeout-ms` of the top-level `:proxy` map.
 * The top-level `:proxy` map sets the timeouts, the buffer size and the TLS trust of every call.
 * When the handler's request ends, for example because the client disconnected, Busker cancels its calls. A body read after that throws.
-* Request bodies are `nil`, strings and byte arrays. Calls use HTTP/1.1.
+* Request bodies are `nil`, strings, byte arrays and input streams. Calls use HTTP/1.1.

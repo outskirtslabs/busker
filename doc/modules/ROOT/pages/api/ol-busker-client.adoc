@@ -53,15 +53,35 @@ Options:
   `proxy-authorization`, the hop-by-hop headers `connection`, `keep-alive`,
   `proxy-connection`, `te`, `trailer`, `transfer-encoding` and `upgrade`,
   and every header name listed in `connection`, so the headers of the
-  handler's request can pass through.
-- `:body`: nil, a string, which goes as UTF-8, or a byte array. A body
-  gets a `content-length`. A `POST`, `PUT` or `PATCH` without a body sends
+  handler's request can pass through. With an input stream `:body`, a
+  `content-length` declares the length of the body.
+- `:body`: nil, a string, which goes as UTF-8, a byte array, or a
+  `java.io.InputStream`. A string or a byte array gets a `content-length`
+  of its size. A `POST`, `PUT` or `PATCH` without a body sends
   `content-length: 0`.
+
+  An input stream streams to the upstream as the upstream takes it, 64 KiB
+  at most at a time, from a virtual thread of the call. With a
+  `content-length` header of one non-negative integer, the body goes with
+  that length, and the call fails with a `java.io.IOException` when the
+  stream ends before that length or has more bytes, before the last byte
+  goes. Without one, the body goes chunked. An invalid or repeated
+  `content-length` throws `:invalid-option`. Busker closes the stream when
+  the upload ends, fails or stops. A stream that throws fails the call
+  with its exception. Every end of the call stops the upload: a failure,
+  the deadline, closing or reading to EOF the response body, and the end
+  of the handler's request. Pass `(:body req)` with `(:headers req)` to
+  forward the body of the handler's request. The Ring request of a Busker
+  handler has no `content-length` header, so that body goes chunked.
 - `:timeout-ms`: the longest wait for the connection and the response
   head together, and then for each pause of the response body, whether
-  the upstream or the reader of the body pauses. 0 sets no limit. Defaults
-  to the `:io-timeout-ms` of the top-level `:proxy` map. The timeouts of
-  that map also apply.
+  the upstream or the reader of the body pauses. While an input stream
+  body goes up, each chunk that the upstream takes starts the wait again,
+  so the limit covers each pause of the upload and then the wait for the
+  head after the last chunk. 0 sets no limit. Defaults to the
+  `:io-timeout-ms` of the top-level `:proxy` map. The timeouts of that map
+  also apply, so a stream that pauses longer than its `:io-timeout-ms`
+  fails the call too.
 
 Returns a Ring response map with `:status`, `:headers` and `:body`.
 Header names are in lower case. A repeated header, such as `set-cookie`,
@@ -87,4 +107,4 @@ holds 32 calls or its event loop 512. A call counts until its body ends,
 fails or closes, or its request ends.
 
 [.api-source]
-link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker/client.clj#L147-L205[source,window=_blank]
+link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker/client.clj#L169-L247[source,window=_blank]

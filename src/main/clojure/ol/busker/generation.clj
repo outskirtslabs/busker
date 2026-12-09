@@ -121,6 +121,10 @@
     :h2o/client-read
     (let [[call answer] args]
       (client-call/read! (:registry call) call answer))
+
+    :h2o/client-write
+    (let [[call bytes len end?] args]
+      (client-call/write! (:registry call) call bytes len end?))
     nil))
 
 ;;; Worker
@@ -387,7 +391,7 @@
                   :discard-command! (fn [[op _ _ st record :as command]]
                                       (case op
                                         :h2o/output (rq/discard-record! st record)
-                                        (:h2o/client-start :h2o/client-read) (client-call/discard! command)
+                                        (:h2o/client-start :h2o/client-read :h2o/client-write) (client-call/discard! command)
                                         nil))
                   :response-receiver (nth response-receivers i)
                   :response-slots (nth response-slots i)

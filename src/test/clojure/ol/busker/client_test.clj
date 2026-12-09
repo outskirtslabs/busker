@@ -357,7 +357,7 @@
   (testing "a worker refuses a call over its limit before it touches native code"
     (let [registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
-                                           (AtomicLong.) nil)]
+                                           (AtomicLong.) (AtomicInteger. 0) nil)]
       (dotimes [i client-call/max-calls-per-worker]
         (.put ^java.util.HashMap (:calls registry) i :held))
       (let [call (client-call/new-call nil registry 1 1 {:url "http://127.0.0.1:1/"})]
@@ -544,7 +544,7 @@
                    (reap-req [_ _] nil))
           registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
-                                           (AtomicLong.) nil)
+                                           (AtomicLong.) (AtomicInteger. 0) nil)
           call (client-call/new-call worker registry 1 1 {:url "http://127.0.0.1:1/"})
           ^InputStream body (#'client-call/upstream-body call nil)]
       (try
@@ -571,7 +571,7 @@
                    (reap-req [_ _] nil))
           registry (client-call/->Registry (java.util.HashMap.) (java.util.HashMap.)
                                            (java.util.ArrayList.) (ConcurrentLinkedQueue.)
-                                           (AtomicLong.) nil)
+                                           (AtomicLong.) (AtomicInteger. 0) nil)
           call (client-call/new-call worker registry 1 1 {:url "http://127.0.0.1:1/"})
           ^InputStream body (#'client-call/upstream-body call nil)]
       (try

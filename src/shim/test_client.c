@@ -1,7 +1,7 @@
 /* Check client calls of client.c against small upstream servers on loopback:
-   responses and their headers, body reads with backpressure, deadlines,
-   errors, cancels, early responses, heap use over many calls, and calls on
-   several workers that share the global socket pool. */
+   responses and their headers, body reads with backpressure, streamed request
+   bodies, deadlines, errors, cancels, early responses, heap use over many
+   calls, and calls on several workers that share the global socket pool. */
 #include "client.c"
 #include "proxy.c"
 #include <arpa/inet.h>
@@ -58,6 +58,7 @@ typedef struct {
   int conn_threads_len;
   char last_request[4096];
   size_t last_body_len;
+  int last_body_matches;
 } upstream_t;
 
 typedef struct {
@@ -105,37 +106,95 @@ static size_t request_content_length(const char *head) {
   return p == NULL ? 0 : (size_t)strtoull(p + 17, NULL, 10);
 }
 
-/* Reads one request head into `buf` and its body. Returns 0 when the peer
-   closed. */
-static int read_request(upstream_t *up, int fd, char *buf, size_t cap) {
-  size_t len = 0;
-  char *end = NULL;
-  while (end == NULL) {
-    if (!wait_readable(up, fd) || len + 1 >= cap)
+typedef struct {
+  upstream_t *up;
+  int fd;
+  char buf[16384];
+  size_t pos;
+  size_t len;
+} conn_input_t;
+
+static int next_byte(conn_input_t *in, char *out) {
+  if (in->pos == in->len) {
+    if (!wait_readable(in->up, in->fd))
       return 0;
-    ssize_t n = recv(fd, buf + len, cap - 1 - len, 0);
+    ssize_t n = recv(in->fd, in->buf, sizeof(in->buf), 0);
     if (n <= 0)
       return 0;
-    len += (size_t)n;
-    buf[len] = '\0';
-    end = strstr(buf, "\r\n\r\n");
+    in->pos = 0;
+    in->len = (size_t)n;
   }
-  size_t head_len = (size_t)(end + 4 - buf);
-  size_t body_len = request_content_length(buf);
-  size_t have = len - head_len;
-  char sink[16384];
-  while (have < body_len) {
-    if (!wait_readable(up, fd))
+  *out = in->buf[in->pos++];
+  return 1;
+}
+
+/* Reads a line without its CRLF into `line`. */
+static int read_line(conn_input_t *in, char *line, size_t cap) {
+  size_t len = 0;
+  char ch;
+  while (next_byte(in, &ch)) {
+    if (ch == '\n') {
+      line[len > 0 && line[len - 1] == '\r' ? len - 1 : len] = '\0';
+      return 1;
+    }
+    if (len + 1 < cap)
+      line[len++] = ch;
+  }
+  return 0;
+}
+
+/* Reads `len` body bytes. `*matches` stays set while every byte follows
+   body_byte from `*offset`. */
+static int read_body_bytes(conn_input_t *in, size_t len, size_t *offset,
+                           int *matches) {
+  for (size_t i = 0; i < len; ++i) {
+    char ch;
+    if (!next_byte(in, &ch))
       return 0;
-    ssize_t n = recv(fd, sink, sizeof(sink), 0);
-    if (n <= 0)
+    if (ch != body_byte(*offset))
+      *matches = 0;
+    ++*offset;
+  }
+  return 1;
+}
+
+/* Reads one request with its body, chunked or of a Content-Length. Returns 0
+   when the peer closed before the request ended. */
+static int read_request(conn_input_t *in) {
+  upstream_t *up = in->up;
+  char head[4096];
+  size_t len = 0;
+  while (len < 4 || memcmp(head + len - 4, "\r\n\r\n", 4) != 0) {
+    if (len + 1 >= sizeof(head) || !next_byte(in, &head[len]))
       return 0;
-    have += (size_t)n;
+    ++len;
+  }
+  head[len] = '\0';
+  size_t body_len = 0;
+  int matches = 1;
+  if (strcasestr(head, "\r\ntransfer-encoding: chunked\r\n") != NULL) {
+    char line[64];
+    for (;;) {
+      if (!read_line(in, line, sizeof(line)))
+        return 0;
+      size_t n = (size_t)strtoull(line, NULL, 16);
+      if (n == 0)
+        break;
+      if (!read_body_bytes(in, n, &body_len, &matches) ||
+          !read_line(in, line, sizeof(line)))
+        return 0;
+    }
+    /* The empty line after the last chunk */
+    if (!read_line(in, line, sizeof(line)))
+      return 0;
+  } else if (!read_body_bytes(in, request_content_length(head), &body_len,
+                              &matches)) {
+    return 0;
   }
   pthread_mutex_lock(&up->mutex);
-  memcpy(up->last_request, buf, head_len);
-  up->last_request[head_len] = '\0';
+  memcpy(up->last_request, head, len + 1);
   up->last_body_len = body_len;
+  up->last_body_matches = matches;
   pthread_mutex_unlock(&up->mutex);
   atomic_fetch_add(&up->requests, 1);
   return 1;
@@ -144,15 +203,16 @@ static int read_request(upstream_t *up, int fd, char *buf, size_t cap) {
 static void *serve_connection(void *arg) {
   upstream_conn_t *conn = arg;
   upstream_t *up = conn->upstream;
-  char buf[8192];
   if (up->mode == UPSTREAM_EARLY) {
+    char buf[8192];
     write_response(up, conn->fd);
     while (!atomic_load(&up->stop) && !atomic_load(&up->drain))
       usleep(1000);
     while (wait_readable(up, conn->fd) && recv(conn->fd, buf, sizeof(buf), 0) > 0)
       ;
   } else {
-    while (read_request(up, conn->fd, buf, sizeof(buf))) {
+    conn_input_t in = {.up = up, .fd = conn->fd};
+    while (read_request(&in)) {
       if (up->mode == UPSTREAM_RESPOND)
         write_response(up, conn->fd);
     }
@@ -283,6 +343,9 @@ static void start_worker(worker_t *w) {
 }
 
 static void stop_worker(worker_t *w) {
+  /* A socket that a cancel closed waits for the next turn, and
+     h2o_evloop_destroy would close it again */
+  h2o_evloop_run(w->loop, 0);
   CHECK(clj_proxy_context_dispose(&w->ctx) == 0);
   h2o_evloop_destroy(w->loop);
   h2o_config_dispose(&w->conf);
@@ -307,6 +370,8 @@ typedef struct {
   size_t body_bytes;
   size_t largest_chunk;
   int body_matches;
+  int credits;
+  int upload_ended;
 } events_t;
 
 #define MAX_CALLS 64
@@ -358,8 +423,17 @@ static void record_error(uint64_t id, const char *error) {
   events[id].error = error;
 }
 
-static const clj_client_callbacks_t callbacks = {
-    .on_head = record_head, .on_body = record_body, .on_error = record_error};
+static void record_proceed(uint64_t id, int32_t state) {
+  if (state == CLJ_CLIENT_UPLOAD_READY)
+    ++events[id].credits;
+  else
+    ++events[id].upload_ended;
+}
+
+static const clj_client_callbacks_t callbacks = {.on_head = record_head,
+                                                 .on_body = record_body,
+                                                 .on_error = record_error,
+                                                 .on_proceed = record_proceed};
 
 static uint64_t next_id;
 
@@ -373,7 +447,8 @@ typedef struct {
   const char *method;
   const char *body;
   size_t body_len;
-  int has_body;
+  clj_client_req_body_t body_kind;
+  uint64_t stream_length;
   uint64_t timeout_ms;
   const clj_header_t *headers;
   size_t headers_len;
@@ -420,7 +495,8 @@ static clj_client_req_t *start_call(worker_t *w, uint64_t id, const char *url,
                                 .headers_len = opts.headers_len,
                                 .body = body_copy,
                                 .body_len = opts.body_len,
-                                .has_body = opts.has_body};
+                                .stream_length = opts.stream_length,
+                                .body_kind = opts.body_kind};
   int32_t status = -1;
   clj_client_req_t *c = clj_client_start(&w->parent, &callbacks, &params,
                                          &status);
@@ -550,7 +626,8 @@ static void check_round_trip(worker_t *w) {
         (call_opts_t){.method = post ? "POST" : "GET",
                       .body = post ? "hello" : NULL,
                       .body_len = post ? 5 : 0,
-                      .has_body = post,
+                      .body_kind = post ? CLJ_CLIENT_REQ_BODY_BYTES
+                                        : CLJ_CLIENT_REQ_BODY_NONE,
                       .headers = headers,
                       .headers_len = 1});
     run_until(w, &events[id].heads);
@@ -699,7 +776,7 @@ static void check_deadlines(worker_t *w) {
       (call_opts_t){.method = "POST",
                     .body = upload_body,
                     .body_len = sizeof(upload_body) - 1,
-                    .has_body = 1,
+                    .body_kind = CLJ_CLIENT_REQ_BODY_BYTES,
                     .timeout_ms = 200});
   uint64_t initial_expire = u->deadline.expire_at;
   CHECK(h2o_timer_is_linked(&u->deadline));
@@ -783,7 +860,7 @@ static void check_early_response(worker_t *w) {
     clj_client_req_t *c = start_call(
         w, id, url_of(&up, "/upload"),
         (call_opts_t){.method = "PUT", .body = upload, .body_len = upload_len,
-                      .has_body = 1});
+                      .body_kind = CLJ_CLIENT_REQ_BODY_BYTES});
     run_until(w, &events[id].heads);
     CHECK(events[id].status == 413);
     run_for(w, 20);
@@ -807,6 +884,288 @@ static void check_early_response(worker_t *w) {
   free(upload);
 }
 
+/* ---- streamed request bodies ---- */
+
+static call_opts_t stream_opts(uint64_t length, uint64_t timeout_ms) {
+  return (call_opts_t){.method = "PUT",
+                       .body_kind = CLJ_CLIENT_REQ_BODY_STREAM,
+                       .stream_length = length,
+                       .timeout_ms = timeout_ms};
+}
+
+/* Runs the loop until the call has more than `used` write credits. */
+static void wait_credit(worker_t *w, uint64_t id, int used) {
+  for (int i = 0; events[id].credits <= used; ++i) {
+    CHECK(i < 1000);
+    h2o_evloop_run(w->loop, 10);
+  }
+}
+
+/* Writes pattern bytes from `*sent` up to `total` in chunks of at most
+   `chunk_max`, one write per credit. Ends the body with the last chunk when
+   `end_with_data` is set, else with an empty write. Returns the credits
+   used. */
+static int upload_pattern(worker_t *w, clj_client_req_t *c, uint64_t id,
+                          int used, size_t *sent, size_t total,
+                          size_t chunk_max, int end_with_data) {
+  char *chunk = malloc(chunk_max);
+  CHECK(chunk != NULL);
+  while (*sent < total) {
+    size_t n = total - *sent < chunk_max ? total - *sent : chunk_max;
+    for (size_t i = 0; i < n; ++i)
+      chunk[i] = body_byte(*sent + i);
+    wait_credit(w, id, used++);
+    int last = end_with_data && *sent + n == total;
+    CHECK(clj_client_write(c, chunk, n, last) == CLJ_CLIENT_OK);
+    *sent += n;
+  }
+  if (!end_with_data || total == 0) {
+    wait_credit(w, id, used++);
+    CHECK(clj_client_write(c, NULL, 0, 1) == CLJ_CLIENT_OK);
+  }
+  free(chunk);
+  return used;
+}
+
+static void wait_detached(worker_t *w, clj_client_req_t *c) {
+  for (int i = 0; c->client != NULL; ++i) {
+    CHECK(i < 1000);
+    h2o_evloop_run(w->loop, 10);
+  }
+}
+
+/* A chunked body and a body of known length reach the upstream whole, one
+   write per credit, with their framing headers. A write without a credit, or
+   one that breaks the framing, writes nothing. */
+static void check_stream_uploads(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND, "HTTP/1.1 204 No Content\r\n\r\n", 0);
+  size_t total = 1024 * 1024 + 7;
+  for (int known = 0; known < 2; ++known) {
+    uint64_t id = fresh_id();
+    clj_client_req_t *c = start_call(
+        w, id, url_of(&up, "/upload"),
+        stream_opts(known ? total : UINT64_MAX, 0));
+    CHECK(clj_client_write(c, "x", 1, 0) == CLJ_CLIENT_UPLOAD_REFUSED);
+    size_t sent = 0;
+    int used = upload_pattern(w, c, id, 0, &sent, total, CLJ_CLIENT_CHUNK_MAX,
+                              known);
+    CHECK(used == (known ? 17 : 18));
+    run_until(w, &events[id].heads);
+    CHECK(events[id].status == 204);
+    read_body(w, c, id);
+    CHECK(events[id].ends == 1);
+    wait_detached(w, c);
+    CHECK(c->req_done);
+    CHECK(events[id].credits == used);
+    CHECK(events[id].upload_ended == 0);
+    clj_client_release(c);
+    pthread_mutex_lock(&up.mutex);
+    char length[64];
+    snprintf(length, sizeof(length), "content-length: %zu\r\n", total);
+    CHECK((strstr(up.last_request, length) != NULL) == known);
+    CHECK((strstr(up.last_request, "transfer-encoding: chunked\r\n") !=
+           NULL) == !known);
+    CHECK(up.last_body_len == total);
+    CHECK(up.last_body_matches);
+    pthread_mutex_unlock(&up.mutex);
+  }
+  /* An empty body of known length ends with one empty write */
+  uint64_t empty = fresh_id();
+  clj_client_req_t *e =
+      start_call(w, empty, url_of(&up, "/empty"), stream_opts(0, 0));
+  size_t sent = 0;
+  CHECK(upload_pattern(w, e, empty, 0, &sent, 0, 1, 1) == 1);
+  run_until(w, &events[empty].heads);
+  clj_client_release(e);
+
+  int requests = atomic_load(&up.requests);
+  struct {
+    uint64_t length;
+    const char *bytes;
+    size_t len;
+    int is_end;
+  } broken[] = {{10, "abcdefghijk", 11, 0},
+                {10, "abc", 3, 1},
+                {UINT64_MAX, NULL, 0, 0},
+                {UINT64_MAX, NULL, 3, 0}};
+  for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); ++i) {
+    uint64_t id = fresh_id();
+    clj_client_req_t *c = start_call(w, id, url_of(&up, "/broken"),
+                                     stream_opts(broken[i].length, 0));
+    wait_credit(w, id, 0);
+    CHECK(clj_client_write(c, broken[i].bytes, broken[i].len,
+                           broken[i].is_end) == CLJ_CLIENT_ARGUMENT_INVALID);
+    CHECK(clj_client_write(c, "a", 1, 0) == CLJ_CLIENT_UPLOAD_REFUSED);
+    clj_client_release(c);
+  }
+  run_for(w, 50);
+  CHECK(atomic_load(&up.requests) == requests);
+  stop_upstream(&up);
+}
+
+static int refuse_write(h2o_httpclient_t *client, h2o_iovec_t chunk,
+                        int is_end_stream) {
+  (void)client, (void)chunk, (void)is_end_stream;
+  return -1;
+}
+
+/* http1client returns -1 when it cannot buffer a chunk. The write takes
+   the credit, and the loop's next turn fails the call and cancels it. */
+static void check_write_failure(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_SILENT, NULL, 0);
+  uint64_t id = fresh_id();
+  clj_client_req_t *c =
+      start_call(w, id, url_of(&up, "/"), stream_opts(UINT64_MAX, 0));
+  wait_credit(w, id, 0);
+  c->client->write_req = refuse_write;
+  CHECK(clj_client_write(c, "abc", 3, 0) == CLJ_CLIENT_OK);
+  CHECK(clj_client_write(c, "abc", 3, 0) == CLJ_CLIENT_UPLOAD_REFUSED);
+  run_until(w, &events[id].errors);
+  CHECK(events[id].error == client_write_failed);
+  CHECK(events[id].heads == 0 && events[id].upload_ended == 0);
+  CHECK(c->client == NULL);
+  clj_client_release(c);
+  stop_upstream(&up);
+
+  /* A write_req failure after a clean early response cancels the native
+     client, stops the upload, and leaves the saved response body readable. */
+  static const char early_head[] =
+      "HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n\r\nno";
+  upstream_t early;
+  start_upstream(&early, UPSTREAM_EARLY, early_head, 0);
+  uint64_t early_id = fresh_id();
+  clj_client_req_t *e = start_call(w, early_id, url_of(&early, "/upload"),
+                                   stream_opts(UINT64_MAX, 0));
+  run_until(w, &events[early_id].heads);
+  wait_credit(w, early_id, 0);
+  CHECK(e->res_done && !e->req_done && e->client != NULL);
+  e->client->write_req = refuse_write;
+  CHECK(clj_client_write(e, "abc", 3, 0) == CLJ_CLIENT_OK);
+  run_until(w, &events[early_id].upload_ended);
+  CHECK(events[early_id].upload_ended == 1 &&
+        events[early_id].body_errors == 0 && e->client == NULL && e->req_done);
+  run_for(w, 50);
+  read_body(w, e, early_id);
+  CHECK(events[early_id].ends == 1 && events[early_id].body_bytes == 2 &&
+        events[early_id].body_errors == 0);
+  clj_client_release(e);
+  stop_upstream(&early);
+}
+
+/* The upstream answers 413 before it reads the upload. The response ends
+   while the upload runs. When the upstream reads again the upload ends
+   normally, and when it closes the upload ends with CLJ_CLIENT_UPLOAD_ENDED.
+   Either way the native client goes once both sides are done. */
+static void check_stream_early_response(worker_t *w) {
+  static const char early_head[] =
+      "HTTP/1.1 413 Content Too Large\r\ncontent-length: 2\r\n\r\nno";
+  for (int drain = 0; drain < 2; ++drain) {
+    upstream_t up;
+    start_upstream(&up, UPSTREAM_EARLY, early_head, 0);
+    uint64_t id = fresh_id();
+    clj_client_req_t *c =
+        start_call(w, id, url_of(&up, "/upload"), stream_opts(UINT64_MAX, 0));
+    run_until(w, &events[id].heads);
+    CHECK(events[id].status == 413);
+    read_body(w, c, id);
+    CHECK(events[id].ends == 1 && events[id].body_bytes == 2);
+    CHECK(c->res_done && !c->req_done && c->client != NULL);
+    size_t sent = 0;
+    if (drain) {
+      atomic_store(&up.drain, 1);
+      upload_pattern(w, c, id, 0, &sent, 4 * CLJ_CLIENT_CHUNK_MAX,
+                     CLJ_CLIENT_CHUNK_MAX, 0);
+      wait_detached(w, c);
+      CHECK(events[id].upload_ended == 0);
+    } else {
+      /* Fill the socket buffers, then close the upstream with unread bytes */
+      static char chunk[CLJ_CLIENT_CHUNK_MAX];
+      int used = 0;
+      for (int idle = 0; idle < 20; ++idle) {
+        if (events[id].credits > used) {
+          CHECK(clj_client_write(c, chunk, sizeof(chunk), 0) == CLJ_CLIENT_OK);
+          ++used;
+          idle = 0;
+        }
+        h2o_evloop_run(w->loop, 10);
+      }
+      stop_upstream(&up);
+      for (int i = 0; events[id].upload_ended == 0; ++i) {
+        CHECK(i < 1000);
+        if (events[id].credits > used) {
+          CHECK(clj_client_write(c, chunk, sizeof(chunk), 0) == CLJ_CLIENT_OK);
+          ++used;
+        }
+        h2o_evloop_run(w->loop, 10);
+      }
+      CHECK(events[id].upload_ended == 1);
+      CHECK(c->client == NULL);
+    }
+    CHECK(c->req_done);
+    CHECK(clj_client_write(c, "a", 1, 0) == CLJ_CLIENT_UPLOAD_REFUSED);
+    clj_client_release(c);
+    if (drain)
+      stop_upstream(&up);
+  }
+}
+
+/* Each write credit restarts the deadline, so an upload that keeps moving
+   outlives it, and one that stalls fails at it. A deadline, a request
+   cleanup or a release while the upload holds a credit, waits for the turn
+   of its write, or has a write in flight takes the credit away without a
+   callback. */
+static void check_stream_cancels(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_SILENT, NULL, 0);
+  uint64_t moving = fresh_id();
+  clj_client_req_t *m =
+      start_call(w, moving, url_of(&up, "/"), stream_opts(UINT64_MAX, 100));
+  for (int used = 0; used < 8; ++used) {
+    wait_credit(w, moving, used);
+    run_for(w, 40);
+    CHECK(clj_client_write(m, "abc", 3, 0) == CLJ_CLIENT_OK);
+  }
+  CHECK(events[moving].errors == 0);
+  run_until(w, &events[moving].errors);
+  CHECK(events[moving].error == client_timed_out);
+  CHECK(m->client == NULL);
+  CHECK(clj_client_write(m, "abc", 3, 0) == CLJ_CLIENT_UPLOAD_REFUSED);
+  clj_client_release(m);
+
+  uint64_t held = fresh_id();
+  clj_client_req_t *h =
+      start_call(w, held, url_of(&up, "/"), stream_opts(UINT64_MAX, 0));
+  wait_credit(w, held, 0);
+  clj_client_cancel_all(&w->parent);
+  CHECK(clj_client_write(h, "abc", 3, 0) == CLJ_CLIENT_UPLOAD_REFUSED);
+  run_for(w, 20);
+  CHECK(events[held].errors == 0 && events[held].upload_ended == 0);
+  clj_client_release(h);
+
+  /* Released before the turn of its write, after a small write that the
+     socket took at once in that turn, and with a large write in flight */
+  size_t big = 1 << 22;
+  char *bytes = calloc(1, big);
+  CHECK(bytes != NULL);
+  size_t sizes[] = {3, 3, big};
+  for (int i = 0; i < 3; ++i) {
+    uint64_t id = fresh_id();
+    clj_client_req_t *f =
+        start_call(w, id, url_of(&up, "/"), stream_opts(1 << 24, 0));
+    wait_credit(w, id, 0);
+    CHECK(clj_client_write(f, bytes, sizes[i], 0) == CLJ_CLIENT_OK);
+    if (i > 0)
+      h2o_evloop_run(w->loop, 0);
+    clj_client_release(f);
+    run_for(w, 20);
+    CHECK(events[id].errors == 0);
+  }
+  free(bytes);
+  stop_upstream(&up);
+}
+
 /* ---- heap ---- */
 
 /* Small enough that the socket buffers do not grow, which H2O's buffer
@@ -823,7 +1182,8 @@ static void heap_round_trip(void) {
                                    (call_opts_t){.method = "POST",
                                                  .body = "x",
                                                  .body_len = 1,
-                                                 .has_body = 1});
+                                                 .body_kind =
+                                                     CLJ_CLIENT_REQ_BODY_BYTES});
   run_until(&heap_worker, &events[id].heads);
   read_body(&heap_worker, c, id);
   CHECK(events[id].body_bytes == 4000);
@@ -854,6 +1214,27 @@ static void heap_refused(void) {
   clj_client_req_t *c = start_call(&heap_worker, id, heap_refused_url,
                                    (call_opts_t){0});
   run_until(&heap_worker, &events[id].errors);
+  clj_client_release(c);
+}
+
+static void heap_stream_upload(void) {
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(&heap_worker, id, heap_ok_url,
+                                   stream_opts(UINT64_MAX, 0));
+  size_t sent = 0;
+  upload_pattern(&heap_worker, c, id, 0, &sent, 3000, 1000, 0);
+  run_until(&heap_worker, &events[id].heads);
+  read_body(&heap_worker, c, id);
+  CHECK(events[id].body_bytes == 4000);
+  clj_client_release(c);
+}
+
+static void heap_stream_cancel(void) {
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_call(&heap_worker, id, heap_silent_url,
+                                   stream_opts(2000, 0));
+  wait_credit(&heap_worker, id, 0);
+  CHECK(clj_client_write(c, "abcd", 4, 0) == CLJ_CLIENT_OK);
   clj_client_release(c);
 }
 
@@ -889,9 +1270,11 @@ static void check_heap(void) {
   snprintf(heap_refused_url, sizeof(heap_refused_url), "http://127.0.0.1:%u/",
            (unsigned)port);
   size_t idle = growth(heap_idle);
-  void (*cycles[])(void) = {heap_round_trip, heap_cancel, heap_timeout,
-                            heap_refused};
-  const char *names[] = {"round trip", "cancel", "timeout", "refused"};
+  void (*cycles[])(void) = {heap_round_trip, heap_cancel,
+                            heap_timeout,    heap_refused,
+                            heap_stream_upload, heap_stream_cancel};
+  const char *names[] = {"round trip", "cancel",        "timeout",
+                         "refused",    "stream upload", "stream cancel"};
   /* The first calls grow H2O's buffer recycling and the allocator's arenas
      once, so every kind of call warms up before any is measured */
   for (size_t i = 0; i < sizeof(cycles) / sizeof(cycles[0]); ++i)
@@ -1081,6 +1464,10 @@ int main(void) {
   check_deadlines(&w);
   check_cancels(&w);
   check_early_response(&w);
+  check_stream_uploads(&w);
+  check_write_failure(&w);
+  check_stream_early_response(&w);
+  check_stream_cancels(&w);
   stop_worker(&w);
   check_shared_pool();
   check_heap();

@@ -16,6 +16,14 @@
   claims it for the JVM. Each read that needs bytes asks the worker for one
   answer of at most 64 KiB, so the JVM holds at most one chunk of a call.
 
+  A request body that is an input stream goes up through an [[Upload]]. A
+  virtual thread of the call reads the stream, so a blocking read never
+  blocks the worker. It reads one chunk of at most 64 KiB, waits for a write
+  credit, which the shim gives each time the upstream took the last write,
+  and posts the chunk to the worker. The JVM holds at most two chunks of an
+  upload. Every end of the call stops the upload: the thread is interrupted,
+  also while it reads or waits for a credit, and closes the stream.
+
   ## Related Namespaces
 
   - [[ol.busker.native.client]] calls the shim.
@@ -29,8 +37,8 @@
   (:import
    [java.io IOException InputStream InterruptedIOException]
    [java.util ArrayList HashMap Objects]
-   [java.util.concurrent CompletableFuture ConcurrentLinkedQueue ExecutionException]
-   [java.util.concurrent.atomic AtomicBoolean AtomicLong AtomicReference]
+   [java.util.concurrent CompletableFuture ConcurrentLinkedQueue ExecutionException Semaphore]
+   [java.util.concurrent.atomic AtomicBoolean AtomicInteger AtomicLong AtomicReference]
    [java.util.concurrent.locks ReentrantLock]))
 
 (set! *warn-on-reflection* true)
@@ -54,10 +62,21 @@
 (defrecord ClientCall
            [worker registry ^long module-id ^long request-seq ^long id request
             ^CompletableFuture head ^AtomicReference native_ ^AtomicReference read_
-            ^AtomicReference phase_ ^AtomicBoolean closed?_ ^AtomicReference terminal-error_])
+            ^AtomicReference phase_ ^AtomicBoolean closed?_ ^AtomicReference terminal-error_
+            upload])
+
+;; `length` is the declared Content-Length, or nil for a chunked body.
+;; `credits` counts the write credits of the shim.
+;; `stopped?_` marks cancellation so the loop exits even when a stream ignores
+;; or clears interrupts. `closed?_` ensures `stream` closes once off-loop.
+;; `thread_` holds the active upload Thread so repeated stops can interrupt it.
+(defrecord Upload [^InputStream stream length ^Semaphore credits
+                   ^AtomicBoolean stopped?_ ^AtomicBoolean closed?_
+                   ^AtomicReference thread_])
 
 (defrecord Registry [^HashMap calls ^HashMap by-request ^ArrayList finished
-                     ^ConcurrentLinkedQueue pending-closes ^AtomicLong next-id callbacks-ptr])
+                     ^ConcurrentLinkedQueue pending-closes ^AtomicLong next-id
+                     ^AtomicInteger active-uploads callbacks-ptr])
 
 (defn- log-upcall-failure! [id ^Throwable t]
   (try
@@ -79,10 +98,38 @@
   (when (.compareAndSet ^AtomicReference (:phase_ call) :started :finished)
     (.add ^ArrayList (:finished registry) call)))
 
+(defn- close-stream-once!
+  [^Upload upload]
+  (when (.compareAndSet ^AtomicBoolean (:closed?_ upload) false true)
+    (try (.close ^InputStream (:stream upload))
+         (catch Throwable _ nil))))
+
+(defn- stop-upload!
+  "Stops the upload of `call`, if it has one. Marks it stopped, interrupts its
+  thread if running (repeatable), releases a wakeup permit on its credit
+  semaphore, and closes its stream once off the worker thread."
+  [^ClientCall call]
+  (when-let [^Upload upload (:upload call)]
+    (let [first-stop? (.compareAndSet ^AtomicBoolean (:stopped?_ upload) false true)]
+      (when-let [^Thread t (.get ^AtomicReference (:thread_ upload))]
+        (.interrupt t))
+      (when first-stop?
+        (.release ^Semaphore (:credits upload))
+        (if (some? (worker-context/get-current-worker))
+          (.start (.name (Thread/ofVirtual) "busker-client-upload-close")
+                  ^Runnable #(close-stream-once! upload))
+          (close-stream-once! upload))))))
+
+(defn- uploading?
+  [^ClientCall call]
+  (when-let [^Upload upload (:upload call)]
+    (not (.get ^AtomicBoolean (:stopped?_ upload)))))
+
 (defn- settle!
-  "Fails the head and the pending read of `call` with `cause`. Completed
-  futures stay as they are."
+  "Fails the head and the pending read of `call` with `cause`, and stops its
+  upload. Completed futures stay as they are."
   [^ClientCall call ^Throwable cause]
+  (stop-upload! call)
   (.completeExceptionally ^CompletableFuture (:head call) cause)
   (when-let [^CompletableFuture read (.getAndSet ^AtomicReference (:read_ call) nil)]
     (.completeExceptionally read cause)))
@@ -92,6 +139,7 @@
   safe point on the worker thread."
   [^Registry registry ^ClientCall call]
   (when-not (identical? :released (.getAndSet ^AtomicReference (:phase_ call) :released))
+    (stop-upload! call)
     (.remove ^HashMap (:calls registry) (:id call))
     (let [^HashMap by-request (:by-request registry)
           ^ArrayList calls (.get by-request (:request-seq call))]
@@ -190,23 +238,38 @@
     (catch Throwable t
       (log-upcall-failure! ::error-upcall-failed t))))
 
+(defn- on-proceed!
+  [registry id state]
+  (try
+    (when-let [call (call-of registry id)]
+      (when-let [^Upload upload (:upload call)]
+        (if (= (long state) native-client/upload-ready)
+          (.release ^Semaphore (:credits upload))
+          (stop-upload! call))))
+    (catch Throwable t
+      (log-upcall-failure! ::proceed-upcall-failed t))))
+
 (defn create-registry
   "Creates the client call registry of one worker, with its upcall stubs in
   `arena`."
   [arena]
-  (let [registry (->Registry (HashMap.) (HashMap.) (ArrayList.) (ConcurrentLinkedQueue.) (AtomicLong. 0) nil)]
+  (let [registry (->Registry (HashMap.) (HashMap.) (ArrayList.) (ConcurrentLinkedQueue.)
+                             (AtomicLong. 0) (AtomicInteger. 0) nil)]
     (assoc registry :callbacks-ptr
            (native-client/create-callbacks arena
                                            (partial on-head! registry)
                                            (partial on-body! registry)
-                                           (partial on-error! registry)))))
+                                           (partial on-error! registry)
+                                           (partial on-proceed! registry)))))
 
 (defn idle?
-  "Returns true when `registry` holds no live call or pending close. Read it
-  on the worker thread, or after the worker thread ended."
+  "Returns true when `registry` holds no live call, pending close, or active
+  upload producer thread. Read it on the worker thread, or after the worker
+  thread ended."
   [^Registry registry]
   (and (.isEmpty ^HashMap (:calls registry))
-       (.isEmpty ^ConcurrentLinkedQueue (:pending-closes registry))))
+       (.isEmpty ^ConcurrentLinkedQueue (:pending-closes registry))
+       (zero? (.get ^AtomicInteger (:active-uploads registry)))))
 
 ;;; Worker commands
 
@@ -244,7 +307,8 @@
   (let [^ArrayList siblings (.get ^HashMap (:by-request registry) (:request-seq call))]
     (cond
       (.get ^AtomicBoolean (:closed?_ call))
-      (do (settle! call (call-failure call "closed"))
+      (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
+                            (call-failure call "closed")))
           (.set ^AtomicReference (:phase_ call) :released))
 
       (nil? req-ctx-ptr)
@@ -297,6 +361,24 @@
         (.completeExceptionally read (or (.get ^AtomicReference (:terminal-error_ call))
                                          (call-failure call "ended")))))))
 
+(defn write!
+  "Writes the first `len` of `bytes` to the request body of `call`, and ends
+  the body when `end?` is true. Skips the write when the call or its upload
+  stopped. The shim refuses a write only after the native call ended, and
+  that end settles the call, so a refusal only stops the upload. A write
+  that the shim cannot take fails the call."
+  [^Registry registry ^ClientCall call bytes len end?]
+  (when-let [ptr (when (and (identical? :started (.get ^AtomicReference (:phase_ call)))
+                            (uploading? call))
+                   (.get ^AtomicReference (:native_ call)))]
+    (case (native-client/write! ptr bytes len end?)
+      :ok nil
+      :upload-refused (stop-upload! call)
+      (do (.compareAndSet ^AtomicReference (:terminal-error_ call) nil
+                          (call-failure call "failed: a request body write failed"))
+          (close! registry call))))
+  (release-finished! registry))
+
 (defn release-request!
   "Settles and frees the calls of request `request-seq`, whose native cleanup
   already cancelled them. Runs when the worker retires the request."
@@ -330,7 +412,7 @@
   [[op call read]]
   (let [cause (call-failure call "failed: its worker stopped")]
     (case op
-      :h2o/client-start (settle! call cause)
+      (:h2o/client-start :h2o/client-write) (settle! call cause)
       :h2o/client-read (.completeExceptionally ^CompletableFuture read cause)
       nil)))
 
@@ -351,14 +433,19 @@
   (->ClientCall worker registry module-id request-seq
                 (.incrementAndGet ^AtomicLong (:next-id registry))
                 request (CompletableFuture.) (AtomicReference.) (AtomicReference.)
-                (AtomicReference. :new) (AtomicBoolean. false) (AtomicReference.)))
+                (AtomicReference. :new) (AtomicBoolean. false) (AtomicReference.)
+                (when-let [{:keys [stream length]} (:upload request)]
+                  (->Upload stream length (Semaphore. 0)
+                            (AtomicBoolean. false) (AtomicBoolean. false)
+                            (AtomicReference.)))))
 
 (defn- close-call!
   "Stops `call` from the handler side without blocking on mailbox capacity.
-  Marks the call closed, queues it for the worker's next safe point, and wakes
-  the worker."
+  Marks the call closed, stops any upload, queues it for the worker's next
+  safe point, and wakes the worker."
   [^ClientCall call]
   (.set ^AtomicBoolean (:closed?_ call) true)
+  (stop-upload! call)
   (if (identical? (worker-context/get-current-worker) (:worker call))
     (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
                           (call-failure call "closed")))
@@ -367,10 +454,95 @@
       (.add ^ConcurrentLinkedQueue (:pending-closes (:registry call)) call)
       (try (p/wake (:worker call)) (catch Throwable _ nil)))))
 
-(defn await-head!
-  "Posts `call` to its worker and parks until its response head. Returns the
-  Ring response, or throws the failure of the call."
+(def ^:private upload-chunk-max 65536)
+
+(defn- upload-failure
+  ^IOException [call message]
+  (call-failure call (str "failed: its request body " message)))
+
+(defn- read-chunk
+  "Reads at most `n` bytes of `in`. Returns `[bytes len]`, or nil at the end
+  of `in`."
+  [call ^InputStream in ^long n]
+  (let [buf (byte-array n)
+        len (.read in buf 0 n)]
+    (cond
+      (neg? len) nil
+      (pos? len) [buf len]
+      :else (throw (upload-failure call "stream read 0 bytes")))))
+
+(defn- send-upload!
+  "Sends the request body of `call` from its stream, one chunk per write
+  credit. With a declared length, sends exactly that many bytes. Before the
+  last byte goes, reads once more to check that the stream ends there, so
+  that a longer stream never reaches the upstream whole."
   [^ClientCall call]
+  (let [^Upload upload (:upload call)
+        ^InputStream in (:stream upload)
+        ^AtomicBoolean stopped?_ (:stopped?_ upload)
+        length (:length upload)]
+    (loop [sent 0]
+      (when-not (.get stopped?_)
+        (let [want (if length (min upload-chunk-max (- (long length) sent)) upload-chunk-max)
+              [buf len] (when (pos? want) (read-chunk call in want))]
+          (when-not (.get stopped?_)
+            (let [sent (+ sent (long (or len 0)))
+                  end? (if length
+                         (= sent (long length))
+                         (nil? buf))]
+              (when (and length (nil? buf) (not end?))
+                (throw (upload-failure call (str "ended after " sent " of its " length " bytes"))))
+              (when (and length end? (not (neg? (.read in))))
+                (throw (upload-failure call (str "is longer than its content-length of " length))))
+              (when-not (.get stopped?_)
+                (.acquire ^Semaphore (:credits upload))
+                (when-not (.get stopped?_)
+                  (send! call [:h2o/client-write call buf (or len 0) end?])
+                  (when-not end?
+                    (recur sent)))))))))))
+
+(defn- run-upload!
+  "Runs the upload of `call` on the current thread and closes its stream.
+  A failure of the stream fails the call, and a stop ends the upload
+  quietly."
+  [^ClientCall call]
+  (let [^Upload upload (:upload call)
+        ^AtomicBoolean stopped?_ (:stopped?_ upload)
+        ^AtomicReference thread_ (:thread_ upload)
+        me (Thread/currentThread)]
+    (try
+      (.set thread_ me)
+      (when-not (.get stopped?_)
+        (try
+          (send-upload! call)
+          (catch Throwable t
+            (when-not (.get stopped?_)
+              (.compareAndSet ^AtomicReference (:terminal-error_ call) nil
+                              (if (instance? IOException t)
+                                t
+                                (call-failure call "failed: its request body stream failed" t)))
+              (close-call! call)))))
+      (finally
+        (.set thread_ nil)
+        (Thread/interrupted)
+        (close-stream-once! upload)
+        (when (zero? (.decrementAndGet ^AtomicInteger (:active-uploads (:registry call))))
+          (try (p/wake (:worker call)) (catch Throwable _ nil)))))))
+
+(defn await-head!
+  "Posts `call` to its worker, starts its upload, and parks until its
+  response head. Returns the Ring response, or throws the failure of the
+  call."
+  [^ClientCall call]
+  (when (:upload call)
+    (let [^AtomicInteger active (:active-uploads (:registry call))]
+      (.incrementAndGet active)
+      (try
+        (.start (.name (Thread/ofVirtual) "busker-client-upload")
+                ^Runnable #(run-upload! call))
+        (catch Throwable t
+          (.decrementAndGet active)
+          (throw t)))))
   (try
     (send! call [:h2o/client-start call])
     (.get ^CompletableFuture (:head call))
@@ -378,6 +550,9 @@
       (throw (unwrap e)))
     (catch InterruptedException e
       (close-call! call)
+      (throw e))
+    (catch IOException e
+      (stop-upload! call)
       (throw e))))
 
 (defn- next-answer

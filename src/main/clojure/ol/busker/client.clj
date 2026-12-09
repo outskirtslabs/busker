@@ -28,6 +28,7 @@
    [ol.busker.response]
    [ol.busker.worker-context :as worker-context])
   (:import
+   [java.io InputStream]
    [java.nio.charset StandardCharsets]
    [java.util Locale]
    [ol.busker.response H2OResponseEmitter]))
@@ -86,23 +87,27 @@
            (transient #{})
            validated-entries)))
 
-(defn- header-pairs
+(defn- header-entries
+  "Returns the `[lowercased-name values]` entries of `headers`."
   [headers]
   (when-not (or (nil? headers) (map? headers))
     (invalid ":headers must be a map of names to strings or sequences of strings"
              {:headers headers}))
-  (let [entries (mapv (fn [[header-name value]]
-                        (when-not (token? header-name)
-                          (invalid "A header name must be a string of token characters"
-                                   {:header header-name}))
-                        (let [header-name (.toLowerCase ^String header-name Locale/ROOT)
-                              values (if (sequential? value) value [value])]
-                          (when-not (every? header-value? values)
-                            (invalid "A header value must be a string without CR, LF or NUL"
-                                     {:header header-name :value value}))
-                          [header-name values]))
-                      headers)
-        extra-dropped (connection-tokens entries)]
+  (mapv (fn [[header-name value]]
+          (when-not (token? header-name)
+            (invalid "A header name must be a string of token characters"
+                     {:header header-name}))
+          (let [header-name (.toLowerCase ^String header-name Locale/ROOT)
+                values (if (sequential? value) value [value])]
+            (when-not (every? header-value? values)
+              (invalid "A header value must be a string without CR, LF or NUL"
+                       {:header header-name :value value}))
+            [header-name values]))
+        headers))
+
+(defn- header-pairs
+  [entries]
+  (let [extra-dropped (connection-tokens entries)]
     (into []
           (mapcat (fn [[header-name values]]
                     (when-not (or (contains? dropped-headers header-name)
@@ -110,13 +115,28 @@
                       (map #(vector header-name %) values))))
           entries)))
 
+(defn- declared-length
+  "Returns the length that the `content-length` header of `entries` declares,
+  or nil when there is none."
+  [entries]
+  (let [values (into [] (comp (filter #(= "content-length" (first %))) (mapcat second)) entries)
+        value (some-> (first values) str/trim)]
+    (cond
+      (empty? values) nil
+      (next values) (invalid "A body stream takes one content-length value"
+                             {:content-length values})
+      :else (or (when (re-matches #"[0-9]+" value) (parse-long value))
+                (invalid "content-length must be a decimal integer from 0 to Long/MAX_VALUE"
+                         {:content-length (first values)})))))
+
 (defn- body-bytes
   [body method]
   (cond
     (nil? body) (when (contains? methods-with-body method) (byte-array 0))
     (string? body) (.getBytes ^String body StandardCharsets/UTF_8)
     (bytes? body) body
-    :else (invalid ":body must be nil, a string or a byte array" {:type (class body)})))
+    :else (invalid ":body must be nil, a string, a byte array or an input stream"
+                   {:type (class body)})))
 
 (defn- timeout-ms
   [timeout parent-config]
@@ -129,12 +149,14 @@
   [{:keys [url method headers body] :as opts} parent-config]
   (when-not (and (string? url) (not (str/blank? url)))
     (invalid ":url must be an http or https URL" {:url url}))
-  (let [method (method-name method)]
-    {:url url
-     :method method
-     :headers (header-pairs headers)
-     :body (body-bytes body method)
-     :timeout-ms (timeout-ms (:timeout-ms opts) parent-config)}))
+  (let [method (method-name method)
+        entries (header-entries headers)]
+    (cond-> {:url url
+             :method method
+             :headers (header-pairs entries)
+             :timeout-ms (timeout-ms (:timeout-ms opts) parent-config)}
+      (instance? InputStream body) (assoc :upload {:stream body :length (declared-length entries)})
+      (not (instance? InputStream body)) (assoc :body (body-bytes body method)))))
 
 (defn- parent-request
   [req]
@@ -162,15 +184,35 @@
     `proxy-authorization`, the hop-by-hop headers `connection`, `keep-alive`,
     `proxy-connection`, `te`, `trailer`, `transfer-encoding` and `upgrade`,
     and every header name listed in `connection`, so the headers of the
-    handler's request can pass through.
-  - `:body`: nil, a string, which goes as UTF-8, or a byte array. A body
-    gets a `content-length`. A `POST`, `PUT` or `PATCH` without a body sends
+    handler's request can pass through. With an input stream `:body`, a
+    `content-length` declares the length of the body.
+  - `:body`: nil, a string, which goes as UTF-8, a byte array, or a
+    `java.io.InputStream`. A string or a byte array gets a `content-length`
+    of its size. A `POST`, `PUT` or `PATCH` without a body sends
     `content-length: 0`.
+
+    An input stream streams to the upstream as the upstream takes it, 64 KiB
+    at most at a time, from a virtual thread of the call. With a
+    `content-length` header of one non-negative integer, the body goes with
+    that length, and the call fails with a `java.io.IOException` when the
+    stream ends before that length or has more bytes, before the last byte
+    goes. Without one, the body goes chunked. An invalid or repeated
+    `content-length` throws `:invalid-option`. Busker closes the stream when
+    the upload ends, fails or stops. A stream that throws fails the call
+    with its exception. Every end of the call stops the upload: a failure,
+    the deadline, closing or reading to EOF the response body, and the end
+    of the handler's request. Pass `(:body req)` with `(:headers req)` to
+    forward the body of the handler's request. The Ring request of a Busker
+    handler has no `content-length` header, so that body goes chunked.
   - `:timeout-ms`: the longest wait for the connection and the response
     head together, and then for each pause of the response body, whether
-    the upstream or the reader of the body pauses. 0 sets no limit. Defaults
-    to the `:io-timeout-ms` of the top-level `:proxy` map. The timeouts of
-    that map also apply.
+    the upstream or the reader of the body pauses. While an input stream
+    body goes up, each chunk that the upstream takes starts the wait again,
+    so the limit covers each pause of the upload and then the wait for the
+    head after the last chunk. 0 sets no limit. Defaults to the
+    `:io-timeout-ms` of the top-level `:proxy` map. The timeouts of that map
+    also apply, so a stream that pauses longer than its `:io-timeout-ms`
+    fails the call too.
 
   Returns a Ring response map with `:status`, `:headers` and `:body`.
   Header names are in lower case. A repeated header, such as `set-cookie`,

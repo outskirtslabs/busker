@@ -18,6 +18,7 @@ This project uses https://www.taoensso.com/break-versioning[*Break Versioning*].
 * A request with `Expect: 100-continue` gets `100 Continue` when the handler first reads `:body`, also over HTTP/1.1. HTTP/1.1 clients now also receive other informational responses, such as `103 Early Hints`.
 * An HTTP/1.1 upload whose handler neither reads `:body` nor starts a response within `:http1-req-timeout` gets `408 Request Timeout`.
 * Add `ol.busker.client/request`, which calls an HTTP/1.1 or HTTPS upstream, or one on a Unix socket, from a Ring handler. libh2o runs the call on the event loop of the handler's request while the handler's virtual thread parks. The response body is an input stream that reads with backpressure, and a handler can return the response to its client unchanged. `:timeout-ms` limits the wait for the head and each pause of the body. A request holds at most 32 calls and an event loop 512. The end of the handler's request cancels its calls, and a reload or stop waits for the calls of running handlers.
+* `ol.busker.client/request` takes a `java.io.InputStream` as `:body` and streams it to the upstream as the upstream takes it, chunked or with a declared `content-length`, from a virtual thread of the call. A handler can forward `(:body req)` or a transformed stream of any size.
 * Update H2O to `d3e43fcf0` and BoringSSL to `0.20261105.0`.
 * Fix HTTP/3 forwarding loop prevention and source-address validation.
 * Require Zig 0.17.1 for native source builds.
