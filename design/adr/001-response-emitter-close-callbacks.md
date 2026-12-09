@@ -23,7 +23,7 @@ Stopping only the JVM response writer would prevent a final response while leavi
 
 ## Decision
 
-Each runtime generation uses a dedicated virtual-thread executor for response emitter close callbacks.
+Each runtime generation uses a dedicated virtual-thread executor for response emitter close callbacks and per-route `:on-log` access log callbacks.
 
 The request bridge passes its callback dispatcher to every emitter created for that generation.
 

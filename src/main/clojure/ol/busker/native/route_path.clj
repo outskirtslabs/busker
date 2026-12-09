@@ -1,24 +1,26 @@
 (ns ^:no-doc ol.busker.native.route-path
-  "FFM calls that register a route path with its filters and request
-  counters.
+  "FFM calls that register a route path with its filters, request counters
+  and access log callback.
 
-  The header commands and the counters are in the generation arena. H2O
-  reads the commands while it sets up a response, and the route loggers add
-  to the counters when H2O disposes a request. Both happen only while a
-  context of the generation is live, so the arena must close after every
-  context is disposed.
+  The header commands, the counters and the log upcall stub are in the
+  generation arena. H2O reads the commands while it sets up a response, and
+  the route loggers add to the counters and call the log stub when H2O
+  disposes a request. These happen only while a context of the generation is
+  live, so the arena must close after every context is disposed.
 
   ## Related Namespaces
 
   - [[ol.busker.route-headers]] compiles the header commands.
   - [[ol.busker.route-metrics]] reads the counters.
+  - [[ol.busker.route-log]] runs the `:on-log` callbacks.
   - [[ol.busker.generation.effects]] registers the routes."
   (:require
    [babashka.ffi :as ffi :refer [defcfn]]
    [ol.busker.native.loader])
   (:import
-   [java.lang.foreign MemorySegment]
-   [java.nio.charset StandardCharsets]))
+   [java.lang.foreign MemorySegment ValueLayout]
+   [java.nio.charset StandardCharsets]
+   [java.util Locale]))
 
 (set! *warn-on-reflection* true)
 
@@ -50,12 +52,79 @@
 
 (defcfn register-route-logger*
   "clj_h2o_register_route_logger"
-  [:pointer :pointer] :pointer)
+  [:pointer :pointer :int :pointer] :pointer)
 
 (defcfn route-metrics-size
   "Returns the native size of the counters of one route."
   "clj_route_metrics_size"
   [] :long)
+
+(defcfn log-event-size
+  "Returns the native size of `clj_route_log_event_t`."
+  "clj_route_log_event_size"
+  [] :long)
+
+;; Byte offsets of the fields of clj_route_log_event_t. A native test checks
+;; the size against the shim. Text field i (authority, method, original path,
+;; path) has its pointer at 16i and its length at 16i + 8.
+(def ^:no-doc ^:const log-event-bytes-sent-offset 64)
+(def ^:no-doc ^:const log-event-req-body-bytes-received-offset 72)
+(def ^:no-doc ^:const log-event-upstream-bytes-sent-offset 80)
+(def ^:no-doc ^:const log-event-upstream-bytes-received-offset 88)
+(def ^:no-doc ^:const log-event-duration-ns-offset 96)
+(def ^:no-doc ^:const log-event-route-index-offset 104)
+(def ^:no-doc ^:const log-event-status-offset 108)
+(def ^:no-doc ^:const log-event-http-version-offset 112)
+(def ^:no-doc ^:const log-event-size-bytes 120)
+
+(defn- event-text
+  "Copies text field `i` of `event` as UTF-8, or returns nil when it is empty
+  or its pointer is NULL."
+  [^MemorySegment event ^long i]
+  (let [length (.get event ValueLayout/JAVA_LONG (+ (* 16 i) 8))]
+    (when (pos? length)
+      (let [^MemorySegment ptr (.get event ValueLayout/ADDRESS (* 16 i))]
+        (when-not (ffi/null? ptr)
+          (String. ^bytes (.toArray (.reinterpret ptr length)
+                                    ValueLayout/JAVA_BYTE)
+                   StandardCharsets/UTF_8))))))
+
+(defn- protocol
+  "Returns the Ring `:protocol` of H2O's `req->version`, such as
+  \"HTTP/1.1\" for 0x101, or nil for 0."
+  [^long version]
+  (when (pos? version)
+    (str "HTTP/" (bit-shift-right version 8) "." (bit-and version 0xff))))
+
+(defn read-log-event
+  "Copies the access log event at `event-ptr` into a map. `route-ids` are
+  the route ids in route index order. Valid only in the log callback on the
+  worker thread, because H2O frees the request's strings when it returns."
+  [^MemorySegment event-ptr route-ids]
+  (let [event (.reinterpret event-ptr log-event-size-bytes)
+        long-at #(.get event ValueLayout/JAVA_LONG (long %))
+        int-at #(.get event ValueLayout/JAVA_INT (long %))
+        status (int-at log-event-status-offset)
+        ^String method (event-text event 1)]
+    {:route-id (nth route-ids (Integer/toUnsignedLong (int-at log-event-route-index-offset)))
+     :status (when-not (zero? status) status)
+     :request-method (some-> method (.toLowerCase Locale/ROOT) keyword)
+     :host (event-text event 0)
+     :original-uri (event-text event 2)
+     :uri (event-text event 3)
+     :protocol (protocol (int-at log-event-http-version-offset))
+     :bytes-sent (long-at log-event-bytes-sent-offset)
+     :req-body-bytes-received (long-at log-event-req-body-bytes-received-offset)
+     :upstream-bytes-sent (long-at log-event-upstream-bytes-sent-offset)
+     :upstream-bytes-received (long-at log-event-upstream-bytes-received-offset)
+     :duration-ns (long-at log-event-duration-ns-offset)}))
+
+(defn create-log-callback
+  "Returns a `clj_route_log_cb` stub in `arena` that calls `f` with the event
+  pointer on the worker thread. `f` must not throw, since the stub returns to
+  native code."
+  [arena f]
+  (ffi/callback arena f [:pointer] :void))
 
 (defn- utf8-length
   ^long [^String s]
@@ -105,14 +174,17 @@
 
 (defn register-route-path
   "Registers `path` as [[register-path]] does, with a logger that counts
-  each request in the counters of `route-index` in `route-metrics`. Returns
-  the path for the route's handler."
-  [hostconf-ptr path headers flat-config-ptr route-metrics route-index]
+  each request in the counters of `route-index` in `route-metrics`. When
+  `log-callback` is not NULL, the logger also passes each request's event to
+  it, from [[create-log-callback]]. Returns the path for the route's handler."
+  [hostconf-ptr path headers flat-config-ptr route-metrics route-index log-callback]
   (let [pathconf (register-path hostconf-ptr path headers flat-config-ptr)
         size (long (route-metrics-size))]
     (when (ffi/null? (register-route-logger*
                       pathconf
-                      (ffi/slice route-metrics (* size (long route-index)) size)))
+                      (ffi/slice route-metrics (* size (long route-index)) size)
+                      (int route-index)
+                      log-callback))
       (throw (ex-info "Could not register the native path of a route"
                       {:path path :route-index route-index})))
     pathconf))

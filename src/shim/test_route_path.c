@@ -1,5 +1,5 @@
-/* Check the header commands, filter order and request counters of a route
-   path. */
+/* Check the header commands, filter order, request counters and log callback
+   of a route path. */
 #include "route_path.c"
 #include "shim.c"
 #include <pthread.h>
@@ -120,8 +120,9 @@ static void test_registers_route_path(void) {
   CHECK(pathconf->_filters.size == 2);
   clj_route_metrics_t metrics = {0};
   clj_route_logger_t *logger =
-      clj_h2o_register_route_logger(pathconf, &metrics);
+      clj_h2o_register_route_logger(pathconf, &metrics, 3, NULL);
   CHECK(logger != NULL);
+  CHECK(logger->on_log == NULL);
   CHECK(pathconf->_loggers.size == 1);
   CHECK(pathconf->_loggers.entries[0] == &logger->super);
   clj_h2o_handler_t *handler =
@@ -208,6 +209,76 @@ static void test_duration_without_response_end(h2o_conn_t *conn) {
   CHECK(counter(&metrics, CLJ_ROUTE_METRIC_DURATION_NS) == 2000000000ULL);
 }
 
+static struct {
+  int calls;
+  clj_route_log_event_t event;
+  char authority[32], method[16], original_path[32], path[32];
+} logged;
+
+static void copy_text(char *dst, size_t size, h2o_iovec_t src) {
+  CHECK(src.len < size);
+  if (src.len != 0)
+    memcpy(dst, src.base, src.len);
+  dst[src.len] = '\0';
+}
+
+/* Copies the strings at once, as the JVM callback must: the test frees the
+   request after log_access returns. */
+static void record_event(const clj_route_log_event_t *event) {
+  logged.calls++;
+  logged.event = *event;
+  copy_text(logged.authority, sizeof(logged.authority), event->authority);
+  copy_text(logged.method, sizeof(logged.method), event->method);
+  copy_text(logged.original_path, sizeof(logged.original_path),
+            event->original_path);
+  copy_text(logged.path, sizeof(logged.path), event->path);
+}
+
+static void test_log_callback(h2o_conn_t *conn) {
+  clj_route_metrics_t metrics = {0};
+  clj_route_logger_t counting = {.super = {.log_access = log_route_access},
+                                 .metrics = &metrics};
+  logged.calls = 0;
+  log_request(&counting, fake_request(conn, 200, 10, 0, 1500));
+  CHECK(logged.calls == 0);
+
+  clj_route_logger_t logging = {.super = {.log_access = log_route_access},
+                                .metrics = &metrics,
+                                .route_index = 7,
+                                .on_log = record_event};
+  h2o_req_t *req = fake_request(conn, 502, 11, 5, 2500);
+  req->input.authority = h2o_iovec_init(H2O_STRLIT("api.example.com"));
+  req->input.method = h2o_iovec_init(H2O_STRLIT("POST"));
+  req->input.path = h2o_iovec_init(H2O_STRLIT("/v1/items?a=1"));
+  req->path = h2o_iovec_init(H2O_STRLIT("/internal/items?a=1"));
+  req->version = 0x200;
+  req->proxy_stats.bytes_written.total = 120;
+  req->proxy_stats.bytes_read.total = 340;
+  log_request(&logging, req);
+
+  CHECK(logged.calls == 1);
+  CHECK(logged.event.route_index == 7);
+  CHECK(logged.event.status == 502);
+  CHECK(logged.event.http_version == 0x200);
+  CHECK(logged.event.bytes_sent == 11);
+  CHECK(logged.event.req_body_bytes_received == 5);
+  CHECK(logged.event.upstream_bytes_sent == 120);
+  CHECK(logged.event.upstream_bytes_received == 340);
+  CHECK(logged.event.duration_ns == 2500000);
+  CHECK(strcmp(logged.authority, "api.example.com") == 0);
+  CHECK(strcmp(logged.method, "POST") == 0);
+  CHECK(strcmp(logged.original_path, "/v1/items?a=1") == 0);
+  CHECK(strcmp(logged.path, "/internal/items?a=1") == 0);
+  CHECK(counter(&metrics, CLJ_ROUTE_METRIC_REQUESTS) == 2);
+  CHECK(counter(&metrics, CLJ_ROUTE_METRIC_STATUS_5XX) == 1);
+
+  log_request(&logging, fake_request(conn, 0, 0, 0, 0));
+  CHECK(logged.calls == 2);
+  CHECK(logged.event.status == 0);
+  CHECK(logged.event.upstream_bytes_sent == 0);
+  CHECK(logged.event.authority.len == 0);
+}
+
 enum { WORKERS = 4, REQUESTS_PER_WORKER = 20000 };
 
 typedef struct {
@@ -259,6 +330,7 @@ int main(void) {
   h2o_conn_t conn = {.ctx = &context};
   test_counts_requests(&conn);
   test_duration_without_response_end(&conn);
+  test_log_callback(&conn);
   h2o_evloop_destroy(loop);
 
   test_concurrent_workers();

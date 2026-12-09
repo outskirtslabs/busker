@@ -345,6 +345,12 @@
    :default nil})
 (s/def ::handler function-ref?)
 
+(def on-log
+  {:key ::on-log
+   :doc "Function or qualified symbol that Busker calls with the access log event of each request of a route, on a virtual thread after the request ends."
+   :default nil})
+(s/def ::on-log function-ref?)
+
 (def headers
   {:key ::headers
    :doc "Static response header operations of a route: :set, :add, :merge and :unset."
@@ -363,6 +369,7 @@
    :default nil})
 (s/def ::route
   (s/keys :opt-un [::handler
+                   ::on-log
                    :ol.busker.specs.route/proxy
                    ::entrypoints
                    ::match

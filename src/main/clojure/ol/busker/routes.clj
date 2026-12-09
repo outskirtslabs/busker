@@ -40,7 +40,7 @@
   "/.well-known/acme-challenge")
 
 (def ^:private route-keys
-  #{:entrypoints :match :handler :proxy :headers})
+  #{:entrypoints :match :handler :proxy :headers :on-log})
 
 (def ^:private match-keys
   #{:host :path})

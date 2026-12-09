@@ -31,6 +31,7 @@
    [ol.busker.proxy-config :as proxy-config]
    [ol.busker.request :as request]
    [ol.busker.request-dispatch :as request-dispatch]
+   [ol.busker.route-log :as route-log]
    [ol.busker.tickets :as tickets]
    [ol.busker.wake-endpoint :as wake-endpoint]
    [taoensso.trove :as trove])
@@ -266,14 +267,20 @@
 (defn- register-routes
   "Registers the hostconfs and paths of the route table of `config`. Every
   user route path gets the route's static response headers, compression filter
-  and native request counters. Challenge paths get no headers or counters. A
-  `:handler` path passes its requests to the stubs of `request-callbacks`. A
-  `:proxy` path forwards them in C, with the client `SSL_CTX` of its trust
-  policy in `ssl-ctxs`. Returns the handler pointers of the Ring paths, the
-  route counters and the hosts array of each entrypoint."
-  [arena config-ptr flat-config-ptr request-callbacks ssl-ctxs config]
+  and native request counters. A route with `:on-log` also gets the log upcall
+  stub, which gives its events to `close-callback-dispatch`. Challenge paths
+  get no headers, counters or log. A `:handler` path passes its requests to
+  the stubs of `request-callbacks`. A `:proxy` path forwards them in C, with
+  the client `SSL_CTX` of its trust policy in `ssl-ctxs`. Returns the handler
+  pointers of the Ring paths, the route counters and the hosts array of each
+  entrypoint."
+  [arena config-ptr flat-config-ptr request-callbacks close-callback-dispatch ssl-ctxs config]
   (let [{:keys [route-ids route-headers challenge-index hostconfs entrypoints]} (config/route-table config)
         route-proxies (config/route-proxies config)
+        on-logs (into {}
+                      (keep-indexed (fn [i on-log] (when on-log [(nth route-ids i) on-log])))
+                      (config/route-on-logs config))
+        log-callback (route-log/create-callback arena route-ids on-logs close-callback-dispatch)
         header-commands (mapv #(route-path/create-header-commands arena %) route-headers)
         route-metrics (route-path/create-route-metrics arena (count route-ids))
         hostconf-ptrs (mapv #(register-hostconf config-ptr %) hostconfs)
@@ -287,7 +294,10 @@
                                                hostconf-ptr path
                                                (header-commands route-index)
                                                flat-config-ptr
-                                               route-metrics route-index)]
+                                               route-metrics route-index
+                                               (if (contains? on-logs (nth route-ids route-index))
+                                                 log-callback
+                                                 mem/null))]
                                  (if-let [route-proxy (nth route-proxies route-index)]
                                    (do (native-proxy/register! arena pathconf route-proxy
                                                                (ssl-ctxs (:tls route-proxy)))
@@ -333,7 +343,8 @@
              (fn [ssl-ctxs]
                (native-proxy/configure-global! config-ptr proxy-defaults
                                                (ssl-ctxs (:tls proxy-defaults)))
-               (register-routes arena config-ptr flat-config-ptr request-callbacks ssl-ctxs config)))]
+               (register-routes arena config-ptr flat-config-ptr request-callbacks
+                                close-callback-dispatch ssl-ctxs config)))]
         (assoc g
                ::g/config-ptr config-ptr
                ::g/entrypoint-hosts entrypoint-hosts

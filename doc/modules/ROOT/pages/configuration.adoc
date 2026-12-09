@@ -211,6 +211,8 @@ entrypoints only:
 - `:entrypoints` - Optional set of entrypoint ids where the route applies
   (default: all entrypoints).
 - `:headers` - Optional static response headers (see <<Route response headers>>).
+- `:on-log` - Optional access log function, var, or qualified symbol (see
+  <<Route access logs>>).
 
 Busker selects a route with libh2o's host and path matching before it calls
 any Clojure code:
@@ -305,6 +307,55 @@ and rejects `:set` or `:unset` on `vary` while compression is enabled (use
 `ol.busker/route-metrics` returns the request counters of each route, keyed by
 route id. libh2o counts each request of a route when it ends, without a call
 into the JVM. See xref:ROOT:api/ol-busker.adoc#route-metrics[`route-metrics`].
+
+=== Route access logs
+
+`:on-log` receives the access log event of each request of a route, on a
+virtual thread after the request ends. A slow or failing `:on-log` does not
+delay or change responses. Busker logs what it throws with Trove under
+`:ol.busker.route-log/on-log-failed`. A var or a symbol calls the current
+value of the var, so a REPL redefinition takes effect without a reload.
+
+[source,clojure]
+----
+(defn log-access [{:keys [route-id status request-method uri duration-ns]}]
+  (println route-id status request-method uri (quot duration-ns 1000000) "ms"))
+
+{:dispatch {:app {:handler my.app/handler
+                  :on-log my.app/log-access}
+            :api {:match {:host "api.example.com"}
+                  :proxy {:targets "http://127.0.0.1:9000"}
+                  :on-log my.app/log-access}}}
+----
+
+The event is a map with these keys:
+
+- `:route-id` - The id of the route.
+- `:status` - The response status, or nil when the exchange ended before a
+  response head, such as when the client disconnected.
+- `:request-method` - The method as a lower-case keyword, as in a Ring request.
+- `:host` - The request authority, the `Host` header or the `:authority` of
+  HTTP/2 and HTTP/3.
+- `:original-uri` - The raw request target (`req->input.path`) as the client
+  sent it, including any query string.
+- `:uri` - The request target (`req->path`) that the route served, including
+  any query string. It differs from `:original-uri` when libh2o processed the
+  request again with another path or query.
+- `:protocol` - `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`.
+- `:bytes-sent` - The body bytes of the response, without headers.
+- `:req-body-bytes-received` - The body bytes of the request.
+- `:upstream-bytes-sent` and `:upstream-bytes-received` - The bytes of the
+  upstream request and response, headers included, on a `:proxy` route. 0 on
+  other routes.
+- `:duration-ns` - The time from the start of the request to the end of the
+  response, or to the end of the exchange when it ended early.
+
+Generation retirement drains the `:on-log` calls of the retired generation up
+to the shutdown timeout (and interrupts callbacks that exceed it). A `reload!`
+retires the previous generation in the background, while `stop!` waits for
+retirement to finish. Do not call `ol.busker/stop!` synchronously on the same
+server from inside `:on-log`. Routes without `:on-log` make no call into the
+JVM when a request ends.
 
 === Reverse proxy routes
 

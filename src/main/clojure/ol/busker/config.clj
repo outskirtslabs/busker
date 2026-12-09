@@ -601,6 +601,9 @@
 (def ^:private route-handlers-key
   ::route-handlers)
 
+(def ^:private route-on-logs-key
+  ::route-on-logs)
+
 (def ^:private route-proxies-key
   ::route-proxies)
 
@@ -619,6 +622,15 @@
   "Returns the Ring handler of each route of `config`, in route index order."
   [config]
   (or (get config route-handlers-key)
+      (throw (ex-info "Config has not been compiled."
+                      {:config-keys (keys config)}))))
+
+(defn route-on-logs
+  "Returns the `:on-log` function of each route of `config`, in route index
+  order, or nil for a route without one. A symbol resolves to its var, so a
+  redefinition takes effect without a reload."
+  [config]
+  (or (get config route-on-logs-key)
       (throw (ex-info "Config has not been compiled."
                       {:config-keys (keys config)}))))
 
@@ -657,6 +669,9 @@
            route-handlers-key (mapv #(some-> (get-in config [:dispatch % :handler])
                                              (resolve-function-ref :handler))
                                     (:route-ids table))
+           route-on-logs-key (mapv #(some-> (get-in config [:dispatch % :on-log])
+                                            (resolve-function-ref :on-log))
+                                   (:route-ids table))
            proxy-defaults-key proxy-defaults
            route-proxies-key (mapv #(some->> (get-in config [:dispatch % :proxy])
                                              (proxy-config/compile-route proxy-defaults))

@@ -1,4 +1,32 @@
 #include "shim.h"
+#include <stddef.h>
+
+_Static_assert(sizeof(clj_route_log_event_t) == 120,
+               "FFM route log event size");
+_Static_assert(offsetof(clj_route_log_event_t, authority) == 0,
+               "FFM route log authority offset");
+_Static_assert(offsetof(clj_route_log_event_t, method) == 16,
+               "FFM route log method offset");
+_Static_assert(offsetof(clj_route_log_event_t, original_path) == 32,
+               "FFM route log original path offset");
+_Static_assert(offsetof(clj_route_log_event_t, path) == 48,
+               "FFM route log path offset");
+_Static_assert(offsetof(clj_route_log_event_t, bytes_sent) == 64,
+               "FFM route log bytes sent offset");
+_Static_assert(offsetof(clj_route_log_event_t, req_body_bytes_received) == 72,
+               "FFM route log req body bytes offset");
+_Static_assert(offsetof(clj_route_log_event_t, upstream_bytes_sent) == 80,
+               "FFM route log upstream sent offset");
+_Static_assert(offsetof(clj_route_log_event_t, upstream_bytes_received) == 88,
+               "FFM route log upstream received offset");
+_Static_assert(offsetof(clj_route_log_event_t, duration_ns) == 96,
+               "FFM route log duration offset");
+_Static_assert(offsetof(clj_route_log_event_t, route_index) == 104,
+               "FFM route log route index offset");
+_Static_assert(offsetof(clj_route_log_event_t, status) == 108,
+               "FFM route log status offset");
+_Static_assert(offsetof(clj_route_log_event_t, http_version) == 112,
+               "FFM route log http version offset");
 
 /* Static header commands live in one block of storage that the caller
  * allocates for the life of the global configuration:
@@ -122,10 +150,11 @@ static uint64_t request_duration_ns(h2o_req_t *req) {
 
 /* Runs on the worker loop in h2o_dispose_request, before req->pool is
    freed. Workers of one generation add to the same counters, so every update
-   is a relaxed atomic add with no JVM call. */
+   is a relaxed atomic add. Only a route with a log callback calls the JVM. */
 static void log_route_access(h2o_logger_t *super, h2o_req_t *req) {
   clj_route_logger_t *logger = (clj_route_logger_t *)super;
   _Atomic uint64_t *counters = logger->metrics->counters;
+  uint64_t duration_ns = request_duration_ns(req);
   atomic_fetch_add_explicit(&counters[CLJ_ROUTE_METRIC_REQUESTS], 1,
                             memory_order_relaxed);
   atomic_fetch_add_explicit(&counters[status_metric(req->res.status)], 1,
@@ -135,19 +164,41 @@ static void log_route_access(h2o_logger_t *super, h2o_req_t *req) {
   atomic_fetch_add_explicit(&counters[CLJ_ROUTE_METRIC_REQ_BODY_BYTES_RECEIVED],
                             req->req_body_bytes_received, memory_order_relaxed);
   atomic_fetch_add_explicit(&counters[CLJ_ROUTE_METRIC_DURATION_NS],
-                            request_duration_ns(req), memory_order_relaxed);
+                            duration_ns, memory_order_relaxed);
+  if (logger->on_log == NULL)
+    return;
+  clj_route_log_event_t event = {
+      .authority = req->input.authority,
+      .method = req->input.method,
+      .original_path = req->input.path,
+      .path = req->path,
+      .bytes_sent = req->bytes_sent,
+      .req_body_bytes_received = req->req_body_bytes_received,
+      .upstream_bytes_sent = req->proxy_stats.bytes_written.total,
+      .upstream_bytes_received = req->proxy_stats.bytes_read.total,
+      .duration_ns = duration_ns,
+      .route_index = logger->route_index,
+      .status = req->res.status,
+      .http_version = req->version,
+  };
+  logger->on_log(&event);
 }
 
 clj_route_logger_t *
 clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
-                              clj_route_metrics_t *metrics) {
+                              clj_route_metrics_t *metrics,
+                              uint32_t route_index, clj_route_log_cb on_log) {
   if (pathconf == NULL || metrics == NULL)
     return NULL;
   clj_route_logger_t *logger = (clj_route_logger_t *)h2o_create_logger(
       pathconf, sizeof(clj_route_logger_t));
   logger->super.log_access = log_route_access;
   logger->metrics = metrics;
+  logger->on_log = on_log;
+  logger->route_index = route_index;
   return logger;
 }
 
 size_t clj_route_metrics_size(void) { return sizeof(clj_route_metrics_t); }
+
+size_t clj_route_log_event_size(void) { return sizeof(clj_route_log_event_t); }

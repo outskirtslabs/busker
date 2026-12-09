@@ -387,6 +387,20 @@
       (is (= [#'ok-handler #'ok-handler]
              (cfg/route-handlers config))))))
 
+(deftest route-on-logs-test
+  (testing "on-log functions resolve in route index order, nil for a route without one"
+    (let [config (cfg/load! (assoc plain-and-tls
+                                   :dispatch {:b {:match {:path "/b"}
+                                                  :handler ok-handler
+                                                  :on-log 'ol.busker.routes-test/ok-handler}
+                                              :a {:handler ok-handler}}))]
+      (is (= {:a nil :b #'ok-handler}
+             (zipmap (:route-ids (cfg/route-table config)) (cfg/route-on-logs config))))))
+  (testing "rejects an :on-log that is not a function, var or qualified symbol"
+    (is (some (fn [{:keys [data]}]
+                (some #(= :on-log (last (:path %))) (:problems data)))
+              (errors {:app {:handler ok-handler :on-log "not a function"}})))))
+
 (deftest reload-snapshot-test
   (let [snapshot #(cfg/normalized-snapshot (assoc plain-and-tls :dispatch %))]
     (testing "new function values, vars and symbols for the same routes give the same snapshot"
@@ -402,6 +416,18 @@
     (testing "a var and its qualified symbol give the same snapshot"
       (is (= (snapshot {:app {:handler #'ok-handler}})
              (snapshot {:app {:handler 'ol.busker.routes-test/ok-handler}}))))
+    (testing "new :on-log function values give the same snapshot"
+      (is (= (snapshot {:app {:handler ok-handler :on-log (fn [_] :a)}})
+             (snapshot {:app {:handler ok-handler :on-log (fn [_] :b)}}))))
+    (testing "switching :on-log from one var to another gives a new snapshot"
+      (is (not= (snapshot {:app {:handler ok-handler :on-log #'ok-handler}})
+                (snapshot {:app {:handler ok-handler :on-log #'alt-handler}}))))
+    (testing "an :on-log var and its qualified symbol give the same snapshot"
+      (is (= (snapshot {:app {:handler ok-handler :on-log #'ok-handler}})
+             (snapshot {:app {:handler ok-handler :on-log 'ol.busker.routes-test/ok-handler}}))))
+    (testing "adding :on-log gives a new snapshot"
+      (is (not= (snapshot {:app {:handler ok-handler}})
+                (snapshot {:app {:handler ok-handler :on-log ok-handler}}))))
     (testing "a changed route match gives a new snapshot"
       (is (not= (snapshot {:app {:handler ok-handler}})
                 (snapshot {:app {:match {:path "/app"} :handler ok-handler}}))))))

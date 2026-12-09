@@ -743,17 +743,48 @@ typedef struct {
   _Atomic uint64_t counters[CLJ_ROUTE_METRIC_COUNT];
 } clj_route_metrics_t;
 
+/* The access log event of one request that a route logger gives to its log
+ * callback. The strings point into the request's memory pool, which H2O frees
+ * when the callback returns, so the callback must copy them. */
+typedef struct {
+  h2o_iovec_t authority;     /* req->input.authority */
+  h2o_iovec_t method;        /* req->input.method */
+  h2o_iovec_t original_path; /* req->input.path */
+  h2o_iovec_t path;          /* req->path */
+  uint64_t bytes_sent;
+  uint64_t req_body_bytes_received;
+  /* req->proxy_stats of the last upstream exchange, headers included. 0 when
+     the request was not proxied. */
+  uint64_t upstream_bytes_sent;
+  uint64_t upstream_bytes_received;
+  uint64_t duration_ns;
+  uint32_t route_index;
+  int32_t status;       /* 0 when the exchange ended before a response head */
+  int32_t http_version; /* req->version, such as 0x101 or 0x200 */
+} clj_route_log_event_t;
+
+/* Called on the worker loop. Must copy what it needs and return at once. */
+typedef void (*clj_route_log_cb)(const clj_route_log_event_t *event);
+
 typedef struct {
   h2o_logger_t super; /* Must be first member for safe casting */
   clj_route_metrics_t *metrics;
+  clj_route_log_cb on_log; /* NULL for a route without a log callback */
+  uint32_t route_index;
 } clj_route_logger_t;
 
 /* Adds to `pathconf` a logger that counts each request of the path in
- * `metrics` when H2O disposes it. `metrics` must stay allocated until every
- * context of the global configuration is disposed. */
+ * `metrics` when H2O disposes it. When `on_log` is not NULL, the logger also
+ * passes the event of each request, with `route_index`, to `on_log`. `metrics`
+ * and `on_log` must stay valid until every context of the global configuration
+ * is disposed. */
 clj_route_logger_t *clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
-                                                  clj_route_metrics_t *metrics);
+                                                  clj_route_metrics_t *metrics,
+                                                  uint32_t route_index,
+                                                  clj_route_log_cb on_log);
 
 size_t clj_route_metrics_size(void);
+
+size_t clj_route_log_event_size(void);
 
 #endif /* CLJ_H2O_SHIM_H */
