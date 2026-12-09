@@ -115,10 +115,7 @@
               context (pr-str [proto "/info" (:err result)])]
           (is (zero? (:exit result)) context)
           (is (= "ok" (:body result)) context)
-          ;; H2O sends no 1xx over HTTP/1.1 by default (send-informational: except-h1).
-          (is (= (cond->> [final]
-                   (not= :h1 proto)
-                   (cons [103 (sorted-set ["link" "</a>; rel=preload"] ["x-custom" "early"])]))
+          (is (= [[103 (sorted-set ["link" "</a>; rel=preload"] ["x-custom" "early"])] final]
                  (:heads result))
               context))
         (let [result (curl-heads proto port "/latin-1")]

@@ -211,11 +211,9 @@
               sent (heads case-name)]
           (is (zero? (:exit result)) context)
           (is (= "ok" (:body result)) context)
-          (is (= (cond
-                   (not= "info" shape) [[200 sent]]
-                   ;; H2O sends no 1xx over HTTP/1.1 by default (send-informational: except-h1).
-                   (= :h1 proto) [[200 [["x-final" "yes"]]]]
-                   :else [[103 sent] [200 [["x-final" "yes"]]]])
+          (is (= (if (= "info" shape)
+                   [[103 sent] [200 [["x-final" "yes"]]]]
+                   [[200 sent]])
                  (:heads result))
               context)
           (is (= (if (and fits (#{"fixed" "producer"} shape)) [1 0] [0 1]) paths) context)

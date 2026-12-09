@@ -19,24 +19,27 @@
    [java.nio ByteBuffer]
    [java.nio.channels Channels ReadableByteChannel]
    [java.util.concurrent ExecutorService LinkedBlockingQueue RejectedExecutionException]
-   [java.util.concurrent.atomic AtomicReference]
+   [java.util.concurrent.atomic AtomicBoolean AtomicReference]
    [ol.busker.internal.protocols Request]))
 
 (set! *warn-on-reflection* true)
 
 (defn create-write-req-channel
   "Creates a ReadableByteChannel + RequestBody for streaming request body.
-   proceed-callback is called after each chunk is fully consumed.
+   The first read calls `start-callback` once, before it waits for a chunk.
+   `proceed-callback` is called after each chunk is fully consumed.
+   `:started` is an AtomicBoolean that the first read sets.
 
    `:write-chunk` runs on the event-loop worker and never blocks. H2O delivers
    the next chunk only after proceed, so the queue holds at most one chunk and
    the EOF marker; `:write-chunk`, `:fail!` and `close` take `admission` only
    to check closure and enqueue, so close cannot slip in between and fill the
    queue. After `:fail!` every read throws an IOException with its cause."
-  [proceed-callback]
+  [start-callback proceed-callback]
   (let [queue (LinkedBlockingQueue. 2)
         eof-marker ::eof
         admission (Object.)
+        started (AtomicBoolean. false)
         closed? (volatile! false)
         failure (volatile! nil)
         failed! #(throw (IOException. "Request body delivery failed" ^Throwable @failure))
@@ -48,6 +51,8 @@
             (when @failure (failed!))
             (when @closed?
               (throw (java.nio.channels.ClosedChannelException.)))
+            (when (.compareAndSet started false true)
+              (start-callback))
 
             ;; Load next chunk if current is exhausted
             (when (or (nil? @current-buf)
@@ -88,6 +93,7 @@
             (vreset! current-buf nil)))]
 
     {:channel body-channel
+     :started started
      :write-chunk (fn [chunk is-last]
                     (locking admission
                       (when-not (or @closed? @failure)
@@ -107,13 +113,25 @@
                   (.offer queue eof-marker))))
      :input-stream (Channels/newInputStream body-channel)}))
 
+(defn- send-body-msg!
+  [worker msg]
+  (when (= :closed (pi/send-required-msg worker msg))
+    (throw (IOException. "Request worker closed"))))
+
 (defn set-req-body-channel
+  "Creates the request body channel. Its first read asks the worker to start
+  body delivery, so the handler can answer an upload without reading it."
   [worker module-id request-seq]
   (create-write-req-channel
-   (fn []
-     (when (= :closed
-              (pi/send-required-msg worker [:h2o/proceed-request module-id request-seq]))
-       (throw (java.io.IOException. "Request worker closed"))))))
+   #(send-body-msg! worker [:h2o/start-body-read module-id request-seq])
+   #(send-body-msg! worker [:h2o/proceed-request module-id request-seq])))
+
+(defn start-body-read!
+  "Starts native body delivery for `req` on its event-loop worker. Fails the
+  body when the response already ended the upload."
+  [req]
+  (when-not (zero? (h2o/start-body-read (:req-ctx-ptr req)))
+    ((:fail! (:write-req req)) (IOException. "Request body discarded"))))
 
 (defn run-handler
   "Run the handler given the ring request map. Must return a ring response map."

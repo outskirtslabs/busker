@@ -306,7 +306,14 @@
      :dispatch-request-seq          7
      :cleanup                       0
      :closing                       0
-     :response_started              0}))
+     :response_started              0
+     :body-state                    0
+     :continue-sent                 0
+     :informational-sent            0
+     :decision-timer                {:link-next (pointer)
+                                     :link-prev (pointer)
+                                     :expire-at 0
+                                     :cb        (pointer)}}))
 
 (def ^:private request-context-reader-offsets
   {:req                          0
@@ -325,7 +332,11 @@
    :dispatch-request-seq          224
    :cleanup                       232
    :closing                       236
-   :response_started              240})
+   :response_started              240
+   :body-state                    244
+   :continue-sent                 248
+   :informational-sent            252
+   :decision-timer                256})
 
 (def ^:private request-metadata-reader-offsets
   {:authority       0
@@ -392,11 +403,19 @@
             :value-length (ffi-byte-offset native/ffi-clj-header-t :value_len 1)}))))
 
 (deftest request-context-layout-test
-  (is (= 248 (ffi/sizeof native/ffi-clj-req-ctx-t)))
+  (is (= 288 (ffi/sizeof native/ffi-clj-req-ctx-t)))
   (doseq [[field expected-offset] request-context-reader-offsets]
-    (let [path (case field :meta [:meta :authority] :generator [:generator :proceed] field)
+    (let [path (case field
+                 :meta [:meta :authority]
+                 :generator [:generator :proceed]
+                 :decision-timer [:decision-timer :link-next]
+                 field)
           value (if (contains? #{:preferred-chunk-size :dispatch-module-id :dispatch-request-seq
-                                 :cleanup :closing :response_started} field) 1 (ffi/segment 1))]
+                                 :cleanup :closing :response_started :body-state :continue-sent
+                                 :informational-sent}
+                               field)
+                  1
+                  (ffi/segment 1))]
       (is (= expected-offset (ffi-byte-offset native/ffi-clj-req-ctx-t path value)))))
   (doseq [[field expected-offset] request-metadata-reader-offsets]
     (let [value (if (contains? #{:authority :method :path :remote_addr :scheme :headers} field)

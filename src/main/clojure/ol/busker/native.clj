@@ -157,7 +157,14 @@
             [:dispatch-request-seq :long]
             [:cleanup :int]
             [:closing :int]
-            [:response_started :int]]])
+            [:response_started :int]
+            [:body-state :int]
+            [:continue-sent :int]
+            [:informational-sent :int]
+            [:decision-timer [:struct [[:link-next :pointer]
+                                       [:link-prev :pointer]
+                                       [:expire-at :long]
+                                       [:cb :pointer]]]]]])
 
 (def ffi-clj-h2o-flat-globalconf-t
   [:struct [[:has_server_name :int]
@@ -387,7 +394,9 @@
   [:pointer :pointer :long] :void)
 
 (defcfn sendvec
-  "Send response data using sendvec. An error send resets an HTTP/3 stream."
+  "Sends response data for the request context. A final or error send first
+  ends an upload that the handler did not start to read. An error send resets
+  an HTTP/3 stream."
   "clj_h2o_sendvec"
   [:pointer :pointer :long :int] :void)
 
@@ -419,9 +428,15 @@
   [:pointer :int] :void)
 
 (defcfn proceed-req
-  "Call req->proceed_req to signal readiness for next request body chunk"
+  "Signals readiness for the next request body chunk of the request context."
   "clj_h2o_proceed_req"
   [:pointer] :void)
+
+(defcfn start-body-read
+  "Starts body delivery for the request context after the handler's first read.
+  Returns 0 when delivery started and -1 when the body is not available."
+  "clj_h2o_start_body_read"
+  [:pointer] :int)
 
 (defcfn install-request-dispatch
   "Installs scalar request identity and its stable body callback."

@@ -667,7 +667,7 @@
                         (locking (:lock st)
                           (swap! (:state_ st) assoc :started? true)))
                       (when-not (:cleaned? @(:state_ st))
-                        (h2o/sendvec (-> st :req :req-ctx :req) seg veccnt
+                        (h2o/sendvec (-> st :req :req-ctx-ptr) seg veccnt
                                      (cond (:error? flight) h2o/H2O_SEND_STATE_ERROR
                                            (:final? flight) h2o/H2O_SEND_STATE_FINAL
                                            :else h2o/H2O_SEND_STATE_IN_PROGRESS))))

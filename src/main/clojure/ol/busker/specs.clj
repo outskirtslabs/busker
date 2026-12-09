@@ -520,7 +520,7 @@
 
 (def http1-req-timeout
   {:key ::http1-req-timeout
-   :doc "HTTP/1.1 request timeout in milliseconds."
+   :doc "HTTP/1.1 request timeout in milliseconds. It also limits how long an upload waits for the handler to read `:body` or start a response."
    :default nil})
 (s/def ::http1-req-timeout pos-int?)
 

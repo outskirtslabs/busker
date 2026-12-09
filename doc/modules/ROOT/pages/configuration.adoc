@@ -88,7 +88,7 @@ either use their documented default or remain unset.
 | `:max-reprocesses` | Optional positive integer internal reprocess limit.
 | `:handshake-timeout` | Optional TLS handshake timeout in milliseconds.
 | `:max-spare-pipes` | Optional non-negative idle pipe cache limit.
-| `:http1-req-timeout` | Optional HTTP/1.1 request timeout in milliseconds.
+| `:http1-req-timeout` | Optional HTTP/1.1 request timeout in milliseconds, default 10000. It also limits how long an upload waits for the handler to read `:body` or start a response.
 | `:http1-req-io-timeout` | Optional HTTP/1.1 request I/O timeout in milliseconds. See <<HTTP/1 streaming timeouts>>.
 | `:http1-upgrade?` | Allow h2c upgrade, default `true`.
 | `:http1-req-io-timeout-while-generating?` | Also run `:http1-req-io-timeout` while a response waits for the application's next output, default `false`. See <<HTTP/1 streaming timeouts>>.

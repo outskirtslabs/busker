@@ -58,10 +58,22 @@ Busker's xref:api/ol-busker-middleware.adoc#wrap-reject-early-data[`wrap-reject-
 == Request bodies
 
 A handler reads `:body` as an `InputStream`.
+Busker receives no upload data past the protocol's buffers until the handler first reads `:body`.
+A handler can check the headers and answer, for example with `401`, without reading the upload.
 Busker requests another libh2o body chunk as the handler consumes the current chunk, so a slow reader does not make Busker read the whole upload into JVM memory first.
 A read may wait for the client.
 Busker runs each handler on a virtual thread, a lightweight JVM thread managed by the request executor for that runtime generation.
 Busker does not run the handler on the event loop thread that drives socket I/O.
+
+When a response ends before the handler reads `:body`, Busker stops the upload.
+Over HTTP/1.1 it sends the response with `Connection: close` and closes the connection.
+Over HTTP/2 and HTTP/3 it ends only the request's stream.
+A later read of that body throws an `IOException`.
+A handler that starts a streaming response can still read `:body` while the response is open. Over HTTP/1.1 the connection then closes after the response.
+
+For a request with `Expect: 100-continue`, the first read sends one `100 Continue`, unless the response has already started. A handler that answers without reading sends none.
+
+An HTTP/1.1 upload stops while it waits for the handler. When the handler neither reads `:body` nor starts a response within `:http1-req-timeout` (default 10 s), Busker answers `408 Request Timeout` and closes the connection.
 
 The stream is single-use and closes when the request ends or the client disconnects.
 Busker does not parse form, multipart, or other request data into parameters.

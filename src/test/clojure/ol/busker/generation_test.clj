@@ -1956,8 +1956,8 @@
                         :active (deliver active-cleanup_ true)
                         nil))))]
     (with-redefs [request/create-write-req-channel
-                  (fn [proceed-callback]
-                    (update (create-write-req-channel proceed-callback)
+                  (fn [start-callback proceed-callback]
+                    (update (create-write-req-channel start-callback proceed-callback)
                             :write-chunk
                             (fn [write-chunk]
                               (fn [chunk is-last]

@@ -18,7 +18,7 @@
    [java.net Socket]
    [java.nio.charset StandardCharsets]
    [java.util.concurrent AbstractExecutorService]
-   [java.util.concurrent.atomic AtomicReference]))
+   [java.util.concurrent.atomic AtomicBoolean AtomicReference]))
 
 (deftest request-construction-preserves-context-and-worker-services
   (doseq [method [:post nil]]
@@ -136,19 +136,35 @@
 (deftest closed-required-proceed-fails-request-body-read
   (let [calls_ (atom [])]
     (with-redefs [pi/send-required-msg
-                  (fn [worker message]
+                  (fn [worker [op :as message]]
                     (swap! calls_ conj [worker message])
-                    :closed)]
+                    (if (= :h2o/start-body-read op) :accepted :closed))]
       (let [{:keys [input-stream write-chunk]}
             (request/set-req-body-channel :worker 7 11)]
         (write-chunk (byte-array [(byte 65)]) false)
         (is (thrown-with-msg? java.io.IOException #"Request worker closed"
                               (.read input-stream)))
-        (is (= [[:worker [:h2o/proceed-request 7 11]]] @calls_))))))
+        (is (= [[:worker [:h2o/start-body-read 7 11]]
+                [:worker [:h2o/proceed-request 7 11]]]
+               @calls_))))))
+
+(deftest body-read-starts-once-on-the-first-read-test
+  (let [starts_ (atom 0)
+        {:keys [input-stream write-chunk ^AtomicBoolean started]}
+        (request/create-write-req-channel #(swap! starts_ inc) (fn [] nil))]
+    (is (false? (.get started)))
+    (is (zero? @starts_) "Creating the body does not start delivery.")
+    (write-chunk (.getBytes "ab" StandardCharsets/UTF_8) true)
+    (is (= (int \a) (.read input-stream)))
+    (is (= (int \b) (.read input-stream)))
+    (is (= -1 (.read input-stream)))
+    (is (true? (.get started)))
+    (is (= 1 @starts_))))
+
 (deftest write-request-channel-final-chunk-test
   (testing "a final chunk and EOF can be delivered before the handler reads"
     (let [{:keys [input-stream write-chunk]}
-          (request/create-write-req-channel (fn [] nil))
+          (request/create-write-req-channel (fn [] nil) (fn [] nil))
           write-result (future
                          (write-chunk (.getBytes "abc" StandardCharsets/UTF_8) true)
                          :done)]
@@ -162,12 +178,38 @@
 (deftest write-request-channel-empty-final-chunk-test
   (testing "empty final chunks do not occupy the body queue"
     (let [{:keys [input-stream write-chunk]}
-          (request/create-write-req-channel (fn [] nil))
+          (request/create-write-req-channel (fn [] nil) (fn [] nil))
           write-result (future
                          (write-chunk (byte-array 0) true)
                          :done)]
       (is (= :done (deref write-result 1000 :blocked)))
       (is (= -1 (.read input-stream))))))
+
+(deftest first-read-versus-close-distinction-test
+  (testing "a read started after channel close throws ClosedChannelException"
+    (let [{:keys [input-stream]}
+          (request/create-write-req-channel (fn [] nil) (fn [] nil))]
+      (.close input-stream)
+      (is (thrown? java.nio.channels.ClosedChannelException (.read input-stream)))))
+
+  (testing "a reader parked in take after queueing activation wakes with EOF when close wins"
+    (let [activated (promise)
+          result (promise)
+          {:keys [input-stream]}
+          (request/create-write-req-channel #(deliver activated true) (fn [] nil))
+          reader (Thread. (fn [] (deliver result (.read ^java.io.InputStream input-stream))))]
+      (.start reader)
+      (is (true? (deref activated 1000 false)))
+      (let [deadline (+ (System/nanoTime) 1000000000)]
+        (while (and (not= Thread$State/WAITING (.getState reader))
+                    (< (System/nanoTime) deadline))
+          (Thread/sleep 1)))
+      (is (= Thread$State/WAITING (.getState reader)))
+      (.close ^java.io.InputStream input-stream)
+      (is (= -1 (deref result 1000 :blocked)))
+      (.join reader 1000)
+      (is (thrown? java.nio.channels.ClosedChannelException
+                   (.read ^java.io.InputStream input-stream))))))
 
 (defn- raw-request-headers
   "Sends a GET with the extra `header-lines` to `port` and returns the response body."
@@ -220,13 +262,13 @@
     (not (.isAlive thread))))
 
 (deftest write-chunk-does-not-block-when-the-body-queue-is-full-test
-  (let [{:keys [write-chunk]} (request/create-write-req-channel (fn [] nil))]
+  (let [{:keys [write-chunk]} (request/create-write-req-channel (fn [] nil) (fn [] nil))]
     (write-chunk (byte-array [(byte 1)]) false)
     (is (finishes-within? 1000 #(write-chunk (byte-array [(byte 2)]) true))
         "A chunk delivered without the previous one being read must not block the worker")))
 
 (deftest write-chunk-after-close-is-dropped-test
-  (let [{:keys [channel write-chunk]} (request/create-write-req-channel (fn [] nil))]
+  (let [{:keys [channel write-chunk]} (request/create-write-req-channel (fn [] nil) (fn [] nil))]
     (.close ^java.nio.channels.Channel channel)
     (is (finishes-within? 1000 #(write-chunk (byte-array [(byte 1)]) true)))
     (is (thrown? java.nio.channels.ClosedChannelException
@@ -236,7 +278,7 @@
 (deftest close-racing-a-final-chunk-does-not-block-the-writer-test
   (let [blocked (atom 0)]
     (dotimes [_ 2000]
-      (let [{:keys [channel write-chunk]} (request/create-write-req-channel (fn [] nil))
+      (let [{:keys [channel write-chunk]} (request/create-write-req-channel (fn [] nil) (fn [] nil))
             barrier (java.util.concurrent.CyclicBarrier. 2)
             writer (doto (Thread. (fn []
                                     (.await barrier)

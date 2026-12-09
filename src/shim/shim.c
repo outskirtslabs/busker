@@ -40,7 +40,7 @@
 #define explicit_bzero(s, n) OPENSSL_cleanse(s, n)
 #endif
 
-_Static_assert(sizeof(clj_req_ctx_t) == 248, "FFM request context size");
+_Static_assert(sizeof(clj_req_ctx_t) == 288, "FFM request context size");
 _Static_assert(offsetof(clj_req_meta_t, entrypoint) == 104,
                "FFM request entrypoint offset");
 _Static_assert(offsetof(clj_req_meta_t, route_index) == 108,
@@ -54,6 +54,12 @@ _Static_assert(offsetof(clj_req_ctx_t, on_response_generator_proceed) == 192,
                "FFM proceed callback offset");
 _Static_assert(offsetof(clj_req_ctx_t, on_response_generator_stop) == 200,
                "FFM stop callback offset");
+_Static_assert(offsetof(clj_req_ctx_t, body_state) == 244,
+               "FFM body state offset");
+_Static_assert(offsetof(clj_req_ctx_t, informational_sent) == 252,
+               "FFM informational sent offset");
+_Static_assert(offsetof(clj_req_ctx_t, decision_timer) == 256,
+               "FFM decision timer offset");
 
 /* Global connection limit counter and maximum.
    Process-global, shared across all workers and listeners in the same JVM.
@@ -594,6 +600,7 @@ static const char *status_reason_phrase(int status) {
   switch (status) {
   case 100: return "Continue";
   case 101: return "Switching Protocols";
+  case 103: return "Early Hints";
   case 200: return "OK";
   case 201: return "Created";
   case 202: return "Accepted";
@@ -645,20 +652,55 @@ static const char *status_reason_phrase(int status) {
   }
 }
 
+static void arm_body_io_timeout(clj_req_ctx_t *ctx);
+
+static void send_informational_response(clj_req_ctx_t *ctx, int status,
+                                        const clj_header_t *headers,
+                                        size_t headers_len) {
+  h2o_req_t *req = ctx->req;
+  req->res.status = status;
+  req->res.reason = status_reason_phrase(status);
+  copy_headers_to_response(req, headers, headers_len);
+  if (status == 100) {
+    /* libh2o's h2o_send_informational skips all 1xx when No-Early-Hints: 1 is
+       present, not only 103. Invoke the transport callback directly for 100
+       Continue while still running on_informational filters and clearing the
+       informational response fields afterward. */
+    if (req->_ostr_top != NULL && req->_ostr_top->send_informational != NULL) {
+      ctx->informational_sent = 1;
+      for (size_t i = 0; i != req->num_filters; ++i) {
+        h2o_filter_t *filter = req->filters[i];
+        if (filter->on_informational != NULL)
+          filter->on_informational(filter, req);
+      }
+      req->_ostr_top->send_informational(req->_ostr_top, req);
+    }
+    req->res.status = 0;
+    req->res.headers = (h2o_headers_t){NULL, 0, 0};
+  } else {
+    if (req->_ostr_top != NULL && req->_ostr_top->send_informational != NULL)
+      ctx->informational_sent = 1;
+    h2o_send_informational(req);
+  }
+  if (ctx->body_state == CLJ_BODY_AWAITING_CHUNK)
+    arm_body_io_timeout(ctx);
+}
+
 void clj_h2o_send_informational(clj_req_ctx_t *ctx, int status,
                                 const clj_header_t *headers,
                                 size_t headers_len) {
 
-  if (!ctx || !ctx->req)
+  if (!ctx || !ctx->req || ctx->response_started ||
+      ctx->req->_generator != NULL)
     return;
 
-  h2o_req_t *req = ctx->req;
+  if (status == 100) {
+    if (ctx->continue_sent)
+      return;
+    ctx->continue_sent = 1;
+  }
 
-  req->res.status = status;
-
-  copy_headers_to_response(req, headers, headers_len);
-
-  h2o_send_informational(req);
+  send_informational_response(ctx, status, headers, headers_len);
 }
 
 size_t clj_h2o_start_response(
@@ -689,6 +731,13 @@ size_t clj_h2o_start_response(
   ctx->on_response_generator_proceed = on_response_generator_proceed;
   ctx->on_response_generator_stop = on_response_generator_stop;
   ctx->response_started = 1;
+  if (ctx->body_state != CLJ_BODY_AWAITING_CHUNK)
+    h2o_timer_unlink(&ctx->decision_timer);
+  /* The handler can still read the upload after a streaming head. HTTP/1.1
+     cannot reuse a connection whose upload the response may leave unread. */
+  if (ctx->body_state == CLJ_BODY_UNREAD && req->proceed_req != NULL &&
+      req->version < 0x200)
+    req->http1_is_persistent = 0;
   h2o_start_response(req, &ctx->generator);
   return req->preferred_chunk_size;
 }
@@ -909,6 +958,7 @@ static void cleanup_request(void *ptr) {
     return;
 
   clj_req_ctx_t *const ctx = (clj_req_ctx_t *)ptr;
+  h2o_timer_unlink(&ctx->decision_timer);
   if (ctx->cleanup)
     return;
   clj_request_cleanup_cb cleanup = ctx->on_request_cleanup;
@@ -955,10 +1005,9 @@ static void on_body_failure_timer(h2o_timer_t *timer) {
     failure->req->proceed_req(failure->req, "request body delivery failed");
 }
 
-/* Inside on_req, proceed_req with an error can free the request on HTTP/2
-   while H2O still uses it, so it runs from a zero-delay timer, as H2O's
-   deferred request actions do (lib/core/request.c). Request-pool disposal
-   unlinks the timer. */
+/* proceed_req with an error can free the request on HTTP/2 while H2O still
+   uses it, so it runs from a zero-delay timer, as H2O's deferred request
+   actions do (lib/core/request.c). Request-pool disposal unlinks the timer. */
 static void fail_body_after_handler(h2o_req_t *req) {
   clj_body_failure_t *failure = h2o_mem_alloc_shared(
       &req->pool, sizeof(*failure), dispose_body_failure);
@@ -997,11 +1046,185 @@ static int clj_body_write_callback(void *self, int is_end_stream) {
       ctx->dispatch_request_seq == 0 || ctx->on_request_body_chunk == NULL)
     return 1;
 
+  h2o_timer_unlink(&ctx->decision_timer);
+  ctx->body_state = CLJ_BODY_READING;
+  if (is_end_stream)
+    ctx->informational_sent = 0;
+
   if (deliver_body_chunk(ctx, is_end_stream) != 0) {
     detach_after_body_failure(ctx);
-    /* HTTP/1 answers 502 or ends the connection after the response; HTTP/2
+    /* HTTP/1 answers 502 or ends the connection after the response. HTTP/2
        and HTTP/3 reset the stream. */
     return 1;
+  }
+  return 0;
+}
+
+/* Closes a stalled HTTP/1.1 connection whose in-flight 1xx write lost
+   libh2o's write timer when proceed_req(err) cleared connection timers.
+   Once libh2o starts writing the final response, timestamps.response_start_at
+   becomes non-null and libh2o arms its normal write progress timer, so this
+   watchdog becomes a no-op. */
+static void on_write_io_timeout(h2o_timer_t *timer) {
+  clj_req_ctx_t *ctx =
+      H2O_STRUCT_FROM_MEMBER(clj_req_ctx_t, decision_timer, timer);
+  h2o_req_t *req = ctx->req;
+  if (req == NULL || !h2o_timeval_is_null(&req->timestamps.response_start_at))
+    return;
+  if (req->conn == NULL || req->conn->callbacks == NULL ||
+      req->conn->callbacks->close_idle_connection == NULL)
+    return;
+  req->conn->callbacks->close_idle_connection(req->conn);
+}
+
+static void arm_write_io_timeout(clj_req_ctx_t *ctx) {
+  h2o_req_t *req = ctx->req;
+  if (req == NULL || req->version >= 0x200 || !ctx->informational_sent)
+    return;
+  uint64_t timeout = req->conn->ctx->globalconf->http1.req_io_timeout;
+  if (timeout == 0)
+    return;
+  h2o_timer_unlink(&ctx->decision_timer);
+  ctx->decision_timer.cb = on_write_io_timeout;
+  h2o_timer_link(req->conn->ctx->loop, timeout, &ctx->decision_timer);
+}
+
+/* Ends an upload whose response ends before the handler reads it. HTTP/1.1
+   closes the connection after the response. HTTP/2 resets the stream with
+   NO_ERROR after the response, as lib/core/proxy.c does for an early upstream
+   response. HTTP/3 sends STOP_SENDING itself, and an error here would reset the
+   response. Call it after h2o_start_response and before the final send. */
+static void end_unread_body(clj_req_ctx_t *ctx) {
+  h2o_req_t *req = ctx->req;
+  h2o_timer_unlink(&ctx->decision_timer);
+  if (ctx->body_state != CLJ_BODY_UNREAD || req->proceed_req == NULL)
+    return;
+  ctx->body_state = CLJ_BODY_DISCARDED;
+  if (req->version < 0x200) {
+    req->http1_is_persistent = 0;
+    req->proceed_req(req, "request body discarded");
+    arm_write_io_timeout(ctx);
+  } else if (req->version < 0x300) {
+    req->proceed_req(req, h2o_httpclient_error_is_eos);
+  }
+}
+
+/* Sends a 408 timeout response and closes the connection. Starting the 408
+   before calling proceed_req keeps req->_generator non-NULL so libh2o does not
+   replace the queued 408 with a 502 when an earlier 1xx write is still in
+   flight. */
+static void send_timeout_408(clj_req_ctx_t *ctx, const char *err_reason) {
+  h2o_req_t *req = ctx->req;
+  cleanup_request(ctx);
+  if (ctx->response_started) {
+    if (req->proceed_req != NULL) {
+      req->http1_is_persistent = 0;
+      req->proceed_req(req, err_reason);
+      arm_write_io_timeout(ctx);
+    }
+    if (req->_generator != NULL)
+      h2o_sendvec(req, NULL, 0, H2O_SEND_STATE_ERROR);
+    return;
+  }
+  ctx->response_started = 1;
+  ctx->body_state = CLJ_BODY_DISCARDED;
+  req->http1_is_persistent = 0;
+  static const char body_text[] = "Request Timeout";
+  h2o_iovec_t body = h2o_iovec_init(body_text, sizeof(body_text) - 1);
+  bool allows_body =
+      !h2o_memis(req->input.method.base, req->input.method.len,
+                 H2O_STRLIT("HEAD"));
+  req->res.status = 408;
+  req->res.reason = "Request Timeout";
+  req->res.content_length = body.len;
+  req->compress_hint = H2O_COMPRESS_HINT_DISABLE;
+  h2o_add_header(&req->pool, &req->res.headers, H2O_TOKEN_CONTENT_TYPE, NULL,
+                 H2O_STRLIT("text/plain; charset=utf-8"));
+  add_date_unless_set(req);
+  ctx->generator.proceed = NULL;
+  ctx->generator.stop = NULL;
+  h2o_start_response(req, &ctx->generator);
+  if (req->proceed_req != NULL) {
+    req->proceed_req(req, err_reason);
+    arm_write_io_timeout(ctx);
+  }
+  h2o_send(req, allows_body ? &body : NULL, allows_body ? 1 : 0,
+           H2O_SEND_STATE_FINAL);
+}
+
+/* HTTP/1.1 stops reading an upload and clears its timers until the handler
+   reads or responds. The handler did neither in time, so H2O answers 408 and
+   closes the connection. Busker lets go of the request first. */
+static void on_decision_timeout(h2o_timer_t *timer) {
+  clj_req_ctx_t *ctx =
+      H2O_STRUCT_FROM_MEMBER(clj_req_ctx_t, decision_timer, timer);
+  send_timeout_408(ctx, "request decision timed out");
+}
+
+static void on_body_io_timeout(h2o_timer_t *timer) {
+  clj_req_ctx_t *ctx =
+      H2O_STRUCT_FROM_MEMBER(clj_req_ctx_t, decision_timer, timer);
+  send_timeout_408(ctx, "request body io timed out");
+}
+
+/* libh2o clears its connection I/O timer when an HTTP/1.1 1xx write completes
+   (lib/http1.c, on_send_informational_complete), which cancels the upload read
+   I/O timer that proceed_req just armed. Reuse decision_timer as an HTTP/1.1
+   upload I/O watchdog whenever an informational response was sent. */
+static void arm_body_io_timeout(clj_req_ctx_t *ctx) {
+  h2o_req_t *req = ctx->req;
+  if (req == NULL || req->version >= 0x200 || !ctx->informational_sent ||
+      req->proceed_req == NULL)
+    return;
+  uint64_t timeout = req->conn->ctx->globalconf->http1.req_io_timeout;
+  if (timeout == 0)
+    return;
+  h2o_timer_unlink(&ctx->decision_timer);
+  ctx->decision_timer.cb = on_body_io_timeout;
+  h2o_timer_link(req->conn->ctx->loop, timeout, &ctx->decision_timer);
+}
+
+static bool expects_continue(h2o_req_t *req) {
+  ssize_t index = h2o_find_header(&req->headers, H2O_TOKEN_EXPECT, -1);
+  return index != -1 &&
+         h2o_lcstris(req->headers.entries[index].value.base,
+                     req->headers.entries[index].value.len,
+                     H2O_STRLIT("100-continue"));
+}
+
+int clj_h2o_start_body_read(clj_req_ctx_t *ctx) {
+  if (ctx == NULL || ctx->cleanup || ctx->on_request_body_chunk == NULL ||
+      ctx->body_state != CLJ_BODY_UNREAD)
+    return -1;
+
+  h2o_req_t *req = ctx->req;
+  ctx->body_state = CLJ_BODY_READING;
+  h2o_timer_unlink(&ctx->decision_timer);
+  if (!ctx->continue_sent && !ctx->response_started &&
+      req->_generator == NULL && expects_continue(req)) {
+    ctx->continue_sent = 1;
+    send_informational_response(ctx, 100, NULL, 0);
+  }
+
+  /* HTTP/2 can receive the rest of the body while the handler decides. It
+     then clears proceed_req and keeps the whole body in req->entity. */
+  if (req->proceed_req != NULL) {
+    req->write_req.cb = clj_body_write_callback;
+    req->write_req.ctx = ctx;
+    if (req->entity.len == 0) {
+      ctx->body_state = CLJ_BODY_AWAITING_CHUNK;
+      req->proceed_req(req, NULL);
+      arm_body_io_timeout(ctx);
+    } else if (deliver_body_chunk(ctx, 0) != 0) {
+      detach_after_body_failure(ctx);
+      fail_body_after_handler(req);
+    }
+  } else if (deliver_body_chunk(ctx, 1) != 0) {
+    bool response_started = ctx->response_started;
+    detach_after_body_failure(ctx);
+    if (!response_started)
+      h2o_send_error_502(req, "Bad Gateway", "Bad Gateway",
+                         H2O_SEND_ERROR_HTTP1_CLOSE_CONNECTION);
   }
   return 0;
 }
@@ -1022,6 +1245,7 @@ static int request_handler(h2o_handler_t *self, h2o_req_t *req) {
       h2o_mem_alloc_shared(&req->pool, sizeof(*ctx), cleanup_request);
   memset(ctx, 0, sizeof(*ctx));
   ctx->req = req;
+  h2o_timer_init(&ctx->decision_timer, on_decision_timeout);
 
   ctx->preferred_chunk_size = req->preferred_chunk_size;
   ctx->cleanup = 0;
@@ -1051,23 +1275,11 @@ static int request_handler(h2o_handler_t *self, h2o_req_t *req) {
     return 0;
   }
 
-  if (ctx->meta.has_body && ctx->on_request_body_chunk != NULL) {
-    if (req->proceed_req != NULL) {
-      req->write_req.cb = clj_body_write_callback;
-      req->write_req.ctx = ctx;
-      if (req->entity.base == NULL || req->entity.len == 0) {
-        req->proceed_req(req, NULL);
-      } else if (deliver_body_chunk(ctx, 0) != 0) {
-        detach_after_body_failure(ctx);
-        fail_body_after_handler(req);
-      }
-    } else if (req->entity.base != NULL &&
-               deliver_body_chunk(ctx, 1) != 0) {
-      detach_after_body_failure(ctx);
-      h2o_send_error_502(req, "Bad Gateway", "Bad Gateway",
-                         H2O_SEND_ERROR_HTTP1_CLOSE_CONNECTION);
-    }
-  }
+  if (ctx->on_request_body_chunk != NULL && req->proceed_req != NULL &&
+      req->version < 0x200)
+    h2o_timer_link(req->conn->ctx->loop,
+                   req->conn->ctx->globalconf->http1.req_timeout,
+                   &ctx->decision_timer);
   return 0;
 }
 
@@ -1116,9 +1328,13 @@ int clj_h2o_install_request_dispatch(
   return 1;
 }
 
-void clj_h2o_proceed_req(h2o_req_t *req) {
-  if (req && req->proceed_req)
-    req->proceed_req(req, NULL);
+void clj_h2o_proceed_req(clj_req_ctx_t *ctx) {
+  if (ctx == NULL || ctx->cleanup || ctx->req == NULL ||
+      ctx->req->proceed_req == NULL)
+    return;
+  ctx->body_state = CLJ_BODY_AWAITING_CHUNK;
+  ctx->req->proceed_req(ctx->req, NULL);
+  arm_body_io_timeout(ctx);
 }
 
 /* The request stream of an HTTP/3 request whose send side is open, or NULL.
@@ -1146,8 +1362,11 @@ static quicly_stream_t *open_http3_stream(h2o_req_t *req) {
 /* h2o_sendvec. H2O's HTTP/3 server ends the stream with FIN on an error send
    (lib/http3/server.c, do_send). Reset the stream after that send, which
    expects an open send side, so that an HTTP/3 client sees the failure. */
-void clj_h2o_sendvec(h2o_req_t *req, h2o_sendvec_t *bufs, size_t bufcnt,
+void clj_h2o_sendvec(clj_req_ctx_t *ctx, h2o_sendvec_t *bufs, size_t bufcnt,
                      h2o_send_state_t state) {
+  h2o_req_t *req = ctx->req;
+  if (!h2o_send_state_is_in_progress(state))
+    end_unread_body(ctx);
   quicly_stream_t *stream =
       state == H2O_SEND_STATE_ERROR ? open_http3_stream(req) : NULL;
   if (stream == NULL) {
@@ -1166,7 +1385,7 @@ int clj_h2o_cancel_request(clj_req_ctx_t *ctx) {
   if (!ctx || !ctx->req)
     return 0;
   if (ctx->req->_generator != NULL) {
-    clj_h2o_sendvec(ctx->req, NULL, 0, H2O_SEND_STATE_ERROR);
+    clj_h2o_sendvec(ctx, NULL, 0, H2O_SEND_STATE_ERROR);
   }
   return 1;
 }
@@ -1402,6 +1621,7 @@ static void send_retained_fixed(clj_req_ctx_t *ctx,
   ctx->fixed_slot = slot;
   ctx->fixed_claim = data->claim_token;
   h2o_start_response(req, &ctx->generator);
+  end_unread_body(ctx);
   h2o_send(req, allows_body ? &body : NULL, allows_body ? 1 : 0,
            H2O_SEND_STATE_FINAL);
   /* Request cleanup can release and recycle the slot during h2o_send. */
@@ -1754,6 +1974,9 @@ void clj_h2o_create_globalconf(h2o_globalconf_t *conf,
      timeout covers request receipt and each response write. The flat
      configuration can turn the timeout on while generating. */
   conf->http1.req_io_timeout_while_generating = 0;
+  /* H2O's default leaves out HTTP/1.1, which then cannot send the
+     `100 Continue` of a lazy body read. */
+  conf->send_informational_mode = H2O_SEND_INFORMATIONAL_MODE_ALL;
 
   if (flat != NULL)
     clj_h2o_apply_flat_config(conf, flat);

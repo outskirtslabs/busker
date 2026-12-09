@@ -360,7 +360,7 @@
 
 (deftest failed-request-body-wakes-the-reader-with-an-ioexception
   (let [{:keys [write-chunk fail! ^InputStream input-stream]}
-        (request/create-write-req-channel (fn [] nil))
+        (request/create-write-req-channel (fn [] nil) (fn [] nil))
         cause (IllegalStateException. "chunk failed")
         reader (future (try (.read input-stream) (catch IOException e e)))]
     (Thread/sleep 100)
@@ -381,9 +381,9 @@
   length and end flag in `failed-chunk_`."
   [n failed-chunk_]
   (let [create request/create-write-req-channel]
-    (fn [proceed-callback]
+    (fn [start-callback proceed-callback]
       (let [calls (AtomicLong.)]
-        (update (create proceed-callback) :write-chunk
+        (update (create start-callback proceed-callback) :write-chunk
                 (fn [write-chunk]
                   (fn [chunk is-last]
                     (if (= n (.incrementAndGet calls))

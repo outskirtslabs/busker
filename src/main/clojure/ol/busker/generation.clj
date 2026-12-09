@@ -40,6 +40,7 @@
    [ol.busker.lifecycle.generation :as gen]
    [ol.busker.listen :as listen]
    [ol.busker.native :as h2o]
+   [ol.busker.request :as request]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.response-queue :as rq]
    [ol.busker.route-metrics :as route-metrics]
@@ -92,7 +93,11 @@
     (let [[module-id request-seq] args]
       (with-live-request module-id request-seq
         (fn [req]
-          (h2o/proceed-req (:req (:req-ctx req))))))
+          (h2o/proceed-req (:req-ctx-ptr req)))))
+
+    :h2o/start-body-read
+    (let [[module-id request-seq] args]
+      (with-live-request module-id request-seq request/start-body-read!))
 
     :h2o/output
     (let [[module-id request-seq st record] args

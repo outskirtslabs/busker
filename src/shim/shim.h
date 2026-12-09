@@ -124,6 +124,17 @@ typedef void (*clj_response_generator_stop_cb)(uint64_t module_id,
                                                 uint64_t request_seq,
                                                 clj_complete_reason_t reason);
 
+/* What the handler did with the request body. Busker gives H2O no upload
+   credit until the handler starts to read. */
+typedef enum {
+  CLJ_BODY_UNREAD = 0,
+  CLJ_BODY_READING = 1,
+  /* Busker called proceed_req(NULL) and waits for the next upload chunk. */
+  CLJ_BODY_AWAITING_CHUNK = 2,
+  /* The response ended before the handler read, and Busker ended the upload. */
+  CLJ_BODY_DISCARDED = 3
+} clj_body_state_t;
+
 struct clj_req_ctx_t {
   h2o_req_t *req;
   clj_req_meta_t meta;
@@ -142,6 +153,12 @@ struct clj_req_ctx_t {
   int cleanup;
   int closing;
   int response_started;
+  clj_body_state_t body_state;
+  int continue_sent;
+  int informational_sent;
+  /* Linked while an HTTP/1.1 upload waits for the handler to read or respond,
+     or while waiting for upload bytes after an informational send. */
+  h2o_timer_t decision_timer;
 };
 
 typedef struct {
@@ -347,10 +364,16 @@ int clj_h2o_install_request_dispatch(
     uint64_t module_id, uint64_t request_seq,
     clj_request_body_chunk_cb on_request_body_chunk);
 
-void clj_h2o_proceed_req(h2o_req_t *req);
+void clj_h2o_proceed_req(clj_req_ctx_t *ctx);
+
+/* Starts delivery of the request body after the handler's first read. Sends
+   `100 Continue` first when the request expects it. Returns 0 when delivery
+   started or failed through the body callback, and -1 when the body is not
+   available, for example after the response ended the upload. */
+int clj_h2o_start_body_read(clj_req_ctx_t *ctx);
 
 int clj_h2o_cancel_request(clj_req_ctx_t *ctx);
-void clj_h2o_sendvec(h2o_req_t *req, h2o_sendvec_t *bufs, size_t bufcnt,
+void clj_h2o_sendvec(clj_req_ctx_t *ctx, h2o_sendvec_t *bufs, size_t bufcnt,
                      h2o_send_state_t state);
 
 clj_mt_receiver_t *clj_h2o_mt_create_wakeup_receiver(h2o_context_t *ctx);
