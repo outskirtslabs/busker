@@ -25,8 +25,10 @@
    [ol.busker.generation.tls :as tls]
    [ol.busker.listen :as listen]
    [ol.busker.native :as h2o]
+   [ol.busker.native.proxy :as native-proxy]
    [ol.busker.native.route-path :as route-path]
    [ol.busker.native.socket :as socket]
+   [ol.busker.proxy-config :as proxy-config]
    [ol.busker.request :as request]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.tickets :as tickets]
@@ -263,24 +265,34 @@
 
 (defn- register-routes
   "Registers the hostconfs and paths of the route table of `config`. Every
-  path handler passes its requests to the stubs of `request-callbacks`, and
-  every path counts its requests in the counters of its route. Returns the
-  handler pointers, the route counters and the hosts array of each
+  path gets the route's static response headers, compression filter and native
+  request counters. A `:handler` path passes its requests to the stubs of
+  `request-callbacks`. A `:proxy` path forwards them in C, with the client
+  `SSL_CTX` of its trust policy in `ssl-ctxs`. Returns the handler pointers of
+  the `:handler` paths, the route counters and the hosts array of each
   entrypoint."
-  [arena config-ptr flat-config-ptr request-callbacks config]
+  [arena config-ptr flat-config-ptr request-callbacks ssl-ctxs config]
   (let [{:keys [route-ids route-headers hostconfs entrypoints]} (config/route-table config)
+        route-proxies (config/route-proxies config)
         header-commands (mapv #(route-path/create-header-commands arena %) route-headers)
         route-metrics (route-path/create-route-metrics arena (count route-ids))
         hostconf-ptrs (mapv #(register-hostconf config-ptr %) hostconfs)
         fallback-host (h2o/config-fallback-host config-ptr)]
     {:handlers (into []
+                     (keep (fn [[hostconf-ptr path route-index]]
+                             (let [pathconf (route-path/register-route-path
+                                             hostconf-ptr path
+                                             (header-commands route-index)
+                                             flat-config-ptr
+                                             route-metrics route-index)]
+                               (if-let [route-proxy (nth route-proxies route-index)]
+                                 (do (native-proxy/register! arena pathconf route-proxy
+                                                             (ssl-ctxs (:tls route-proxy)))
+                                     nil)
+                                 (h2o/create-handler pathconf route-index request-callbacks)))))
                      (for [[hostconf-ptr {:keys [paths]}] (map vector hostconf-ptrs hostconfs)
                            [path route-index] paths]
-                       (-> (route-path/register-route-path hostconf-ptr path
-                                                           (header-commands route-index)
-                                                           flat-config-ptr
-                                                           route-metrics route-index)
-                           (h2o/create-handler route-index request-callbacks))))
+                       [hostconf-ptr path route-index]))
      :route-metrics route-metrics
      :entrypoint-hosts (into {}
                              (map-indexed
@@ -311,8 +323,14 @@
                                 (request/request-callback-failed! ::request/request-callback-failed t)
                                 h2o/CLJ_HANDLER_OVERLOADED)))
             request-callbacks (h2o/create-request-callbacks on-request-cb request/on-request-cleanup arena)
+            proxy-defaults (config/proxy-defaults config)
             {:keys [handlers route-metrics entrypoint-hosts]}
-            (register-routes arena config-ptr flat-config-ptr request-callbacks config)]
+            (native-proxy/call-with-client-ssl-ctxs
+             (proxy-config/tls-policies proxy-defaults (config/route-proxies config))
+             (fn [ssl-ctxs]
+               (native-proxy/configure-global! config-ptr proxy-defaults
+                                               (ssl-ctxs (:tls proxy-defaults)))
+               (register-routes arena config-ptr flat-config-ptr request-callbacks ssl-ctxs config)))]
         (assoc g
                ::g/config-ptr config-ptr
                ::g/entrypoint-hosts entrypoint-hosts

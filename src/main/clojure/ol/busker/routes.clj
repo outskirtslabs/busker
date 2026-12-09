@@ -31,7 +31,7 @@
   {:host "*" :path "/"})
 
 (def ^:private route-keys
-  #{:entrypoints :match :handler :headers})
+  #{:entrypoints :match :handler :proxy :headers})
 
 (def ^:private match-keys
   #{:host :path})
@@ -117,9 +117,14 @@
                            {:route route-id
                             :keys (vec unsupported)}))
 
-        (not (contains? route :handler))
+        (not (or (contains? route :handler) (contains? route :proxy)))
         (conj (route-error ::route-handler-missing
-                           "Route must have a :handler."
+                           "Route must have a :handler or a :proxy."
+                           {:route route-id}))
+
+        (and (contains? route :handler) (contains? route :proxy))
+        (conj (route-error ::route-handler-conflict
+                           "Route must not have both a :handler and a :proxy."
                            {:route route-id}))
 
         (and (contains? route :match) (not (map? match)))

@@ -72,6 +72,7 @@ either use their documented default or remain unset.
 | `:entrypoints` | Map of entrypoint ids to entrypoint maps (see below).
 | `:dispatch` | Map of route ids to route maps (see below).
 | `:tls` | Global TLS, certificate, ACME, and session ticket config (see below).
+| `:proxy` | Defaults of the `:proxy` routes: timeouts, buffer size and upstream TLS trust (see <<Reverse proxy routes>>).
 | `:n-workers` | Positive integer event loop worker count. The default is half the processors available to the JVM, rounded down, at least `2` and at most `8`.
 | `:worker-hot-poll-micros` | Non-negative integer, default `0`. Longest time in microseconds that a worker with live requests polls for new work before it sleeps. `0` disables the poll. A positive value such as `50` lowers latency when handlers finish inside it, and costs up to that much worker CPU per idle gap.
 | `:request-threads` | `:per-request` (default) or `:reuse-within-connection`. `:per-request` runs every request on a new virtual thread. `:reuse-within-connection` lets quick requests of one connection run one after another on one virtual thread, which can help many quick HTTP/2 and HTTP/3 requests per connection on machines with many CPUs. Anything bound to the thread then stays for the next request of that connection. See xref:ROOT:guides/runtime-model.adoc#_sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection].
@@ -200,9 +201,11 @@ entrypoints only:
                     :handler my.admin/handler}}}
 ----
 
-- `:handler` - Ring handler function, var, or qualified symbol (required).
-  A var or a symbol calls the current value of the var on each request, so a
-  REPL redefinition takes effect without a reload.
+- `:handler` - Ring handler function, var, or qualified symbol. A var or a
+  symbol calls the current value of the var on each request, so a REPL
+  redefinition takes effect without a reload.
+- `:proxy` - Reverse proxy map; see <<Reverse proxy routes>>. A route has
+  exactly one of `:handler` and `:proxy`.
 - `:match` - Optional map with `:host` and `:path` (default:
   `{:host "*" :path "/"}`).
 - `:entrypoints` - Optional set of entrypoint ids where the route applies
@@ -267,8 +270,8 @@ applies it without a call into the JVM:
 - `:add` - Map of header name to a value or a vector of values. Adds one
   header for each value.
 - `:merge` - Map of header name to a value or a vector of values. Adds each
-  value to the comma-separated list of the header, unless the list already
-  has it.
+  value to the first matching header line's comma-separated list, unless that
+  line already has it.
 - `:unset` - Vector or set of header names. Removes every header of that name.
 
 Header names do not depend on letter case. A name can occur only once in
@@ -279,18 +282,98 @@ because libh2o writes these headers.
 
 `:headers` also changes the error responses that Busker sends for the
 route, such as `503` while a server stops, but not informational responses
-such as `103 Early Hints`. With response compression enabled (`:compress?`
-true, the default), compression chooses the encoding first, and `:headers`
-then sees the `content-encoding`, `vary` and `etag` headers that compression
-set. To prevent invalid compressed responses or broken cache keys, Busker
-rejects changes to `content-encoding` and rejects `:set` or `:unset` on
-`vary` while compression is enabled (use `:merge` for `vary`).
+such as `103 Early Hints` or successful proxy tunnel handshakes. With response
+compression enabled (`:compress?` true, the default), compression chooses
+the encoding first, and `:headers` then sees the `content-encoding`, `vary`
+and `etag` headers that compression set. To prevent invalid compressed
+responses or broken cache keys, Busker rejects changes to `content-encoding`
+and rejects `:set` or `:unset` on `vary` while compression is enabled (use
+`:merge` for `vary`).
 
 === Route metrics
 
 `ol.busker/route-metrics` returns the request counters of each route, keyed by
 route id. libh2o counts each request of a route when it ends, without a call
 into the JVM. See xref:ROOT:api/ol-busker.adoc#route-metrics[`route-metrics`].
+
+=== Reverse proxy routes
+
+A route with `:proxy` instead of `:handler` forwards its requests to one or
+more upstream servers. libh2o forwards them in native code, so these requests
+never call Clojure. Clients can use HTTP/1.1, HTTP/2 or HTTP/3. Busker talks
+HTTP/1.1 to the upstreams, over TLS for `https` targets.
+
+[source,clojure]
+----
+{:proxy {:connect-timeout-ms 5000
+         :tls {:ca-file "/etc/busker/internal-ca.pem"}}
+ :dispatch {:app {:match {:host "app.example.com"}
+                  :handler my.app/handler}
+            :api {:match {:host "api.example.com"}
+                  :proxy {:targets ["http://127.0.0.1:9000"
+                                    {:url "http://127.0.0.1:9001" :weight 2}]
+                          :balancer :least-conn
+                          :preserve-host? true
+                          :request-headers {:set {"x-proxy" "busker"}
+                                            :unset ["cookie"]}}}}}
+----
+
+The route `:proxy` map contains:
+
+- `:targets` - A URL string, or a vector of URL strings and `{:url :weight}`
+  maps (required). A URL is `http://` or `https://`, or
+  `http://[unix:/path/to.sock]/` for a Unix socket, with no query string,
+  fragment, whitespace or control characters. The path of a target URL
+  goes before the request path: with `"http://127.0.0.1:9000/v1"`, a request
+  for `/items` on a route at `/` goes to `/v1/items`. A `:weight` is `1` to
+  `256` (default: `1`).
+- `:balancer` - `:round-robin` or `:least-conn` (default: `:round-robin`).
+  Round robin takes each target in turn, as many times in a row as its
+  weight. Least-conn takes the target with the fewest active connections
+  relative to its weight.
+  The balancer selects a target only for a new upstream connection: a
+  request that reuses an idle connection goes to the same target. When a
+  target refuses the connection, Busker tries the next one.
+- `:preserve-host?` - Send the client's `Host` to the upstream instead of the
+  host of the target (default: `false`).
+- `:tunnel?` - Tunnel WebSocket upgrades (HTTP/1.1 `Upgrade` and HTTP/2
+  extended CONNECT) and `CONNECT` requests to the targets (default:
+  `false`). Without it, an HTTP/1.1 WebSocket upgrade goes to the upstream
+  as a plain request, an HTTP/2 or HTTP/3 upgrade gets 403 and `CONNECT`
+  gets 405. Stock libh2o skips response filters (such as `:headers`) on
+  successful tunnel handshakes.
+- `:request-headers` - Map of header changes for the upstream request:
+  `:unset` (vector of names), `:set`, `:add` and `:merge` (maps of name to
+  value), applied in that order after Busker adds `x-forwarded-for`,
+  `x-forwarded-proto` and `via`. `:merge` adds a value to a comma-separated
+  header unless the header has it. A route cannot change `host`,
+  `connection`, `content-length`, `transfer-encoding`, `date` or `server`.
+- Any option of the top-level `:proxy` map, which replaces the default for
+  this route. A route `:tls` map is merged over the top-level one (setting
+  `:verify? false` clears an inherited `:ca-file`).
+
+The top-level `:proxy` map contains:
+
+- `:connect-timeout-ms` - Time to connect to an upstream (default: `5000`).
+- `:first-byte-timeout-ms` - Time from sending the request to the first byte
+  of the response (default: `30000`).
+- `:io-timeout-ms` - Time a read or a write to the upstream can wait
+  (default: `30000`).
+- `:keepalive-timeout-ms` - Time an idle upstream connection stays open for
+  reuse (default: `2000`). `0` closes each connection after its response.
+- `:max-buffer-size` - Bytes of response that Busker buffers before it stops
+  reading from the upstream (default: `1048576`).
+- `:tls` - Trust of `https` upstreams (default: `{:verify? true}`).
+** `:verify?` - Verify the upstream certificate and its DNS host name
+   (default: `true`). Stock libh2o matches DNS names only, not IP-address SANs.
+** `:ca-file` - PEM file of the CA certificates to trust instead of the
+   default trust store. Needs `:verify? true`.
+
+When an upstream refuses the connection, does not answer in time or fails the
+TLS verification, the client gets 502. Busker has no limit on the number of
+upstream connections, because libh2o does not enforce one. A `:proxy` route
+does not answer ACME HTTP-01 challenges, so managed certificates need a
+`:handler` route for their hosts on a plain entrypoint.
 
 == TLS (`:tls`, top-level)
 

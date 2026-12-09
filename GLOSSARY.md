@@ -72,8 +72,12 @@ Avoid: Entrypoint
 
 `Route`:
 One entry of `:dispatch`, keyed by its route id.
-It binds a host and path prefix on some or all entrypoints to one Ring handler.
+It binds a host and path prefix on some or all entrypoints to one Ring handler or to a reverse proxy.
 Avoid: Dispatcher, dispatch rule
+
+`Proxy route`:
+A route with `:proxy` instead of `:handler`. libh2o forwards its requests to its upstream targets with no Clojure call.
+Avoid: Upstream pool, backend route
 
 `Route id`:
 The keyword that names a route in `:dispatch`.

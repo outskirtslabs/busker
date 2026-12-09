@@ -1,6 +1,6 @@
 (ns ^:no-doc ol.busker.specs
   "clojure.spec definitions and descriptor metadata for Busker configuration."
-  (:refer-clojure :exclude [type load])
+  (:refer-clojure :exclude [type load proxy])
   (:require
    [clojure.spec.alpha :as s]
    [clojure.string :as str]
@@ -351,13 +351,20 @@
    :default nil})
 (s/def ::headers map?)
 
+(def route-proxy
+  {:key :ol.busker.specs.route/proxy
+   :doc "Reverse proxy of a route: :targets, :balancer, :preserve-host?, :tunnel?, :request-headers and overrides of the top-level :proxy options. ol.busker.proxy-config validates it."
+   :default nil})
+(s/def :ol.busker.specs.route/proxy map?)
+
 (def route
   {:key ::route
-   :doc "A route of :dispatch."
+   :doc "A route of :dispatch, with exactly one of :handler and :proxy."
    :default nil})
 (s/def ::route
-  (s/keys :req-un [::handler]
-          :opt-un [::entrypoints
+  (s/keys :opt-un [::handler
+                   :ol.busker.specs.route/proxy
+                   ::entrypoints
                    ::match
                    ::headers]))
 
@@ -367,6 +374,17 @@
    :default nil})
 (s/def ::dispatch
   (s/map-of ::route-id ::route :min-count 1))
+
+(def proxy
+  {:key ::proxy
+   :doc "Defaults of the :proxy routes: :connect-timeout-ms, :first-byte-timeout-ms, :io-timeout-ms, :keepalive-timeout-ms, :max-buffer-size and upstream :tls {:verify? :ca-file}. ol.busker.proxy-config validates it."
+   :default {:connect-timeout-ms 5000
+             :first-byte-timeout-ms 30000
+             :io-timeout-ms 30000
+             :keepalive-timeout-ms 2000
+             :max-buffer-size 1048576
+             :tls {:verify? true}}})
+(s/def ::proxy map?)
 
 (def subject-names
   {:key ::subject-names
@@ -634,6 +652,7 @@
   (s/keys :req-un [::entrypoints
                    ::dispatch]
           :opt-un [::tls
+                   ::proxy
                    ::n-workers
                    ::worker-hot-poll-micros
                    ::request-threads
@@ -716,8 +735,10 @@
    match
    handler
    headers
+   route-proxy
    route
    dispatch
+   proxy
    subject-names
    clave-config
    managed-plan

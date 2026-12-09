@@ -9,6 +9,7 @@ This project uses https://www.taoensso.com/break-versioning[*Break Versioning*].
 * *Breaking:* `:dispatch` is a map of route ids to routes. A route matches a host and path prefix in libh2o before Busker calls its Ring handler, and a request for an unknown host gets 404. The vector form and its `:group`, `:terminal?`, function `:match` and `:middleware` keys are gone. Wrap Ring middleware around `:handler` instead.
 * A route can set, add, merge and remove response headers with `:headers`. libh2o applies them without a call into the JVM.
 * `ol.busker/route-metrics` returns the request, status, byte and duration counters of each route. libh2o counts them without a call into the JVM.
+* Add `:proxy` routes, a reverse proxy to HTTP/1.1 and HTTPS upstreams that runs in libh2o with no Clojure call per request. A route has targets with weights, a round-robin or least-conn balancer, `:preserve-host?`, `:tunnel?` for WebSocket and CONNECT, upstream request header changes and upstream TLS verification. The top-level `:proxy` map sets the timeouts, buffer size and trust of every route.
 * Update H2O to `d3e43fcf0` and BoringSSL to `0.20261105.0`.
 * Fix HTTP/3 forwarding loop prevention and source-address validation.
 * Require Zig 0.17.1 for native source builds.

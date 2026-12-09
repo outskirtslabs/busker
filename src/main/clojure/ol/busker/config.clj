@@ -3,6 +3,7 @@
   (:require
    [clojure.walk :as walk]
    [clojure.string :as str]
+   [ol.busker.proxy-config :as proxy-config]
    [ol.busker.routes :as routes]
    [ol.busker.specs :as specs]
    [ol.clave.crypto.impl.parse-ip :as parse-ip]
@@ -406,6 +407,7 @@
                                          #(map? (get-in entrypoints [% :tls]))
                                          (boolean (:compress? config))
                                          dispatch))
+        proxy-errors (proxy-config/errors config)
         tls-errors
         (-> []
             (maybe-add-error
@@ -453,6 +455,9 @@
 
       (seq dispatch-errors)
       (into dispatch-errors)
+
+      (seq proxy-errors)
+      (into proxy-errors)
 
       (seq tls-errors)
       (into tls-errors))))
@@ -587,6 +592,12 @@
 (def ^:private route-handlers-key
   ::route-handlers)
 
+(def ^:private route-proxies-key
+  ::route-proxies)
+
+(def ^:private proxy-defaults-key
+  ::proxy-defaults)
+
 (defn route-table
   "Returns the compiled route table of `config`, see
   [[ol.busker.routes/compile-table]]."
@@ -599,6 +610,23 @@
   "Returns the Ring handler of each route of `config`, in route index order."
   [config]
   (or (get config route-handlers-key)
+      (throw (ex-info "Config has not been compiled."
+                      {:config-keys (keys config)}))))
+
+(defn route-proxies
+  "Returns the compiled `:proxy` of each route of `config`, in route index
+  order, or nil for a `:handler` route. See
+  [[ol.busker.proxy-config/compile-route]]."
+  [config]
+  (or (get config route-proxies-key)
+      (throw (ex-info "Config has not been compiled."
+                      {:config-keys (keys config)}))))
+
+(defn proxy-defaults
+  "Returns the compiled top-level `:proxy` of `config`. See
+  [[ol.busker.proxy-config/compile-defaults]]."
+  [config]
+  (or (get config proxy-defaults-key)
       (throw (ex-info "Config has not been compiled."
                       {:config-keys (keys config)}))))
 
@@ -615,11 +643,16 @@
         entrypoint-ids (vec (keys (:entrypoints config)))
         table (routes/compile-table entrypoint-ids
                                     #(map? (get-in config [:entrypoints % :tls]))
-                                    (:dispatch config))]
+                                    (:dispatch config))
+        proxy-defaults (proxy-config/compile-defaults config)]
     (assoc config
            route-table-key table
            route-handlers-key (mapv #(resolve-function-ref (get-in config [:dispatch % :handler]) :handler)
                                     (:route-ids table))
+           proxy-defaults-key proxy-defaults
+           route-proxies-key (mapv #(some->> (get-in config [:dispatch % :proxy])
+                                             (proxy-config/compile-route proxy-defaults))
+                                   (:route-ids table))
            entrypoint-ids-key entrypoint-ids)))
 
 (defn load!

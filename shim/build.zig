@@ -82,7 +82,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).artifact("h2o-evloop");
     const test_step = b.step("test", "Test native callbacks and fixed-slot lifetime");
-    const native_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "fixed_retention", "route_path", "socket_write_completion", "tls_cleanup", "tls_key_exchange" };
+    const native_tests = [_][]const u8{ "quic_forwarding", "address_tokens", "fixed_retention", "route_path", "socket_write_completion", "tls_cleanup", "tls_key_exchange", "proxy_lifecycle" };
     for (native_tests) |test_name| {
         const run_test = addNativeTest(b, test_h2o, optimize, test_name, false);
         test_step.dependOn(&run_test.step);
@@ -159,6 +159,9 @@ fn addNativeTest(b: *std.Build, h2o: *std.Build.Step.Compile, optimize: std.buil
         run.addFileArg(b.path("../src/test/fixtures/server.crt"));
         run.addFileArg(b.path("../src/test/fixtures/server.key"));
     }
+    if (std.mem.eql(u8, test_name, "proxy_lifecycle")) {
+        run.addFileArg(b.path("../src/test/fixtures/server.crt"));
+    }
     return run;
 }
 
@@ -215,7 +218,7 @@ fn buildShimForTarget(b: *std.Build, target_config: TargetConfig, optimize: std.
         break :blk flags.toOwnedSlice(b.allocator) catch unreachable;
     };
 
-    for ([_][]const u8{ "shim.c", "route_path.c" }) |source| {
+    for ([_][]const u8{ "shim.c", "route_path.c", "proxy.c" }) |source| {
         shim.root_module.addCSourceFile(.{
             .file = b.path(b.fmt("../src/shim/{s}", .{source})),
             .flags = shim_cflags,

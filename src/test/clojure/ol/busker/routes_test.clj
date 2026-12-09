@@ -182,9 +182,14 @@
     (is (contains? (error-ids {:app {:match (constantly true) :handler ok-handler}})
                    ::routes/route-match-invalid)))
 
-  (testing "requires a :handler"
+  (testing "requires a :handler or a :proxy"
     (is (contains? (error-ids {:app {:match {:path "/"}}})
                    ::routes/route-handler-missing)))
+
+  (testing "rejects a route with both a :handler and a :proxy"
+    (is (= #{::routes/route-handler-conflict}
+           (error-ids {:app {:handler ok-handler
+                             :proxy {:targets "http://127.0.0.1:9000"}}}))))
 
   (testing "rejects unknown and empty :entrypoints"
     (is (contains? (error-ids {:app {:entrypoints #{:missing} :handler ok-handler}})
