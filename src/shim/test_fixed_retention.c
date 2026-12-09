@@ -450,12 +450,17 @@ static void test_upcalls_receive_waiting_cleanups(clj_mt_receiver_t *receiver,
 
   h2o_globalconf_t globalconf = {0};
   h2o_context_t context = {.globalconf = &globalconf};
-  clj_entrypoint_hosts_t entrypoint = {.entrypoint = 0};
-  entrypoint.self = &entrypoint;
+  h2o_hostconf_t hostconf = {0};
+  h2o_hostconf_t *hostconfs[] = {&hostconf};
+  clj_entrypoint_hosts_t *entrypoint =
+      malloc(clj_h2o_entrypoint_hosts_size(1));
+  CHECK(entrypoint != NULL);
   h2o_conn_callbacks_t callbacks = {0};
-  h2o_conn_t conn = {.ctx = &context,
-                     .hosts = entrypoint.hosts,
-                     .callbacks = &callbacks};
+  h2o_conn_t conn = {
+      .ctx = &context,
+      .hosts = clj_h2o_entrypoint_hosts_init(entrypoint, 0, hostconfs, 1),
+      .callbacks = &callbacks};
+  CHECK(conn.hosts != NULL);
   h2o_req_t req = {.conn = &conn};
   h2o_mem_init_pool(&req.pool);
   clj_h2o_handler_t handler = {.on_request = request_upcall};
@@ -479,6 +484,7 @@ static void test_upcalls_receive_waiting_cleanups(clj_mt_receiver_t *receiver,
 
   end_cleanup_batch(started);
   h2o_mem_clear_pool(&req.pool);
+  free(entrypoint);
   release_all(receiver, contexts);
   check_delivered_once(BATCH_REQUESTS);
 }

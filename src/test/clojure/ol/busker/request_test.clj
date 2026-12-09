@@ -36,7 +36,7 @@
                     :on-native-failure! vector}
             config {:output-buffer-size 64
                     :entrypoints {:http {}}}
-            ctx {:has-body 0 :request-method method :entrypoint 0}
+            ctx {:has-body 0 :request-method method :entrypoint 0 :route-index 0}
             installed_ (atom nil)
             tasks_ (atom [])
             executor (proxy [AbstractExecutorService] []
@@ -49,7 +49,7 @@
                         (reset! installed_ [module-id request-seq])
                         1)]
           (is (= h2o/CLJ_HANDLER_OK
-                 (request/on-request executor identity config identity ffi/null)))
+                 (request/on-request executor identity config [identity] ffi/null)))
           (let [[module-id request-seq] @installed_
                 [req _] (callback-dispatch/entry dispatch module-id request-seq)]
             (is (= {:worker worker
@@ -81,10 +81,10 @@
                     (doto (ffi/alloc arena h2o/ffi-clj-req-ctx-t)
                       (ffi/write (ffi/place h2o/ffi-clj-req-ctx-t [:meta :connection_id]) id)))
           on-request (fn [ctx-ptr]
-                       (request/on-request executor identity config identity ctx-ptr))]
+                       (request/on-request executor identity config [identity] ctx-ptr))]
       (with-redefs [pi/running? (constantly true)
                     worker-context/get-current-worker (constantly worker)
-                    h2o/copy-request-context (constantly {:has-body 0 :entrypoint 0})
+                    h2o/copy-request-context (constantly {:has-body 0 :entrypoint 0 :route-index 0})
                     h2o/install-request-dispatch (constantly 1)]
         (let [first-connection (context 41)]
           (is (= [h2o/CLJ_HANDLER_OK h2o/CLJ_HANDLER_OK h2o/CLJ_HANDLER_OK]
@@ -103,17 +103,35 @@
                      (execute [_] (swap! executed_ inc)))]
       (with-redefs [pi/running? (constantly true)
                     worker-context/get-current-worker (constantly {})
-                    h2o/copy-request-context (constantly {:has-body 0 :entrypoint index})
+                    h2o/copy-request-context (constantly {:has-body 0 :entrypoint index :route-index 0})
                     h2o/install-request-dispatch (fn [& _] (swap! installed_ inc) 1)]
         (is (= h2o/CLJ_HANDLER_ERROR
                (binding [trove/*log-fn* (fn [_ns _coords level id lazy_]
                                           (swap! logged_ conj [level id (:data (force lazy_))]))]
                  (request/on-request executor identity
                                      {:entrypoints {:http {} :admin {}}}
-                                     identity ffi/null)))
+                                     [identity] ffi/null)))
             (str "index " index))
         (is (= [[:error ::request/unknown-entrypoint {:index index}]] @logged_))
         (is (= [0 0] [@executed_ @installed_]))))))
+
+(deftest request-without-a-known-route-is-not-dispatched
+  (let [executed_ (atom 0)
+        installed_ (atom 0)
+        logged_ (atom [])
+        executor (proxy [AbstractExecutorService] []
+                   (execute [_] (swap! executed_ inc)))]
+    (with-redefs [pi/running? (constantly true)
+                  worker-context/get-current-worker (constantly {})
+                  h2o/copy-request-context (constantly {:has-body 0 :entrypoint 0 :route-index 1})
+                  h2o/install-request-dispatch (fn [& _] (swap! installed_ inc) 1)]
+      (is (= h2o/CLJ_HANDLER_ERROR
+             (binding [trove/*log-fn* (fn [_ns _coords level id lazy_]
+                                        (swap! logged_ conj [level id (:data (force lazy_))]))]
+               (request/on-request executor identity {:entrypoints {:http {}}}
+                                   [identity] ffi/null))))
+      (is (= [[:error ::request/unknown-route {:index 1}]] @logged_))
+      (is (= [0 0] [@executed_ @installed_])))))
 
 (deftest closed-required-proceed-fails-request-body-read
   (let [calls_ (atom [])]

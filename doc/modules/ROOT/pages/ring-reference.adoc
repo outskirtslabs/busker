@@ -48,8 +48,7 @@ It uses the ASCII comma delimiter for ordinary fields and the ASCII semicolon de
 | `:ol.busker.request/emitter` | xref:api/ol-busker-protocols.adoc#ResponseEmitter[`ResponseEmitter`] | The response stream for this request.
 |===
 
-The `Host` header and the HTTP/2 or HTTP/3 `:authority` do not change `:ol.busker/entrypoint`, so a client cannot reach a dispatcher restricted to another entrypoint by naming that entrypoint's port.
-A request map built by hand without this key, for example in a test that calls the dispatch handler directly, is treated as a request to the first configured entrypoint.
+The `Host` header and the HTTP/2 or HTTP/3 `:authority` do not change `:ol.busker/entrypoint`, so a client cannot reach a route restricted to another entrypoint by naming that entrypoint's port.
 
 The early-data flag is always present, including on ordinary requests where its value is false.
 A request sent in 0-RTT data reads false when the handshake finished before the request was handed over, because a replayed request cannot finish the handshake.
@@ -262,5 +261,4 @@ A HEAD handler can instead provide an explicit `content-length` equal to the num
 == Middleware
 
 Synchronous Ring middleware works when it produces the request and response forms supported on this page.
-You can wrap the application handler yourself, or list wrappers in a dispatcher's `:middleware` vector.
-The xref:configuration.adoc[configuration reference] accepts a wrapper function, a qualified symbol, or `[wrapper options]`.
+Wrap the handler of a route yourself, as the xref:configuration.adoc#_routes_dispatch[configuration reference] shows.

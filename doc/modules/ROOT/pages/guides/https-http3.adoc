@@ -49,7 +49,7 @@ Change `app.example.com` to your domain.
  :entrypoints {:http {:bind ":80"
                       :tls false}
                :https {:bind ":443"}}
- :dispatch [{:handler handler}]}
+ :dispatch {:app {:handler handler}}}
 ----
 
 If you chose option 3, replace only the `:entrypoints` value with this one:

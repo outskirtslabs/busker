@@ -1188,9 +1188,9 @@
                                                     :http3? false
                                                     :tls {:tls-compatibility-mode
                                                           :modern}}}
-                                :dispatch [{:handler (fn [_]
-                                                       {:status 200
-                                                        :body "fallback-ok"})}]})]
+                                :dispatch {:app {:handler (fn [_]
+                                                            {:status 200
+                                                             :body "fallback-ok"})}}})]
           (Thread/sleep 200)
           (let [result (openssl-no-sni-request port "/")]
             (is (= {:exit 0
@@ -1225,9 +1225,9 @@
                                                     :http3? false
                                                     :tls {:tls-compatibility-mode
                                                           :modern}}}
-                                :dispatch [{:handler (fn [_]
-                                                       {:status 200
-                                                        :body "unexpected"})}]})]
+                                :dispatch {:app {:handler (fn [_]
+                                                            {:status 200
+                                                             :body "unexpected"})}}})]
           (Thread/sleep 200)
           (let [result (openssl-no-sni-request port "/")]
             (is (not= 0 (:exit result))

@@ -33,9 +33,9 @@
         server (runtime/start!
                 {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                       :tls false}}
-                 :dispatch [{:handler (fn [_]
-                                        {:status 200
-                                         :body "runtime-ok"})}]})]
+                 :dispatch {:app {:handler (fn [_]
+                                             {:status 200
+                                              :body "runtime-ok"})}}})]
     (try
       (testing "state reports the running generation"
         (is (= :running (:phase (runtime/state server)))))
@@ -52,11 +52,11 @@
         server (runtime/start!
                 {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                       :tls false}}
-                 :dispatch [{:handler (fn [_]
-                                        (deliver entered true)
-                                        (deref release 5000 true)
-                                        {:status 200
-                                         :body "released"})}]})]
+                 :dispatch {:app {:handler (fn [_]
+                                             (deliver entered true)
+                                             (deref release 5000 true)
+                                             {:status 200
+                                              :body "released"})}}})]
     (try
       (testing "stop! waits for the in-flight request to finish"
         (let [request-fut (future
@@ -92,9 +92,9 @@
   (let [port (util/free-port)
         user-config {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                           :tls false}}
-                     :dispatch [{:handler (fn [_]
-                                            {:status 200
-                                             :body "lifecycle-platform"})}]}
+                     :dispatch {:app {:handler (fn [_]
+                                                 {:status 200
+                                                  :body "lifecycle-platform"})}}}
         calls_ (atom [])
         start-generation generation/start!
         begin-stop generation/begin-stop!
@@ -123,9 +123,9 @@
         server (runtime/start!
                 {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                       :tls false}}
-                 :dispatch [{:handler (fn [_]
-                                        {:status 200
-                                         :body "stop-twice"})}]})]
+                 :dispatch {:app {:handler (fn [_]
+                                             {:status 200
+                                              :body "stop-twice"})}}})]
     (is (nil? (invoke-on-virtual-thread #(runtime/stop! server))))
     (is (nil? (invoke-on-virtual-thread #(runtime/stop! server))))
     (is (.isShutdown ^java.util.concurrent.ExecutorService
@@ -143,9 +143,9 @@
                                     {:stage :automation-startup})))]
       (let [config {:entrypoints {:http {:bind (str "127.0.0.1:" (util/free-port))
                                          :tls false}}
-                    :dispatch [{:handler (fn [_]
-                                           {:status 200
-                                            :body "unused"})}]}]
+                    :dispatch {:app {:handler (fn [_]
+                                                {:status 200
+                                                 :body "unused"})}}}]
         (try
           (runtime/start! config)
           (is false "start! should throw when automation startup fails")
@@ -198,7 +198,7 @@
                             (let [server (runtime/start!
                                           {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                                                 :tls false}}
-                                           :dispatch [{:handler (constantly {:status 200})}]})]
+                                           :dispatch {:app {:handler (constantly {:status 200})}}})]
                               {:server server
                                :interrupted? (.isInterrupted (Thread/currentThread))})
                             (catch Throwable t
@@ -242,11 +242,10 @@
                             {:server (runtime/start!
                                       {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                                             :tls false}}
-                                       :dispatch [{:handler (constantly {:status 200})
-                                                   :middleware [(fn [handler]
+                                       :tls {:storage {:factory (fn [_]
                                                                   (.countDown entered)
-                                                                  (.await never)
-                                                                  handler)]}]})}
+                                                                  (.await never))}}
+                                       :dispatch {:app {:handler (constantly {:status 200})}}})}
                             (catch Throwable t
                               {:error t
                                :interrupted? (.isInterrupted (Thread/currentThread))}))))]
@@ -274,7 +273,7 @@
                 (try
                   (runtime/start! {:entrypoints {:http {:bind (str "127.0.0.1:" (util/free-port))
                                                         :tls false}}
-                                   :dispatch [{:handler (constantly {:status 200})}]})
+                                   :dispatch {:app {:handler (constantly {:status 200})}}})
                   nil
                   (catch Throwable t t)))]
     (run! stop! @stopped_)

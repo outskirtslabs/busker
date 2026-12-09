@@ -58,7 +58,7 @@
                         :tls false}
                  :https {:bind (env "BUSKER_HTTPS_BIND" "127.0.0.1:8443")
                          :tls {:tls-compatibility-mode :modern}}}
-   :dispatch [{:handler handler}]})
+   :dispatch {:app {:handler handler}}})
 
 (defn -main
   [& _]

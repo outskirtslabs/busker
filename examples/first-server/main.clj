@@ -12,7 +12,7 @@
 (def config
   {:entrypoints {:http {:bind "127.0.0.1:8080"
                         :tls false}}
-   :dispatch [{:handler handler}]})
+   :dispatch {:app {:handler handler}}})
 
 (def server (atom nil))
 

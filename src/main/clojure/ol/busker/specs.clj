@@ -22,6 +22,7 @@
 (defn- function-ref?
   [v]
   (or (fn? v)
+      (var? v)
       (qualified-symbol-ref? v)))
 
 (def disabled?
@@ -319,70 +320,46 @@
         (s/and map?
                seq
                (s/map-of ::entrypoint-id ::entrypoint))
-        :dispatcher-binding
-        (s/coll-of ::entrypoint-id :kind set?)))
+        :route-binding
+        (s/coll-of ::entrypoint-id :kind set? :min-count 1)))
 
-(def group
-  {:key ::group
-   :doc "Group key for mutually exclusive dispatchers."
+(def route-id
+  {:key ::route-id
+   :doc "Keyword that names a route in :dispatch."
    :default nil})
-(s/def ::group some?)
+(s/def ::route-id keyword?)
 
 (def match
   {:key ::match
-   :doc "Predicate function or qualified symbol used to decide whether a dispatcher matches."
-   :default nil})
-(s/def ::match function-ref?)
+   :doc "Request authority and path prefix that select a route."
+   :default {:host "*" :path "/"}})
+(s/def :ol.busker.specs.match/host non-blank-string?)
+(s/def :ol.busker.specs.match/path non-blank-string?)
+(s/def ::match
+  (s/keys :opt-un [:ol.busker.specs.match/host
+                   :ol.busker.specs.match/path]))
 
 (def handler
   {:key ::handler
-   :doc "Terminal handler function or qualified symbol for a dispatcher."
+   :doc "Ring handler function or qualified symbol for a route."
    :default nil})
 (s/def ::handler function-ref?)
 
-(def middleware-entry
-  {:key ::middleware-entry
-   :doc "One data-driven middleware declaration."
+(def route
+  {:key ::route
+   :doc "A route of :dispatch."
    :default nil})
-(s/def ::middleware-entry
-  (s/or :direct function-ref?
-        :configured (s/and vector?
-                           #(<= 1 (count %) 2)
-                           (fn [[wrap-fn]]
-                             (function-ref? wrap-fn)))))
-
-(def middleware
-  {:key ::middleware
-   :doc "Vector of middleware entries compiled around a dispatcher handler."
-   :default []})
-(s/def ::middleware
-  (s/coll-of ::middleware-entry :kind vector?))
-
-(def terminal?
-  {:key ::terminal?
-   :doc "When true, no later dispatchers run after this dispatcher matches."
-   :default false})
-(s/def ::terminal? boolean?)
-
-(def dispatcher
-  {:key ::dispatcher
-   :doc "A single dispatcher in the ordered :dispatch pipeline."
-   :default {}})
-(s/def ::dispatcher
-  (s/keys :opt-un [::entrypoints
-                   ::group
-                   ::match
-                   ::handler
-                   ::middleware
-                   ::terminal?]))
+(s/def ::route
+  (s/keys :req-un [::handler]
+          :opt-un [::entrypoints
+                   ::match]))
 
 (def dispatch
   {:key ::dispatch
-   :doc "Ordered dispatch pipeline."
-   :default [{}]})
+   :doc "Routes keyed by route id."
+   :default nil})
 (s/def ::dispatch
-  (s/and vector?
-         (s/coll-of ::dispatcher :kind vector?)))
+  (s/map-of ::route-id ::route :min-count 1))
 
 (def subject-names
   {:key ::subject-names
@@ -728,13 +705,10 @@
    http3?
    entrypoint
    entrypoints
-   group
+   route-id
    match
    handler
-   middleware-entry
-   middleware
-   terminal?
-   dispatcher
+   route
    dispatch
    subject-names
    clave-config
@@ -783,7 +757,6 @@
 (def default-config
   {:tls (:default tls)
    :entrypoints (:default entrypoints)
-   :dispatch (:default dispatch)
    :n-workers (:default n-workers)
    :worker-hot-poll-micros (:default worker-hot-poll-micros)
    :request-threads (:default request-threads)

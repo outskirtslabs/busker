@@ -152,7 +152,7 @@
                                   'ol.clave.storage.file/file-storage)
                         (assoc-in [:tls :storage :root]
                                   (str "target/docs-https-http3-" (random-uuid)))
-                        (assoc-in [:dispatch 0 :handler]
+                        (assoc-in [:dispatch :app :handler]
                                   (fn [_] {:status 200 :body "ok"})))
         loaded (config/load! user-config)]
     (is (= {:manage ["app.example.com"]

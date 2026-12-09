@@ -137,6 +137,7 @@
             [:has_body :int16]
             [:is_early_data :int16]
             [:entrypoint :uint32]
+            [:route_index :uint32]
             [:connection_id :long]]])
 
 (def ffi-clj-req-ctx-t
@@ -269,16 +270,28 @@
   [] :long)
 
 (defcfn entrypoint-hosts-size
-  "Gets the native size of `clj_entrypoint_hosts_t`."
+  "Gets the native size of a `clj_entrypoint_hosts_t` with `host-count` hosts."
   "clj_h2o_entrypoint_hosts_size"
-  [] :long)
+  [:uint32] :long)
 
 (defcfn entrypoint-hosts-init
   "Fills the `clj_entrypoint_hosts_t` at `record` for entrypoint index
-  `entrypoint` and returns the hosts array for that entrypoint's accept
-  contexts, or NULL."
+  `entrypoint` with the `host-count` hostconf pointers of the native array
+  `hosts`, and returns the hosts array for that entrypoint's accept contexts,
+  or NULL."
   "clj_h2o_entrypoint_hosts_init"
-  [:pointer :pointer :uint32] :pointer)
+  [:pointer :uint32 :pointer :uint32] :pointer)
+
+(defcfn config-fallback-host
+  "Returns the hostconf that answers 404 when no host of a connection matches."
+  "clj_h2o_config_fallback_host"
+  [:pointer] :pointer)
+
+(defcfn hostconf-set-strict-match
+  "Sets whether H2O uses the hostconf only for a request authority that
+  matches it (1) or also as the default host of a connection (0)."
+  "clj_h2o_hostconf_set_strict_match"
+  [:pointer :int] :void)
 
 (defcfn config-register-host
   "Register a virtual host with the h2o configuration. Returns its native pointer."
@@ -395,9 +408,10 @@
   [:pointer] :int)
 
 (defcfn create-handler*
-  "Construct an H2O handler with its request and cleanup callbacks."
+  "Registers a path on a hostconf with an H2O handler for one route index and
+  its request and cleanup callbacks."
   "clj_h2o_create_handler"
-  [:pointer :pointer :pointer :pointer] :pointer)
+  [:pointer :pointer :uint32 :pointer :pointer :pointer] :pointer)
 
 (defcfn handler-set-shutting-down
   "Update the handler shutting_down flag (1 means shutdown in progress)."
@@ -815,6 +829,7 @@
 (def ^:no-doc ^:const req-meta-has-body-offset 100)
 (def ^:no-doc ^:const req-meta-early-data-offset 102)
 (def ^:no-doc ^:const req-meta-entrypoint-offset 104)
+(def ^:no-doc ^:const req-meta-route-index-offset 108)
 (def ^:no-doc ^:const req-meta-connection-id-offset 112)
 (def ^:no-doc ^:const header-size 32)
 (def ^:no-doc ^:const header-value-offset 16)
@@ -904,7 +919,8 @@
   callback. Returns the native request pointer, `:has-body`, the
   `:request-method` keyword (nil when the request has no method), the
   `:entrypoint` index of the listener that accepted the connection
-  ([[CLJ_ENTRYPOINT_UNKNOWN]] when the shim does not know it), and the bytes
+  ([[CLJ_ENTRYPOINT_UNKNOWN]] when the shim does not know it), the
+  `:route-index` of the route that H2O selected, and the bytes
   and field end offsets that [[assemble-ring-request]] decodes. The copy does
   not refer to native memory except through `:req`."
   [^MemorySegment ctx-ptr]
@@ -941,6 +957,9 @@
      :entrypoint (Integer/toUnsignedLong
                   (.get native-memory ValueLayout/JAVA_INT_UNALIGNED
                         (+ meta req-meta-entrypoint-offset)))
+     :route-index (Integer/toUnsignedLong
+                   (.get native-memory ValueLayout/JAVA_INT_UNALIGNED
+                         (+ meta req-meta-route-index-offset)))
      :request-method (let [start (aget ends 0)]
                        (method-keyword-at bytes start (- (aget ends 1) start)))
      :bytes bytes
@@ -958,34 +977,48 @@
   ^long [^MemorySegment ctx-ptr]
   (read-native-long (+ (.address ctx-ptr) req-ctx-meta-offset req-meta-connection-id-offset)))
 
-(defn create-handler
-  "Creates and configures an H2O handler with its request and cleanup callbacks.
+(defn create-request-callbacks
+  "Creates the request and cleanup upcall stubs that every handler of a
+  generation shares.
 
-  `hostconf-ptr` and `flat-config-ptr` are native configuration pointers. The
-  request callback receives the native request context, which it must copy
-  before it returns, and must not throw. The cleanup callback receives the
-  module id, an array of request sequences (see [[request-seq-at]]) and their
-  count. `arena` holds the native callback trampolines. Returns
-  the handler pointer and references that keep both trampolines reachable."
-  [hostconf-ptr on-req-callback on-cleanup-callback flat-config-ptr arena]
-  {:pre [(some? hostconf-ptr) (not (ffi/null? hostconf-ptr))
-         (fn? on-req-callback)
+  The request callback receives the native request context, which it must
+  copy before it returns, and must not throw. The cleanup callback receives
+  the module id, an array of request sequences (see [[request-seq-at]]) and
+  their count. `arena` holds the native callback trampolines. Returns the stub
+  pointers and references that keep both trampolines reachable."
+  [on-req-callback on-cleanup-callback arena]
+  {:pre [(fn? on-req-callback)
          (fn? on-cleanup-callback)
-         (some? flat-config-ptr) (not (ffi/null? flat-config-ptr))
          (some? arena)]}
   (let [on-request-cb (fn on-request-cb [ctx-ptr]
                         (int (on-req-callback ctx-ptr)))
-        on-request-cb-ptr (ffi/callback arena on-request-cb [:pointer] :int)
         on-request-cleanup-cb (fn on-request-cleanup-cb [module-id request-seqs n]
-                                (on-cleanup-callback module-id request-seqs n))
-        on-request-cleanup-cb-ptr
-        (ffi/callback arena on-request-cleanup-cb [:long :pointer :long] :void)]
+                                (on-cleanup-callback module-id request-seqs n))]
     {::on-request-cb on-request-cb
      ::on-request-cleanup-cb on-request-cleanup-cb
-     ::on-request-cb-ptr on-request-cb-ptr
-     ::on-request-cleanup-cb-ptr on-request-cleanup-cb-ptr
-     ::handler-ptr (create-handler* hostconf-ptr on-request-cb-ptr
-                                    on-request-cleanup-cb-ptr flat-config-ptr)}))
+     ::on-request-cb-ptr (ffi/callback arena on-request-cb [:pointer] :int)
+     ::on-request-cleanup-cb-ptr
+     (ffi/callback arena on-request-cleanup-cb [:long :pointer :long] :void)}))
+
+(defn create-handler
+  "Registers `path` on the hostconf at `hostconf-ptr` with an H2O handler that
+  passes each request to the stubs of `request-callbacks`, from
+  [[create-request-callbacks]], with `route-index` in its metadata. Returns
+  the handler pointer."
+  [hostconf-ptr path route-index request-callbacks flat-config-ptr]
+  {:pre [(some? hostconf-ptr) (not (ffi/null? hostconf-ptr))
+         (string? path)
+         (nat-int? route-index)
+         (some? flat-config-ptr) (not (ffi/null? flat-config-ptr))]}
+  (with-open [arena (ffi/confined-arena)]
+    (let [handler (create-handler* hostconf-ptr (ffi/string->ptr arena path) (int route-index)
+                                   (::on-request-cb-ptr request-callbacks)
+                                   (::on-request-cleanup-cb-ptr request-callbacks)
+                                   flat-config-ptr)]
+      (when (ffi/null? handler)
+        (throw (ex-info "Could not create the native handler of a route"
+                        {:path path :route-index route-index})))
+      handler)))
 (defn- force-overlay-request
   ^clojure.lang.IPersistentMap [^clojure.lang.Delay request_ overlay removed]
   (reduce dissoc (merge @request_ overlay) removed))

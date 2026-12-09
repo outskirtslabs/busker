@@ -40,7 +40,7 @@
   (merge {:n-workers 2
           :entrypoints {:http {:bind (str "127.0.0.1:" port)
                                :tls false}}
-          :dispatch [{:handler (fn [_] {:status 200 :body body})}]}
+          :dispatch {:app {:handler (fn [_] {:status 200 :body body})}}}
          extra))
 
 (defn- managed-config

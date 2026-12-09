@@ -31,7 +31,7 @@
   [port handler]
   {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                         :tls false}}
-   :dispatch [{:handler handler}]})
+   :dispatch {:app {:handler handler}}})
 
 (defn- tls-response-config
   [port handler]
@@ -39,7 +39,7 @@
     {:entrypoints {:https {:bind (str "127.0.0.1:" port)
                            :http3? true
                            :tls {:tls-compatibility-mode :modern}}}
-     :dispatch [{:handler handler}]}))
+     :dispatch {:app {:handler handler}}}))
 
 (defn- managed-http-config
   [port handler]
@@ -47,7 +47,7 @@
          :issuers [{:directory-url "https://acme.example/directory"}]}
    :entrypoints {:http {:bind (str "127.0.0.1:" port)
                         :tls false}}
-   :dispatch [{:handler handler}]})
+   :dispatch {:app {:handler handler}}})
 
 (defn- eventually-curl
   [scheme proto port path & {:keys [max-time]
@@ -297,19 +297,19 @@
                     :entrypoints {:https {:bind (str "127.0.0.1:" port)
                                           :http3? false
                                           :tls {:tls-compatibility-mode :modern}}}
-                    :dispatch [{:handler (fn [_]
-                                           (deliver old-entered true)
-                                           (deref old-release 5000 true)
-                                           {:status 200
-                                            :body "old"})}]})
+                    :dispatch {:app {:handler (fn [_]
+                                                (deliver old-entered true)
+                                                (deref old-release 5000 true)
+                                                {:status 200
+                                                 :body "old"})}}})
         config-b (util/with-static-tls
                    {:tls {:session-tickets {:persistence :memory}}
                     :entrypoints {:https {:bind (str "127.0.0.1:" port)
                                           :http3? false
                                           :tls {:tls-compatibility-mode :modern}}}
-                    :dispatch [{:handler (fn [_]
-                                           {:status 200
-                                            :body "new"})}]})
+                    :dispatch {:app {:handler (fn [_]
+                                                {:status 200
+                                                 :body "new"})}}})
         server (runtime/start! config-a)]
     (try
       (let [old-request (future
@@ -442,27 +442,27 @@
                     :entrypoints {:https {:bind (str "127.0.0.1:" port)
                                           :http3? false
                                           :tls {:tls-compatibility-mode :modern}}}
-                    :dispatch [{:handler (fn [_]
-                                           (deliver old-entered true)
-                                           (deref old-release 5000 true)
-                                           {:status 200
-                                            :body "memory-a"})}]})
+                    :dispatch {:app {:handler (fn [_]
+                                                (deliver old-entered true)
+                                                (deref old-release 5000 true)
+                                                {:status 200
+                                                 :body "memory-a"})}}})
         config-b (util/with-static-tls
                    {:tls {:session-tickets {:disabled? true}}
                     :entrypoints {:https {:bind (str "127.0.0.1:" port)
                                           :http3? false
                                           :tls {:tls-compatibility-mode :modern}}}
-                    :dispatch [{:handler (fn [_]
-                                           {:status 200
-                                            :body "disabled"})}]})
+                    :dispatch {:app {:handler (fn [_]
+                                                {:status 200
+                                                 :body "disabled"})}}})
         config-c (util/with-static-tls
                    {:tls {:session-tickets {:persistence :memory}}
                     :entrypoints {:https {:bind (str "127.0.0.1:" port)
                                           :http3? false
                                           :tls {:tls-compatibility-mode :modern}}}
-                    :dispatch [{:handler (fn [_]
-                                           {:status 200
-                                            :body "memory-c"})}]})
+                    :dispatch {:app {:handler (fn [_]
+                                                {:status 200
+                                                 :body "memory-c"})}}})
         server (runtime/start! config-a)]
     (try
       (let [old-request (future
@@ -1033,7 +1033,7 @@
                                           :http3? false
                                           :tls {:tls-compatibility-mode :modern}}]))
                                      ports)
-                  :dispatch [{:handler (constantly {:status 200})}]})]
+                  :dispatch {:app {:handler (constantly {:status 200})}}})]
     (with-redefs [native/create-ssl-ctx (fn [& args]
                                           (if (seq @created_)
                                             mem/null

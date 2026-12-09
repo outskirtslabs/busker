@@ -46,9 +46,9 @@
          :issuers [{:directory-url "https://acme.example/directory"}]}
    :entrypoints {:http {:bind (str "127.0.0.1:" port)
                         :tls false}}
-   :dispatch [{:handler (fn [_]
-                          {:status 200
-                           :body body})}]})
+   :dispatch {:app {:handler (fn [_]
+                               {:status 200
+                                :body body})}}})
 
 (deftest public-api-start-stop-and-state-test
   (testing "The public API starts the server and exposes pure state data"
@@ -56,9 +56,9 @@
           server (busker/start!
                   {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                         :tls false}}
-                   :dispatch [{:handler (fn [_]
-                                          {:status 200
-                                           :body "busker-ok"})}]})
+                   :dispatch {:app {:handler (fn [_]
+                                               {:status 200
+                                                :body "busker-ok"})}}})
           state (busker/state server)]
       (try
         (is (= :running (:phase state)))
@@ -84,17 +84,17 @@
         server (busker/start!
                 {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                       :tls false}}
-                 :dispatch [{:handler (fn [_]
-                                        {:status 200
-                                         :body "before-reload"})}]})]
+                 :dispatch {:app {:handler (fn [_]
+                                             {:status 200
+                                              :body "before-reload"})}}})]
     (try
       (is (= :activated
              (busker/reload! server
                              {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                                    :tls false}}
-                              :dispatch [{:handler (fn [_]
-                                                     {:status 200
-                                                      :body "after-reload"})}]}
+                              :dispatch {:app {:handler (fn [_]
+                                                          {:status 200
+                                                           :body "after-reload"})}}}
                              {:force? true})))
       (let [result (eventually-curl :http nil port "/")]
         (is (= 0 (:exit result)))
@@ -112,9 +112,9 @@
         server (busker/start!
                 {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                       :tls false}}
-                 :dispatch [{:handler (fn [_]
-                                        {:status 200
-                                         :body "before-managed"})}]})]
+                 :dispatch {:app {:handler (fn [_]
+                                             {:status 200
+                                              :body "before-managed"})}}})]
     (try
       (with-redefs [clave-adapter/initial-cert-wait-timeout-ms 200
                     clave-adapter/event-poll-timeout-ms 10
@@ -153,9 +153,9 @@
                (busker/reload! server
                                {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                                      :tls false}}
-                                :dispatch [{:handler (fn [_]
-                                                       {:status 200
-                                                        :body "after-failure"})}]}
+                                :dispatch {:app {:handler (fn [_]
+                                                            {:status 200
+                                                             :body "after-failure"})}}}
                                {:force? true})))
         (let [result (eventually-curl :http nil port "/")]
           (is (= 0 (:exit result)))
@@ -168,14 +168,14 @@
   (let [port (util/free-port)
         config {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                      :tls false}}
-                :dispatch [{:handler (fn [_]
-                                       {:status 200
-                                        :body "steady"})}]}
+                :dispatch {:app {:handler (fn [_]
+                                            {:status 200
+                                             :body "steady"})}}}
         bad-config {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (fn [_]
-                                           {:status 200
-                                            :body "bad"})}]}
+                    :dispatch {:app {:handler (fn [_]
+                                                {:status 200
+                                                 :body "bad"})}}}
         real-load! config/load!
         server (busker/start! config)]
     (try

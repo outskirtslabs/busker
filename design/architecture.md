@@ -48,12 +48,22 @@ The shim calls Clojure request callbacks with native request context data.
 Busker copies request metadata into JVM memory before the native callback returns.
 The handler thread decodes that copy when it reads the request, so decoding does not depend on the native request remaining valid.
 Reading a key that the decoded Ring request never has, such as `:ol.busker/entrypoint` or a key added by middleware, does not decode it.
-All listeners share one hostconf and one handler. Each entrypoint has a `clj_entrypoint_hosts_t` record whose hosts array the accept contexts of its listeners use, so the request callback finds the entrypoint from `req->conn->hosts` on every protocol. A request without a known entrypoint is not dispatched: the shim answers 500 (`CLJ_HANDLER_ERROR`), and Debug builds assert.
+A request without a known entrypoint or route is not dispatched: the shim answers 500 (`CLJ_HANDLER_ERROR`), and Debug builds assert on an unknown entrypoint.
 The metadata also carries H2O's connection id, which one process-wide counter gives out and never reuses. A connection address can be reused while a handler of the closed connection still runs.
 Streaming request bodies use a `java.nio.channels.ReadableByteChannel` and native proceed callbacks.
 Callback-dispatch maps module and request sequence identifiers to live requests until cleanup.
 Request cleanup frees the request's fixed slot, removes the request from the receiver table and clears its native callbacks at once. The JVM gets the cleanups of an event-loop turn or ring drain in batches of at most 64, before the turn returns to Java and before any request, body, proceed or stop callback. A cleanup outside a turn or ring drain, or during one of those callbacks, reaches the JVM at once.
 Each request keeps its generation's configuration and references its worker. Streaming writers take the block pool and command services from that worker.
+
+### Routing
+
+libh2o selects the route of a request before Busker calls Clojure. `ol.busker.routes` validates the map `:dispatch` and compiles it into a route table: the route ids in index order, the hostconfs to register with their paths, and the hosts array of each entrypoint. A generation registers each hostconf with `h2o_config_register_host`, and each path of it with a `clj_h2o_handler_t` that carries the route index. All these handlers share one request upcall stub and one cleanup upcall stub per generation. With managed certificates, each route's Ring handler answers Clave's HTTP-01 challenges first, so a challenge needs a route that matches its host on a plain entrypoint. The shim copies the handler's route index into the request metadata, and the request callback takes the Ring handler at that index. `signal-stop!` marks every handler of the generation as stopping.
+
+Each entrypoint has a `clj_entrypoint_hosts_t` record, allocated in the generation arena with room for its hosts and a trailing NULL. The accept contexts of the entrypoint's listeners use its hosts array, so H2O matches hosts only among the hostconfs of that entrypoint, and the request callback finds the entrypoint from `req->conn->hosts` on every protocol.
+
+H2O takes the first host of the array that matches the request authority and port, and uses the first host that is not strict when none matches. The array lists exact hosts in lexicographic order, then wildcard hosts with the longest suffix first, then the `"*"` host. Every host except `"*"` is strict. An entrypoint without a `"*"` host ends its array with `globalconf->fallback_host`, which has no paths, so a request for an unknown host gets 404 without an upcall. The fallback host is not in `globalconf->hosts`, because `h2o_config_dispose` disposes it separately.
+
+`h2o_config_register_host` keeps one hostconf per host and port, so entrypoints that bind one host and port must bind the same paths to the same routes. A host without a port uses port 65535, which H2O matches with the default port of the request scheme. When plain and TLS entrypoints bind different paths for such a host, plain entrypoints use the hostconf of port 80 and TLS entrypoints that of port 443. H2O picks `"*"` as the default host whatever its port, so each distinct path table of `"*"` gets a separate hostconf, with ports 65535, 65534 and so on. A user `"*"` host with a port is rejected.
 
 ## Responses
 

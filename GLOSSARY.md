@@ -55,7 +55,7 @@ Avoid: Restart, in-place mutation
 
 `Entrypoint`:
 A named ingress policy that groups one or more bind addresses with their HTTP protocol and TLS settings.
-Its stable keyword identifier lets dispatchers refer to ingress without repeating network details.
+Its stable keyword identifier lets routes refer to ingress without repeating network details.
 Avoid: Endpoint, listener
 
 `Bind address`:
@@ -70,33 +70,28 @@ Avoid: Entrypoint
 
 ### Request dispatch
 
-`Dispatch pipeline`:
-The ordered sequence of dispatchers applied after Busker identifies a request's entrypoint.
-It supports both request transformation and selection of a final Ring response.
-Avoid: Router, routing table
+`Route`:
+One entry of `:dispatch`, keyed by its route id.
+It binds a host and path prefix on some or all entrypoints to one Ring handler.
+Avoid: Dispatcher, dispatch rule
 
-`Dispatcher`:
-One conditional stage in the dispatch pipeline.
-It may restrict entrypoints, test a match predicate, invoke a middleware-wrapped handler, and terminate the pipeline.
-Avoid: Route, dispatch rule
+`Route id`:
+The keyword that names a route in `:dispatch`.
+Avoid: Route name
 
-`Match predicate`:
-An optional function that decides whether a dispatcher applies to the current pipeline value.
-Avoid: Matcher
+`Route match`:
+The host and path prefix of a route.
+libh2o selects the route of a request by host specificity, then by the longest path prefix of whole segments.
+Avoid: Match predicate, matcher
 
-`Dispatcher handler`:
-The function invoked when a dispatcher matches.
-Its result either becomes the input to later dispatchers or ends the pipeline when the dispatcher is terminal.
-Avoid: Callback, native handler
+`Route table`:
+The hosts and paths that Busker compiles from `:dispatch` and registers with libh2o for each entrypoint.
+Avoid: Dispatch pipeline
 
-`Dispatcher group`:
-A set of mutually exclusive dispatchers identified by one group value.
-Only the first matching dispatcher in a group runs for a request.
-Avoid: Route group
-
-`Terminal dispatcher`:
-A dispatcher whose result ends the dispatch pipeline immediately.
-Avoid: Final route
+`Catch-all host`:
+The host `"*"` of a route match. An entrypoint uses it for every request whose authority matches no other host of the entrypoint.
+An entrypoint without one answers such requests with 404.
+Avoid: Default host, fallback route
 
 ### TLS and certificates
 

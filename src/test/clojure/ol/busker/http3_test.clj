@@ -413,9 +413,9 @@
                                            :http3? true
                                            :tls {:tls-compatibility-mode
                                                  :modern}}}
-                       :dispatch [{:handler (fn [_]
-                                              {:status 200
-                                               :body "h3-fallback-ok"})}]})]
+                       :dispatch {:app {:handler (fn [_]
+                                                   {:status 200
+                                                    :body "h3-fallback-ok"})}}})]
           (try
             (let [result (util/wait-for-curl-ready! :https :h3 port "/"
                                                     :host "127.0.0.1"

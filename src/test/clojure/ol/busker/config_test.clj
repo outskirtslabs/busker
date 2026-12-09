@@ -2,9 +2,13 @@
   (:require
    [clojure.test :refer [are deftest is testing]]
    [ol.busker.config :as cfg]
+   [ol.busker.routes :as routes]
    [ol.busker.specs :as specs]
    [ol.busker.test-utils :as util]
    [ol.clave.storage :as storage]))
+
+(def ^:private ok-handler
+  (constantly {:status 200}))
 
 (defn- load-errors
   [config]
@@ -64,7 +68,7 @@
                  (cfg/parse-bind ["bad"])))))
 
 (deftest load-new-config-shape-test
-  (testing "loads top-level tls, map entrypoints, and dispatch defaults"
+  (testing "loads top-level tls, map entrypoints, and map dispatch"
     (let [config (cfg/load!
                   {:tls {:storage {:factory 'ol.clave.storage.file/file-storage
                                    :root "target/config-test-storage"}
@@ -78,7 +82,7 @@
                                  :https {:bind ":8443"
                                          :tls {:tls-compatibility-mode
                                                :modern}}}
-                   :dispatch [{:entrypoints #{:https}}]})]
+                   :dispatch {:app {:entrypoints #{:https} :handler ok-handler}}})]
       (is (satisfies? storage/Storage (get-in config [:tls :storage])))
       (is (= ["example.com" "www.example.com"]
              (get-in config [:tls :certificates :manage])))
@@ -116,7 +120,7 @@
                                    :secure {:bind ":8443"}
                                    :secure-http3-disabled {:bind ":9443"
                                                            :http3? false}}
-                     :dispatch [{}]})]
+                     :dispatch {:app {:handler ok-handler}}})]
       (is (= {:clear {:tls false
                       :http3? false}
               :secure {:tls {:tls-compatibility-mode :modern}
@@ -138,7 +142,7 @@
                                            :lifetime-seconds 42}}
                    :entrypoints {:http {:bind ":8080"
                                         :tls false}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (= true (get-in config [:tls :session-tickets :disabled?])))
       (is (= :memory (get-in config [:tls :session-tickets :persistence])))
       (is (= 7 (get-in config [:tls :session-tickets :max-keys])))
@@ -149,7 +153,7 @@
                   {:tls {:session-tickets {:persistence :storage}}
                    :entrypoints {:https {:bind ":8443"
                                          :tls {:tls-compatibility-mode :modern}}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/session-ticket-storage-missing (:error %)) errors))))
 
   (testing "rejects unknown session ticket knobs"
@@ -157,7 +161,7 @@
                   {:tls {:session-tickets {:bogus true}}
                    :entrypoints {:http {:bind ":8080"
                                         :tls false}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/session-ticket-config-invalid (:error %)) errors))))
 
   (testing "malformed session ticket values stay on the normal spec validation path"
@@ -165,22 +169,22 @@
                   {:tls {:session-tickets true}
                    :entrypoints {:http {:bind ":8080"
                                         :tls false}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/config-spec-invalid (:error %)) errors)))))
 
 (deftest validate-entrypoint-selection-test
   (testing "rejects dispatch references to unknown entrypoints"
     (let [errors (load-errors
                   {:entrypoints {:http {:bind ":8080" :tls false}}
-                   :dispatch [{:entrypoints #{:missing}}]})]
-      (is (some #(= ::cfg/dispatch-entrypoint-missing (:error %)) errors))))
+                   :dispatch {:app {:entrypoints #{:missing} :handler ok-handler}}})]
+      (is (some #(= ::routes/route-entrypoint-missing (:error %)) errors))))
 
   (testing "rejects HTTP/3 on explicit cleartext entrypoints"
     (let [errors (load-errors
                   {:entrypoints {:http {:bind ":8080"
                                         :tls false
                                         :http3? true}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/entrypoint-http3-requires-tls (:error %)) errors))))
 
   (testing "rejects conflicting bind usage across entrypoints"
@@ -189,7 +193,7 @@
                                  :https {:bind ":8080"
                                          :tls {:tls-compatibility-mode
                                                :modern}}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/entrypoint-bind-conflict (:error %)) errors)))))
 
 (deftest validate-entrypoint-bind-conflicts-test
@@ -199,7 +203,7 @@
            (some #(= ::cfg/entrypoint-bind-conflict (:error %))
                  (load-errors
                   {:entrypoints {:http {:bind binds :tls false}}
-                   :dispatch [{}]}))))
+                   :dispatch {:app {:handler ok-handler}}}))))
     ["0.0.0.0:8080" "[::]:8080"] false
     ["0.0.0.0:8080" "127.0.0.1:8080"] true
     ["[::]:8080" "[::1]:8080"] true
@@ -220,7 +224,7 @@
                   {:entrypoints {:https {:bind ":8443"
                                          :tls {:tls-compatibility-mode
                                                :modern}}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/tls-missing-certificates (:error %)) errors))))
 
   (testing "rejects pem load entries with missing files"
@@ -231,7 +235,7 @@
                    :entrypoints {:https {:bind ":8443"
                                          :tls {:tls-compatibility-mode
                                                :modern}}}
-                   :dispatch [{}]})]
+                   :dispatch {:app {:handler ok-handler}}})]
       (is (some #(= ::cfg/tls-cert-file-not-found (:error %)) errors))
       (is (some #(= ::cfg/tls-key-file-not-found (:error %)) errors)))))
 
@@ -287,7 +291,7 @@
 
 (deftest n-workers-config-test
   (let [base {:entrypoints {:http {:bind ":8080" :tls false}}
-              :dispatch [{}]}]
+              :dispatch {:app {:handler ok-handler}}}]
     (testing "defaults to the count for the processors available to this JVM"
       (is (= (specs/default-n-workers (.availableProcessors (Runtime/getRuntime)))
              (:n-workers (cfg/load! base))
@@ -299,7 +303,7 @@
 
 (deftest worker-hot-poll-micros-test
   (let [base {:entrypoints {:http {:bind ":8080" :tls false}}
-              :dispatch [{}]}]
+              :dispatch {:app {:handler ok-handler}}}]
     (testing "defaults to zero, which disables the poll"
       (is (= 0 (:worker-hot-poll-micros (cfg/load! base)))))
     (testing "accepts a positive budget"
@@ -312,7 +316,7 @@
 
 (deftest http1-req-io-timeout-while-generating-test
   (let [base {:entrypoints {:http {:bind ":8080" :tls false}}
-              :dispatch [{}]}]
+              :dispatch {:app {:handler ok-handler}}}]
     (testing "defaults to false"
       (is (false? (:http1-req-io-timeout-while-generating? (cfg/load! base)))))
     (testing "accepts true"
@@ -324,7 +328,7 @@
 
 (deftest request-threads-test
   (let [base {:entrypoints {:http {:bind ":8080" :tls false}}
-              :dispatch [{}]}]
+              :dispatch {:app {:handler ok-handler}}}]
     (testing "defaults to a new virtual thread for every request"
       (is (= :per-request (:request-threads (cfg/load! base)))))
     (testing "accepts both values"
@@ -339,7 +343,7 @@
 
 (deftest fixed-response-options-test
   (let [base {:entrypoints {:http {:bind ":8080" :tls false}}
-              :dispatch [{}]}]
+              :dispatch {:app {:handler ok-handler}}}]
     (testing "default to the slot count and body size of the slot layout"
       (is (= {:fixed-response-max-body-size 32768 :fixed-response-slots 256}
              (select-keys (cfg/load! base) [:fixed-response-max-body-size :fixed-response-slots])

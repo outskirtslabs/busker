@@ -29,7 +29,7 @@
    :entrypoints {:http {:bind ":80"
                         :tls false}
                  :https {:bind ":443"}}
-   :dispatch [{:handler handler}]})
+   :dispatch {:app {:handler handler}}})
 
 (defonce server_
   (atom nil))

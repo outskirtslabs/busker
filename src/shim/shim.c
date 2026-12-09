@@ -43,6 +43,8 @@
 _Static_assert(sizeof(clj_req_ctx_t) == 248, "FFM request context size");
 _Static_assert(offsetof(clj_req_meta_t, entrypoint) == 104,
                "FFM request entrypoint offset");
+_Static_assert(offsetof(clj_req_meta_t, route_index) == 108,
+               "FFM request route index offset");
 _Static_assert(offsetof(clj_req_meta_t, connection_id) == 112,
                "FFM request connection id offset");
 _Static_assert(offsetof(clj_req_ctx_t, fixed_slot) == 160, "FFM fixed slot offset");
@@ -334,22 +336,39 @@ size_t clj_h2o_globalconf_size(void) { return sizeof(h2o_globalconf_t); }
 
 size_t clj_h2o_accept_ctx_size(void) { return sizeof(h2o_accept_ctx_t); }
 
-size_t clj_h2o_entrypoint_hosts_size(void) {
-  return sizeof(clj_entrypoint_hosts_t);
+size_t clj_h2o_entrypoint_hosts_size(uint32_t host_count) {
+  return sizeof(clj_entrypoint_hosts_t) +
+         ((size_t)host_count + 1) * sizeof(h2o_hostconf_t *);
 }
 
-h2o_hostconf_t **clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
-                                               h2o_globalconf_t *globalconf,
-                                               uint32_t entrypoint) {
-  if (record == NULL || globalconf == NULL ||
-      entrypoint == CLJ_ENTRYPOINT_UNKNOWN || globalconf->hosts[0] == NULL ||
-      globalconf->hosts[1] != NULL)
+h2o_hostconf_t **
+clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
+                              uint32_t entrypoint,
+                              h2o_hostconf_t *const *hosts,
+                              uint32_t host_count) {
+  if (record == NULL || hosts == NULL || host_count == 0 ||
+      entrypoint == CLJ_ENTRYPOINT_UNKNOWN)
     return NULL;
-  record->hosts[0] = globalconf->hosts[0];
-  record->hosts[1] = NULL;
+  for (uint32_t i = 0; i < host_count; ++i) {
+    if (hosts[i] == NULL)
+      return NULL;
+    record->hosts[i] = hosts[i];
+  }
+  record->hosts[host_count] = NULL;
   record->self = record;
   record->entrypoint = entrypoint;
+  record->host_count = host_count;
   return record->hosts;
+}
+
+h2o_hostconf_t *clj_h2o_config_fallback_host(h2o_globalconf_t *globalconf) {
+  return globalconf == NULL ? NULL : globalconf->fallback_host;
+}
+
+void clj_h2o_hostconf_set_strict_match(h2o_hostconf_t *hostconf,
+                                       int strict_match) {
+  if (hostconf != NULL)
+    hostconf->strict_match = strict_match ? 1 : 0;
 }
 
 /* Returns the entrypoint index of the listener that accepted the request's
@@ -1008,6 +1027,7 @@ static int request_handler(h2o_handler_t *self, h2o_req_t *req) {
   ctx->cleanup = 0;
   ctx->on_request_body_chunk = 0;
   clj_h2o_extract_req_meta(req, &ctx->meta);
+  ctx->meta.route_index = handler->route_index;
   ctx->on_request_cleanup = 0;
   if (handler->on_request_cleanup)
     ctx->on_request_cleanup = handler->on_request_cleanup;
@@ -1051,28 +1071,15 @@ static int request_handler(h2o_handler_t *self, h2o_req_t *req) {
   return 0;
 }
 
-/*
-static void on_context_init(h2o_handler_t *_self, h2o_context_t *ctx) {
-  struct clj_h2o_handler_t *self = (void *)_self;
-  DEBUG_LOG("on_context_init");
-}
-static void on_context_dispose(h2o_handler_t *_self, h2o_context_t *ctx) {
-  struct clj_h2o_handler_t *self = (void *)_self;
-  DEBUG_LOG("on_context_dispose");
-}
-static void on_handler_dispose(h2o_handler_t *_self) {
-  struct clj_h2o_handler_t *self = (void *)_self;
-  DEBUG_LOG("on_handler_dispose");
-}
-*/
-
 clj_h2o_handler_t *
-clj_h2o_create_handler(h2o_hostconf_t *hostconf,
+clj_h2o_create_handler(h2o_hostconf_t *hostconf, const char *path,
+                       uint32_t route_index,
                        int (*on_request)(clj_req_ctx_t *),
                        clj_request_cleanup_cb on_request_cleanup,
                        const clj_h2o_flat_globalconf_t *flat) {
-
-  h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/", 0);
+  if (hostconf == NULL || path == NULL)
+    return NULL;
+  h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, path, 0);
   clj_h2o_handler_t *handler = (clj_h2o_handler_t *)h2o_create_handler(
       pathconf, sizeof(clj_h2o_handler_t));
   if (flat->has_compress_args) {
@@ -1087,12 +1094,10 @@ clj_h2o_create_handler(h2o_hostconf_t *hostconf,
   handler->on_request = on_request;
   handler->on_request_cleanup = on_request_cleanup;
   handler->shutting_down = 0;
+  handler->route_index = route_index;
   handler->super.on_req = request_handler;
   handler->super.supports_request_streaming = 1;
   handler->super.handles_expect = 1;
-  // handler->super.on_context_init = on_context_init;
-  // handler->super.on_context_dispose = on_context_dispose;
-  // handler->super.dispose = on_handler_dispose;
   return handler;
 }
 

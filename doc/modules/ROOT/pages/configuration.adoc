@@ -26,10 +26,10 @@ A minimal HTTP config with HTTP/1.1, HTTP/2, and automatic gzip/zstd/brotli comp
 ----
 {:entrypoints {:http {:bind "127.0.0.1:8080"
                       :tls false}}
- :dispatch    [{:handler (fn [_req]
-                           {:status 200
-                            :headers {"content-type" "text/plain"}
-                            :body "ok"})}]}
+ :dispatch    {:app {:handler (fn [_req]
+                                {:status 200
+                                 :headers {"content-type" "text/plain"}
+                                 :body "ok"})}}}
 ----
 
 That's how you would use Busker when coming from traditional Clojure
@@ -45,10 +45,10 @@ automatically is:
  :entrypoints {:http {:bind ":80"
                       :tls  false}
                :https {:bind ":443"}}
- :dispatch    [{:handler (fn [_req]
-                           {:status 200
-                            :headers {"content-type" "text/plain"}
-                            :body "ok"})}]}
+ :dispatch    {:app {:handler (fn [_req]
+                                {:status 200
+                                 :headers {"content-type" "text/plain"}
+                                 :body "ok"})}}}
 ----
 
 Note the addition of the `example.com` domain, that is required so Busker can
@@ -57,9 +57,9 @@ manage the certificate lifecyle for you.
 An _entrypoint_ names one or more network listeners and the protocols they
 accept.
 
-A _dispatcher_ is one ordered step in the request pipeline that can match,
-transform, or handle requests for one or more entrypoints. In conventional
-Clojure programs there is usually only a single dispatcher: the Ring handler.
+A _route_ sends the requests for a host and path prefix on one or more
+entrypoints to a Ring handler. In conventional Clojure programs there is
+usually only a single route: the Ring handler for every request.
 
 Busker accepts the following top-level config keys.
 
@@ -70,7 +70,7 @@ either use their documented default or remain unset.
 |===
 | key | value
 | `:entrypoints` | Map of entrypoint ids to entrypoint maps (see below).
-| `:dispatch` | Ordered vector of dispatcher maps (see below).
+| `:dispatch` | Map of route ids to route maps (see below).
 | `:tls` | Global TLS, certificate, ACME, and session ticket config (see below).
 | `:n-workers` | Positive integer event loop worker count. The default is half the processors available to the JVM, rounded down, at least `2` and at most `8`.
 | `:worker-hot-poll-micros` | Non-negative integer, default `0`. Longest time in microseconds that a worker with live requests polls for new work before it sleeps. `0` disables the poll. A positive value such as `50` lowers latency when handlers finish inside it, and costs up to that much worker CPU per idle gap.
@@ -170,62 +170,82 @@ The ids (`:plain` and `:secure` above) are arbitrary user-defined keywords.
 - `:http3?` defaults to `true` when TLS is enabled and `false` otherwise.
   HTTP/3 requires TLS and is not supported on Unix domain sockets.
 
-== Dispatchers (`:dispatch`)
+== Routes (`:dispatch`)
 
-Dispatchers describe what Busker does with each request after it arrives.
+Routes describe which Ring handler answers each request.
 
-Busker evaluates them in order, optionally restricting them by entrypoint,
-match predicate, group, middleware, and terminal behavior.
+`:dispatch` in the top-level config is a map of route ids to route maps. A
+route id is a keyword such as `:app` or `:api`.
 
-`:dispatch` in the top-level config is an ordered vector of dispatcher maps.
-
-For conventional Clojure programs, the most common shape is a single
-dispatcher that points at one Ring handler. Start with this unless one server
-needs multiple entrypoint-specific or staged request pipelines.
+For conventional Clojure programs, the most common shape is a single route
+that sends every request to one Ring handler. Start with this unless one
+server serves several sites or entrypoints:
 
 [source,clojure]
 ----
-{:dispatch [{:handler your-ring-handler}]}
+{:dispatch {:app {:handler your-ring-handler}}}
 ----
 
-Advanced use-cases can add entrypoint filters, match predicates, mutually
-exclusive groups, middleware, and terminal behavior. This is useful when using
-Busker as an application router or reverse-proxy-style edge, where one server
-routes different traffic classes before handing each request to the appropriate
-Ring handler or upstream:
+A route can match a host and a path prefix, and can apply to some
+entrypoints only:
 
 [source,clojure]
 ----
-{:dispatch [{:entrypoints #{:secure}
-             :group :site
-             :match my.app/api-request?
-             :middleware [[my.app/wrap-audit {:mode :strict}]
-                          my.app/wrap-auth]
-             :handler my.app/handler
-             :terminal? true}]}
+{:dispatch {:app {:match {:host "app.example.com"}
+                  :handler my.app/handler}
+            :api {:match {:host "api.example.com" :path "/v1"}
+                  :entrypoints #{:https}
+                  :handler my.api/handler}
+            :admin {:entrypoints #{:admin}
+                    :handler my.admin/handler}}}
 ----
 
-- `:entrypoints` - Optional set of entrypoint ids where the dispatcher may run
+- `:handler` - Ring handler function, var, or qualified symbol (required).
+  A var or a symbol calls the current value of the var on each request, so a
+  REPL redefinition takes effect without a reload.
+- `:match` - Optional map with `:host` and `:path` (default:
+  `{:host "*" :path "/"}`).
+- `:entrypoints` - Optional set of entrypoint ids where the route applies
   (default: all entrypoints).
-- `:group` - Optional key that allows only the first matching dispatcher in the
-  group (default: none).
-- `:match` - Optional predicate of the current request (default: match every
-  request).
-- `:middleware` - Vector of middleware functions, symbols, or
-  `[middleware opts]` entries (default: `[]`).
-- `:handler` - Handler function for the dispatcher (default: `{:status 200}`).
-- `:terminal?` - Return the handler result immediately when true
-  (default: `false`).
 
-Function references in `:match`, `:handler`, and `:middleware` may be direct
-functions or qualified symbols.
+Busker selects a route with libh2o's host and path matching before it calls
+any Clojure code:
 
-Middleware entries are Ring-style wrapper functions. `[wrap opts]` calls
-`(wrap handler opts)`, and a bare `wrap` calls `(wrap handler)`.
+- `:host` is an exact host name such as `"app.example.com"`, a leading
+  wildcard such as `"*.example.com"`, or `"*"` for every other host. It matches
+  the `Host` header, or the `:authority` of HTTP/2 and HTTP/3, without regard
+  to case. An exact host wins over a wildcard, and a longer wildcard suffix
+  wins over a shorter one. A wildcard does not match the bare domain:
+  `"*.example.com"` does not match `example.com`.
+- A host without a port matches requests that name no port or the default
+  port of their scheme (80 for HTTP, 443 for HTTPS). A host with a port, such
+  as `"api.example.com:8080"`, matches only requests that name that port. A
+  request for a server on a port other than 80 or 443 names that port, so
+  match it with a host and port, or use `"*"`.
+- `:path` is a path prefix that matches whole segments: `"/api"` matches
+  `/api`, `/api/` and `/api/users`, but not `/apix`. The longest matching path
+  of the host wins. A trailing slash makes no difference.
+- When no route of the entrypoint matches the host, and the entrypoint has no
+  `"*"` route, Busker answers 404 without calling a handler. When the host
+  matches but no path does, Busker also answers 404.
 
-Non-terminal dispatcher results become the current value for later
-dispatchers, so dispatchers can act as request transforms before a terminal
-handler returns a Ring response.
+Busker rejects a config when:
+
+- two routes on one entrypoint have the same host, port and path,
+- one entrypoint has a host both without a port and with port 80 or 443,
+- `"*"` has a port, such as `"*:8080"`,
+- or two entrypoints share a host and port but bind different paths or
+  routes to it. A host without a port on a plain and a TLS entrypoint can
+  bind different paths on each.
+
+To apply Ring middleware, wrap the handler:
+
+[source,clojure]
+----
+{:dispatch {:app {:handler (-> my.app/handler
+                               (wrap-params)
+                               (wrap-session))}}}
+----
 
 == TLS (`:tls`, top-level)
 

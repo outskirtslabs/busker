@@ -153,10 +153,13 @@
     (catch Throwable _ nil)))
 
 (defn on-request
-  [^ExecutorService executor close-callback-dispatch config ring-handler req-ctx-ptr]
+  "Starts the Ring handler of the request whose native context is
+  `req-ctx-ptr`. `route-handlers` has the Ring handler of each route index."
+  [^ExecutorService executor close-callback-dispatch config route-handlers req-ctx-ptr]
   (try
     (let [req-ctx (h2o/copy-request-context req-ctx-ptr)
-          entrypoint (request-entrypoint config (:entrypoint req-ctx))]
+          entrypoint (request-entrypoint config (:entrypoint req-ctx))
+          ring-handler (get route-handlers (:route-index req-ctx))]
       (cond
         (not (pi/running? (worker-context/get-current-worker)))
         h2o/CLJ_HANDLER_SHUTTING_DOWN
@@ -166,6 +169,13 @@
           (trove/log! {:level :error :id ::unknown-entrypoint
                        :msg "Rejected a request whose listener has no known entrypoint"
                        :data {:index (:entrypoint req-ctx)}})
+          h2o/CLJ_HANDLER_ERROR)
+
+        (nil? ring-handler)
+        (do
+          (trove/log! {:level :error :id ::unknown-route
+                       :msg "Rejected a request whose route index has no handler"
+                       :data {:index (:route-index req-ctx)}})
           h2o/CLJ_HANDLER_ERROR)
 
         :else

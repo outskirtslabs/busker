@@ -109,7 +109,9 @@
                                                        :tls (if tls? {:tls-compatibility-mode :modern} false)
                                                        :http3? false}}
                              :n-workers busker-workers
-                             :dispatch [{:handler handler}]}
+                             :dispatch (if (Boolean/getBoolean "busker.bench.local")
+                                         {:benchmark {:handler handler}}
+                                         [{:handler handler}])}
                       tls? (assoc :tls {:certificates {:load [{:type :pem :cert-file certificate
                                                                :key-file private-key}]}})))]
         #(busker/stop! server))

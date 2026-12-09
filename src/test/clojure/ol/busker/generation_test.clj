@@ -381,7 +381,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
                   nil)]
     (try
       (let [worker (first (::generation/workers instance))
@@ -524,7 +524,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 2
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         boom (ex-info "simulated acquire failure" {})
         kept-before (count @@#'generation/failed-retirements_)]
     (doseq [target (gen/acquire-order 2)]
@@ -543,7 +543,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 2
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         boom (ex-info "simulated wake receiver failure" {})
         stop-error (ex-info "simulated stop signal failure" {})
         create-receiver h2o/mt-create-wakeup-receiver
@@ -573,7 +573,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 1
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         boom (ex-info "simulated observe failure" {})
         observe @#'generation/observe
         thrown_ (atom false)
@@ -598,7 +598,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 1
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         boom (ex-info "simulated wake receiver failure" {})
         release-error (ex-info "simulated loop release failure" {})
         observe-error (ex-info "simulated observe failure" {})
@@ -628,7 +628,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 2
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         interrupt (InterruptedException. "simulated interrupt")
         start-worker evloop/start-worker!
         starts_ (atom 0)
@@ -652,7 +652,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 1
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         instance (generation/start! config nil)
         result (do (.interrupt (Thread/currentThread))
                    (generation/stop! instance))]
@@ -667,7 +667,7 @@
         config (config/load! {:n-workers 1
                               :entrypoints {:a {:bind (str "127.0.0.1:" port-a) :tls false}
                                             :b {:bind (str "127.0.0.1:" port-b) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         read-start h2o/socket-read-start
         close-socket h2o/socket-close
         socks_ (atom [])
@@ -719,7 +719,7 @@
             instance (generation/start!
                       (config/load! {:n-workers 1
                                      :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                                     :dispatch [{:handler (constantly {:status 200})}]})
+                                     :dispatch {:app {:handler (constantly {:status 200})}}})
                       nil)
             sock (-> instance ::generation/listener-sockets (get 0) first :socket)
             close-socket h2o/socket-close
@@ -743,7 +743,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 2
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         events_ (atom [])
         arenas_ (atom [])
         contexts_ (atom [])
@@ -803,7 +803,7 @@
   (let [port (util/free-port)
         config (config/load! {:n-workers 1
                               :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         arenas_ (atom [])
         shared-arena mem/shared-arena
         freed_ (atom [])
@@ -850,7 +850,7 @@
                       (try
                         (generation/start!
                          (config/load! {:entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                                        :dispatch [{:handler (constantly {:status 200})}]})
+                                        :dispatch {:app {:handler (constantly {:status 200})}}})
                          nil)
                         nil
                         (catch Throwable t t)))))
@@ -861,7 +861,7 @@
         config (config/load! {:n-workers 1
                               :entrypoints {:a {:bind (str "127.0.0.1:" port-a) :tls false}
                                             :b {:bind (str "127.0.0.1:" port-b) :tls false}}
-                              :dispatch [{:handler (constantly {:status 200})}]})
+                              :dispatch {:app {:handler (constantly {:status 200})}}})
         create-socket h2o/create-socket-for-loop
         close-socket h2o/socket-close
         close-fd! socket/close-fd!
@@ -906,7 +906,7 @@
                   (config/load! {:n-workers 1
                                  :entrypoints {:http {:bind (str "127.0.0.1:" (util/free-port))
                                                       :tls false}}
-                                 :dispatch [{:handler (constantly {:status 200})}]})
+                                 :dispatch {:app {:handler (constantly {:status 200})}}})
                   nil)
         destroy h2o/mt-destroy-response-receiver
         pending h2o/mt-response-pending
@@ -1245,7 +1245,7 @@
           {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                 :tls false}}
            :output-buffer-size (* 4 32768)
-           :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+           :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
          nil)]
     (try
       (let [worker (first (::generation/workers instance))
@@ -1262,7 +1262,7 @@
          (config/load!
           {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                 :tls false}}
-           :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+           :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
          nil)
         worker (first (::generation/workers instance))
         receiver (.get ^AtomicReference (:response-receiver_ worker))
@@ -1289,7 +1289,7 @@
          (config/load!
           {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                 :tls false}}
-           :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+           :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
          nil)
         worker (first (::generation/workers instance))
         slot (first (:response-slots worker))]
@@ -1302,7 +1302,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
                   nil)]
     (try
       (let [worker (first (::generation/workers instance))
@@ -1386,7 +1386,7 @@
         instance (generation/start!
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                    :dispatch [{:handler handler}]})
+                    :dispatch {:app {:handler handler}}})
                   nil)
         pools (::generation/stream-pools instance)
         checked-out #(reduce + (map bp/checked-out pools))
@@ -1416,7 +1416,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
                   nil)]
     (try
       (let [worker (first (::generation/workers instance))
@@ -1468,7 +1468,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
                   nil)]
     (try
       (let [worker (first (::generation/workers instance))
@@ -1537,7 +1537,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
                   nil)]
     (try
       (let [worker (first (::generation/workers instance))
@@ -1587,7 +1587,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                          :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-ready"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-ready"})}}})
                   nil)
         stopped?_ (atom false)]
     (try
@@ -1612,9 +1612,9 @@
         (config/load!
          {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                :tls false}}
-          :dispatch [{:handler (fn [_]
-                                 {:status 200
-                                  :body "generation-ok"})}]})
+          :dispatch {:app {:handler (fn [_]
+                                      {:status 200
+                                       :body "generation-ok"})}}})
         instance (generation/start! compiled-config nil)]
     (try
       (let [result (util/curl :http nil port "/" :max-time 5)]
@@ -1638,9 +1638,9 @@
              (config/load!
               {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                     :tls false}}
-               :dispatch [{:handler (fn [_]
-                                      {:status 200
-                                       :body "ring-submit"})}]})
+               :dispatch {:app {:handler (fn [_]
+                                           {:status 200
+                                            :body "ring-submit"})}}})
              nil)]
         (try
           (let [result (util/curl :http nil port "/" :max-time 5)
@@ -1668,7 +1668,7 @@
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
                     :n-workers 1
-                    :dispatch [{:handler (constantly {:status 200 :body "ring-wakeup"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ring-wakeup"})}}})
                   nil)
         worker (first (::generation/workers instance))
         receiver (.get ^AtomicReference (:response-receiver_ worker))
@@ -1768,7 +1768,7 @@
         instance (generation/start!
                   (config/load! {:n-workers 1
                                  :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                                 :dispatch [{:handler (constantly {:status 200})}]})
+                                 :dispatch {:app {:handler (constantly {:status 200})}}})
                   nil)
         close-socket h2o/socket-close
         closing (promise)
@@ -1842,10 +1842,10 @@
         instance (generation/start!
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                    :dispatch [{:handler (fn [_]
-                                           (.countDown entered)
-                                           (await-ignoring-interrupts release)
-                                           {:status 200})}]})
+                    :dispatch {:app {:handler (fn [_]
+                                                (.countDown entered)
+                                                (await-ignoring-interrupts release)
+                                                {:status 200})}}})
                   nil)
         logged_ (atom [])]
     (try
@@ -1870,9 +1870,9 @@
          (config/load!
           {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                 :tls false}}
-           :dispatch [{:handler (fn [request]
-                                  {:status 200
-                                   :body (slurp (:body request))})}]})
+           :dispatch {:app {:handler (fn [request]
+                                       {:status 200
+                                        :body (slurp (:body request))})}}})
          nil)
         dispatches (mapv :callback-dispatch (::generation/workers instance))]
     (try
@@ -1906,9 +1906,9 @@
              (config/load!
               {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                     :tls false}}
-               :dispatch [{:handler (fn [_]
-                                      {:status 200
-                                       :body "copied-on-worker"})}]})
+               :dispatch {:app {:handler (fn [_]
+                                           {:status 200
+                                            :body "copied-on-worker"})}}})
              nil)]
         (try
           (let [response (util/curl :http nil port "/" :max-time 5)
@@ -1985,36 +1985,36 @@
              (config/load!
               {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                     :tls false}}
-               :dispatch [{:handler (fn [{:keys [uri] :as ring-request}]
-                                      (if (= "/active" uri)
-                                        (let [emitter (:ol.busker.request/emitter ring-request)]
-                                          (Thread/startVirtualThread
-                                           (fn []
-                                             (protocols/emit! emitter {:status 200
-                                                                       :headers {"content-type" "text/event-stream"}})
-                                             (protocols/emit! emitter "event: ready\n\n")
-                                             (protocols/flush! emitter)
-                                             @probe-after-disconnect_
-                                             (try
-                                               (protocols/emit! emitter "event: probe\n\n")
-                                               (protocols/flush! emitter)
-                                               (catch Exception _
-                                                 nil))
-                                             @release-active_
-                                             (when (protocols/open? emitter)
-                                               (protocols/close! emitter))))
-                                          {:body emitter})
-                                        (let [body (slurp (:body ring-request))
-                                              emitter (:ol.busker.request/emitter ring-request)]
-                                          (Thread/startVirtualThread
-                                           (fn []
-                                             (protocols/emit! emitter {:status 200 :headers {}})
-                                             (protocols/emit! emitter (subs body 0 6))
-                                             (protocols/flush! emitter)
-                                             @normal-proceed_
-                                             (protocols/emit! emitter (subs body 6))
-                                             (protocols/close! emitter)))
-                                          {:body emitter})))}]})
+               :dispatch {:app {:handler (fn [{:keys [uri] :as ring-request}]
+                                           (if (= "/active" uri)
+                                             (let [emitter (:ol.busker.request/emitter ring-request)]
+                                               (Thread/startVirtualThread
+                                                (fn []
+                                                  (protocols/emit! emitter {:status 200
+                                                                            :headers {"content-type" "text/event-stream"}})
+                                                  (protocols/emit! emitter "event: ready\n\n")
+                                                  (protocols/flush! emitter)
+                                                  @probe-after-disconnect_
+                                                  (try
+                                                    (protocols/emit! emitter "event: probe\n\n")
+                                                    (protocols/flush! emitter)
+                                                    (catch Exception _
+                                                      nil))
+                                                  @release-active_
+                                                  (when (protocols/open? emitter)
+                                                    (protocols/close! emitter))))
+                                               {:body emitter})
+                                             (let [body (slurp (:body ring-request))
+                                                   emitter (:ol.busker.request/emitter ring-request)]
+                                               (Thread/startVirtualThread
+                                                (fn []
+                                                  (protocols/emit! emitter {:status 200 :headers {}})
+                                                  (protocols/emit! emitter (subs body 0 6))
+                                                  (protocols/flush! emitter)
+                                                  @normal-proceed_
+                                                  (protocols/emit! emitter (subs body 6))
+                                                  (protocols/close! emitter)))
+                                               {:body emitter})))}}})
              nil)]
         (try
           (let [result (util/curl :http :h1 port "/normal"
@@ -2097,7 +2097,7 @@
                       (config/load!
                        {:n-workers 1
                         :entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                        :dispatch [{:handler (fn [_] {:status 200 :body "ok"})}]})
+                        :dispatch {:app {:handler (fn [_] {:status 200 :body "ok"})}}})
                       nil)
             url (str "http://127.0.0.1:" port "/")]
         (try
@@ -2128,9 +2128,9 @@
            (config/load!
             {:entrypoints {:http {:bind (str "127.0.0.1:" port)
                                   :tls false}}
-             :dispatch [{:handler (fn [request]
-                                    {:status 200
-                                     :body (slurp (:body request))})}]})
+             :dispatch {:app {:handler (fn [request]
+                                         {:status 200
+                                          :body (slurp (:body request))})}}})
            nil)]
       (try
         (let [result (util/curl :http nil port "/"

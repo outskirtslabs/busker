@@ -14,22 +14,23 @@
       (vec ports)
       (recur (conj ports (util/free-port))))))
 
-(def ^:private dispatch
-  "An `:admin`-only dispatcher ahead of a catch-all; both answer with the
-  entrypoint they saw."
-  [{:entrypoints #{:admin}
-    :terminal? true
-    :handler (fn [req]
-               {:status 200
-                :body (str "admin-only:" (name (:ol.busker/entrypoint req)))})}
-   {:handler (fn [req]
-               {:status 200
-                :body (str "any:" (name (:ol.busker/entrypoint req)))})}])
+(defn- dispatch
+  "An `:admin`-only route and a route for every other entrypoint. Both answer
+  with the entrypoint they saw."
+  [entrypoints]
+  {:admin {:entrypoints #{:admin}
+           :handler (fn [req]
+                      {:status 200
+                       :body (str "admin-only:" (name (:ol.busker/entrypoint req)))})}
+   :any {:entrypoints (disj (set (keys entrypoints)) :admin)
+         :handler (fn [req]
+                    {:status 200
+                     :body (str "any:" (name (:ol.busker/entrypoint req)))})}})
 
 (defn- start!
   [entrypoints]
   (busker/start! (util/with-static-tls {:entrypoints entrypoints
-                                        :dispatch dispatch})))
+                                        :dispatch (dispatch entrypoints)})))
 
 (defn- request
   "Sends one request and returns `[body http-version]`; `host` is sent as the
@@ -63,7 +64,7 @@
         (wait-ready! :http :h1 admin)
         (is (= ["any:public" "1.1"]
                (request :http :h1 public (str "x:" admin)))
-            "the admin-only dispatcher must not run for the public listener")
+            "the admin-only route must not run for the public listener")
         (is (= ["admin-only:admin" "1.1"]
                (request :http :h1 admin (str "x:" public))))
         (finally

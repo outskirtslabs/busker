@@ -232,19 +232,58 @@
      :compress_args_zstd_quality (num-val :compress-zstd-level)}))
 
 (defn- create-entrypoint-hosts
-  "Allocates the native hosts record of the entrypoint at `index` and returns the
-  hosts array for the accept contexts of its listeners. Connections keep that
-  pointer, and the request callback reads the entrypoint index back from it."
-  [arena config-ptr index]
-  (let [record (mem/alloc arena (h2o/entrypoint-hosts-size))
-        hosts (h2o/entrypoint-hosts-init record config-ptr (int index))]
+  "Allocates the native hosts record of the entrypoint at `index` with the
+  hostconfs `hostconf-ptrs`, in order, and returns the hosts array for the
+  accept contexts of its listeners. Connections keep that pointer, and the
+  request callback reads the entrypoint index back from it."
+  [arena index hostconf-ptrs]
+  (let [n (count hostconf-ptrs)
+        record (mem/alloc arena (h2o/entrypoint-hosts-size (int n)))
+        hosts (with-open [scratch (mem/confined-arena)]
+                (let [hosts-ptr (mem/alloc scratch (* n (mem/sizeof :pointer)))]
+                  (mem/write hosts-ptr [:array :pointer n] (vec hostconf-ptrs))
+                  (h2o/entrypoint-hosts-init record (int index) hosts-ptr (int n))))]
     (when (or (nil? hosts) (mem/null? hosts))
       (throw (ex-info "Could not create the native hosts array of an entrypoint"
                       {:index index})))
     hosts))
 
+(defn- register-hostconf
+  "Registers the hostconf of `host` and `port` in the global configuration and
+  returns it."
+  [config-ptr {:keys [host port strict?]}]
+  (let [hostconf (with-open [arena (mem/confined-arena)]
+                   (h2o/config-register-host config-ptr (h2o/str->iovec host arena) (int port)))]
+    (when (or (nil? hostconf) (mem/null? hostconf))
+      (throw (ex-info "Could not register a native hostconf"
+                      {:host host :port port})))
+    (h2o/hostconf-set-strict-match hostconf (if strict? 1 0))
+    hostconf))
+
+(defn- register-routes
+  "Registers the hostconfs and paths of the route table of `config`. Every
+  path handler passes its requests to the stubs of `request-callbacks`.
+  Returns the handler pointers and the hosts array of each entrypoint."
+  [arena config-ptr flat-config-ptr request-callbacks config]
+  (let [{:keys [hostconfs entrypoints]} (config/route-table config)
+        hostconf-ptrs (mapv #(register-hostconf config-ptr %) hostconfs)
+        fallback-host (h2o/config-fallback-host config-ptr)]
+    {:handlers (into []
+                     (for [[hostconf-ptr {:keys [paths]}] (map vector hostconf-ptrs hostconfs)
+                           [path route-index] paths]
+                       (h2o/create-handler hostconf-ptr path route-index
+                                           request-callbacks flat-config-ptr)))
+     :entrypoint-hosts (into {}
+                             (map-indexed
+                              (fn [index {:keys [id hosts fallback?]}]
+                                [id (create-entrypoint-hosts
+                                     arena index
+                                     (cond-> (mapv hostconf-ptrs hosts)
+                                       fallback? (conj fallback-host)))]))
+                             entrypoints)}))
+
 (defn- acquire-config
-  [{::g/keys [arena executor close-callback-executor ring-handler config max-connections] :as g} _]
+  [{::g/keys [arena executor close-callback-executor route-handlers config max-connections] :as g} _]
   (h2o/conn-limit-set-max max-connections)
   (let [config-ptr (mem/alloc arena (h2o/globalconf-size))
         flat-config-ptr (mem/alloc arena h2o/ffi-clj-h2o-flat-globalconf-t)
@@ -254,25 +293,22 @@
     (mem/write flat-config-ptr h2o/ffi-clj-h2o-flat-globalconf-t flat-config)
     (h2o/create-global-conf config-ptr flat-config-ptr)
     (try
-      (let [hostconf-ptr (with-open [arena2 (mem/confined-arena)]
-                           (h2o/config-register-host config-ptr (h2o/str->iovec "default" arena2) 65535))
-            entrypoint-hosts (into {}
-                                   (map-indexed (fn [index id]
-                                                  [id (create-entrypoint-hosts arena config-ptr index)]))
-                                   (config/entrypoint-ids config))
-            close-callback-dispatch (close-callback-dispatcher close-callback-executor)
+      (let [close-callback-dispatch (close-callback-dispatcher close-callback-executor)
             on-request-cb (fn [req-ctx-ptr]
                             (try
                               (request/on-request executor close-callback-dispatch config
-                                                  ring-handler req-ctx-ptr)
+                                                  route-handlers req-ctx-ptr)
                               (catch Throwable t
                                 (request/request-callback-failed! ::request/request-callback-failed t)
-                                h2o/CLJ_HANDLER_OVERLOADED)))]
+                                h2o/CLJ_HANDLER_OVERLOADED)))
+            request-callbacks (h2o/create-request-callbacks on-request-cb request/on-request-cleanup arena)
+            {:keys [handlers entrypoint-hosts]}
+            (register-routes arena config-ptr flat-config-ptr request-callbacks config)]
         (assoc g
                ::g/config-ptr config-ptr
                ::g/entrypoint-hosts entrypoint-hosts
-               ::g/handler (h2o/create-handler hostconf-ptr on-request-cb request/on-request-cleanup
-                                               flat-config-ptr arena)))
+               ::g/request-callbacks request-callbacks
+               ::g/handlers handlers))
       (catch Throwable t
         (undo-and-throw t #(h2o/config-dispose config-ptr))))))
 
@@ -605,13 +641,12 @@
 ;;; Stop
 
 (defn signal-stop!
-  "Stops new work: marks the workers and then the handler as stopping, stops
+  "Stops new work: marks the workers and then the handlers as stopping, stops
   the key manager and shuts down the request executor. Each worker can still
   finish at most one accept that it started before the stop."
-  [{::g/keys [handler ^AtomicBoolean shutting-down? key-manager workers ^ExecutorService executor]}]
+  [{::g/keys [handlers ^AtomicBoolean shutting-down? key-manager workers ^ExecutorService executor]}]
   (.set shutting-down? true)
-  (when-let [handler-ptr (::h2o/handler-ptr handler)]
-    (h2o/handler-set-shutting-down handler-ptr 1))
+  (run! #(h2o/handler-set-shutting-down % 1) handlers)
   (some-> key-manager tickets/stop-key-manager!)
   (when-let [workers (seq (remove nil? workers))]
     (doseq [worker workers]

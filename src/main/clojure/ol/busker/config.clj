@@ -3,6 +3,7 @@
   (:require
    [clojure.walk :as walk]
    [clojure.string :as str]
+   [ol.busker.routes :as routes]
    [ol.busker.specs :as specs]
    [ol.clave.crypto.impl.parse-ip :as parse-ip]
    [ol.clave.storage :as storage])
@@ -399,17 +400,11 @@
                         {:problems (-> config
                                        specs/explain-config
                                        :clojure.spec.alpha/problems)})])
-        dispatch-errors
-        (mapcat (fn [{:keys [entrypoints] :as dispatcher}]
-                  (keep (fn [entrypoint-id]
-                          (when-not (contains? (:entrypoints config) entrypoint-id)
-                            (config-error
-                             ::dispatch-entrypoint-missing
-                             "Dispatcher references an unknown entrypoint."
-                             {:dispatcher dispatcher
-                              :entrypoint entrypoint-id})))
-                        entrypoints))
-                (or dispatch []))
+        dispatch-errors (when (and (map? entrypoints) (seq entrypoints)
+                                   (not missing-dispatch?))
+                          (routes/errors (vec (keys entrypoints))
+                                         #(map? (get-in entrypoints [% :tls]))
+                                         dispatch))
         tls-errors
         (-> []
             (maybe-add-error
@@ -444,7 +439,7 @@
       missing-dispatch?
       (conj (config-error
              ::config-no-dispatch
-             "Config must include at least one dispatcher."
+             "Config must include at least one route in :dispatch."
              {}))
 
       (and (map? entrypoints) (seq entrypoints))
@@ -515,40 +510,6 @@
     (throw (ex-info "Invalid :tls :storage value."
                     {:value value}))))
 
-(defn- compile-middleware-entry
-  [entry]
-  (cond
-    (vector? entry)
-    (let [[wrap-ref opts] entry
-          wrap-fn (resolve-function-ref wrap-ref :middleware)]
-      (fn [handler]
-        (if (some? opts)
-          (wrap-fn handler opts)
-          (wrap-fn handler))))
-
-    (or (callable-value? entry) (qualified-symbol-ref? entry))
-    (let [wrap-fn (resolve-function-ref entry :middleware)]
-      (fn [handler]
-        (wrap-fn handler)))
-
-    :else
-    (throw (ex-info "Invalid middleware entry."
-                    {:entry entry}))))
-
-(defn- compile-dispatcher
-  [dispatcher]
-  (let [match-fn (resolve-function-ref (:match dispatcher) :match)
-        base-handler (or (resolve-function-ref (:handler dispatcher) :handler)
-                         (fn [_] {:status 200}))
-        middleware (map compile-middleware-entry (:middleware dispatcher))
-        handler (reduce (fn [handler middleware-fn]
-                          (middleware-fn handler))
-                        base-handler
-                        middleware)]
-    (assoc dispatcher
-           :match-fn match-fn
-           :compiled-handler handler)))
-
 (defn entrypoint->listeners
   [[entrypoint-id entrypoint]]
   (let [{:keys [bind http3? tls]} entrypoint
@@ -596,6 +557,9 @@
     (walk/postwalk
      (fn [value]
        (cond
+         (var? value)
+         (symbol value)
+
          (callable-value? value)
          callable-placeholder
 
@@ -616,58 +580,24 @@
   (or (get config entrypoint-ids-key)
       (vec (keys (:entrypoints config)))))
 
-(defn- build-entrypoint-resolver
-  "Returns a function of a request that gives its `:ol.busker/entrypoint`.
-  Requests from a listener already carry the entrypoint of the listener that
-  accepted their connection. A request without one, made by hand in a test or
-  passed straight to the dispatch handler, gets the first entrypoint."
-  [entrypoints]
-  (let [fallback (ffirst entrypoints)]
-    (if (= 1 (count entrypoints))
-      (constantly fallback)
-      (fn [req]
-        (or (:ol.busker/entrypoint req)
-            fallback)))))
+(def ^:private route-table-key
+  ::route-table)
 
-(defn- build-dispatch-handler
+(def ^:private route-handlers-key
+  ::route-handlers)
+
+(defn route-table
+  "Returns the compiled route table of `config`, see
+  [[ol.busker.routes/compile-table]]."
   [config]
-  (let [resolve-entrypoint (build-entrypoint-resolver (:entrypoints config))
-        dispatchers (mapv compile-dispatcher (:dispatch config))]
-    (fn [req]
-      (loop [current (assoc req :ol.busker/entrypoint
-                            (resolve-entrypoint req))
-             matched-groups #{}
-             matched? false
-             [dispatcher & more] dispatchers]
-        (if-not dispatcher
-          (if matched?
-            current
-            {:status 200})
-          (let [{:keys [entrypoints group match-fn compiled-handler terminal?]}
-                dispatcher
-                entrypoint-id (:ol.busker/entrypoint current)
-                bound? (if (contains? dispatcher :entrypoints)
-                         (contains? entrypoints entrypoint-id)
-                         true)
-                group-available? (or (nil? group)
-                                     (not (contains? matched-groups group)))
-                matches? (or (nil? match-fn)
-                             (match-fn current))]
-            (if (and bound? group-available? matches?)
-              (let [result (compiled-handler current)
-                    matched-groups (cond-> matched-groups
-                                     group (conj group))]
-                (if terminal?
-                  result
-                  (recur result matched-groups true more)))
-              (recur current matched-groups matched? more))))))))
+  (or (get config route-table-key)
+      (throw (ex-info "Config has not been compiled."
+                      {:config-keys (keys config)}))))
 
-(def ^:private dispatch-handler-key
-  ::dispatch-handler)
-
-(defn dispatch-handler
+(defn route-handlers
+  "Returns the Ring handler of each route of `config`, in route index order."
   [config]
-  (or (get config dispatch-handler-key)
+  (or (get config route-handlers-key)
       (throw (ex-info "Config has not been compiled."
                       {:config-keys (keys config)}))))
 
@@ -681,10 +611,15 @@
                                (update :config-fn
                                        #(when % (resolve-function-ref % :config-fn))))
                            tls)))
-        handler (build-dispatch-handler config)]
+        entrypoint-ids (vec (keys (:entrypoints config)))
+        table (routes/compile-table entrypoint-ids
+                                    #(map? (get-in config [:entrypoints % :tls]))
+                                    (:dispatch config))]
     (assoc config
-           dispatch-handler-key handler
-           entrypoint-ids-key (vec (keys (:entrypoints config))))))
+           route-table-key table
+           route-handlers-key (mapv #(resolve-function-ref (get-in config [:dispatch % :handler]) :handler)
+                                    (:route-ids table))
+           entrypoint-ids-key entrypoint-ids)))
 
 (defn load!
   [user-config]

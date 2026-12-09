@@ -205,7 +205,7 @@
           :h2o-header      40
           :generator       16
           :request-meta    120
-          :entrypoint-hosts (native/entrypoint-hosts-size)
+          :entrypoint-hosts (native/entrypoint-hosts-size 2)
           :request-context (native/req-ctx-size)
           :globalconf      336
           :ticket          128}
@@ -217,7 +217,7 @@
           :h2o-header      (ffi/sizeof native/ffi-h2o-header-t)
           :generator       (ffi/sizeof native/ffi-h2o-generator-t)
           :request-meta    (ffi/sizeof native/ffi-clj-req-meta-t)
-          :entrypoint-hosts 32
+          :entrypoint-hosts (+ 16 (* 3 8))
           :request-context (ffi/sizeof native/ffi-clj-req-ctx-t)
           :globalconf      (ffi/sizeof native/ffi-clj-h2o-flat-globalconf-t)
           :ticket          (ffi/sizeof native/ffi-clj-session-ticket-t)})))
@@ -242,6 +242,7 @@
                    [native/ffi-h2o-generator-t :stop pointer 8]
                    [native/ffi-clj-req-meta-t :is_early_data 1 102]
                    [native/ffi-clj-req-meta-t :entrypoint 1 104]
+                   [native/ffi-clj-req-meta-t :route_index 1 108]
                    [native/ffi-clj-req-meta-t :connection_id 1 112]
                    [native/ffi-clj-req-ctx-t [:meta :headers_len] 1 96]
                    [native/ffi-clj-req-ctx-t [:meta :entrypoint] 1 112]
@@ -288,6 +289,7 @@
                                      :has_body        1
                                      :is_early_data   0
                                      :entrypoint      3
+                                     :route_index     5
                                      :connection_id   12345}
      :on-cleanup                    (pointer)
      :on-request-body-chunk         (pointer)
@@ -342,6 +344,7 @@
    :has_body        100
    :is_early_data   102
    :entrypoint      104
+   :route_index     108
    :connection_id   112})
 
 (def ^:private generator-reader-offsets
@@ -363,6 +366,7 @@
             [:meta :has_body] (+ meta native/req-meta-has-body-offset)
             [:meta :is_early_data] (+ meta native/req-meta-early-data-offset)
             [:meta :entrypoint] (+ meta native/req-meta-entrypoint-offset)
+            [:meta :route_index] (+ meta native/req-meta-route-index-offset)
             [:meta :connection_id] (+ meta native/req-meta-connection-id-offset)}
            {:req (ffi-byte-offset native/ffi-clj-req-ctx-t :req pointer)
             :meta (ffi-byte-offset native/ffi-clj-req-ctx-t [:meta :authority] pointer)
@@ -376,6 +380,7 @@
             [:meta :has_body] (ffi-byte-offset native/ffi-clj-req-ctx-t [:meta :has_body] 1)
             [:meta :is_early_data] (ffi-byte-offset native/ffi-clj-req-ctx-t [:meta :is_early_data] 1)
             [:meta :entrypoint] (ffi-byte-offset native/ffi-clj-req-ctx-t [:meta :entrypoint] 1)
+            [:meta :route_index] (ffi-byte-offset native/ffi-clj-req-ctx-t [:meta :route_index] 1)
             [:meta :connection_id] (ffi-byte-offset native/ffi-clj-req-ctx-t [:meta :connection_id] 1)}))
     (is (= {:size native/header-size
             :name-length native/header-length-offset
@@ -444,8 +449,8 @@
   native memory is freed before this returns. `:headers` is a map or a sequence
   of name and value pairs."
   [{:keys [authority method path remote-addr scheme headers http-version has-body early-data
-           entrypoint]
-    :or {entrypoint 0}}]
+           entrypoint route-index]
+    :or {entrypoint 0 route-index 0}}]
   (with-open [arena (ffi/confined-arena)]
     (let [text (fn [s]
                  (if s
@@ -474,6 +479,7 @@
                                :headers header-ptr :headers_len header-count
                                :http_version http-version :has_body has-body
                                :is_early_data early-data :entrypoint entrypoint
+                               :route_index route-index
                                :connection_id 1}))
       (native/copy-request-context pointer))))
 
@@ -484,6 +490,9 @@
                                               :entrypoint (unchecked-int 0xFFFFFFFF))))))
   (is (not (contains? native/assembled-request-keys :ol.busker/entrypoint))
       "the entrypoint comes from the overlay, so reading it does not decode the request"))
+
+(deftest copy-request-context-reads-the-route-index-test
+  (is (= 7 (:route-index (copied-snapshot (assoc wrk-request-snapshot :route-index 7))))))
 
 (deftest request-connection-id-reads-the-native-context-test
   (with-open [arena (ffi/confined-arena)]
@@ -732,6 +741,7 @@
                             :has_body 1
                             :is_early_data 1
                             :entrypoint 0
+                            :route_index 0
                             :connection_id 1}))
         pointer (ffi/alloc arena native/ffi-clj-req-ctx-t)]
     (ffi/write pointer native/ffi-clj-req-ctx-t context)

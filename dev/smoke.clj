@@ -160,7 +160,7 @@
                                                :tls false}
                                         :https {:bind https-bind
                                                 :tls {:tls-compatibility-mode :modern}}}
-                          :dispatch [{:handler router}]})]
+                          :dispatch {:app {:handler router}}})]
     (println "Server started with managed TLS")
     (println "HTTP bind:" http-bind "HTTPS bind:" https-bind)
     (println "Managed domain:" domain)

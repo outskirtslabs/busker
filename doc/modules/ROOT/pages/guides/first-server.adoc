@@ -72,7 +72,7 @@ Create `main.clj`.
 (def config
   {:entrypoints {:http {:bind "127.0.0.1:8080"
                         :tls false}}
-   :dispatch [{:handler handler}]})
+   :dispatch {:app {:handler handler}}})
 
 (def server (atom nil))
 
@@ -89,7 +89,7 @@ Create `main.clj`.
 
 The config is a plain map.
 `:entrypoints` names one listener bound to `127.0.0.1:8080` with TLS turned off, so the server speaks plain HTTP.
-`:dispatch` is the request pipeline; here it holds one dispatcher whose `:handler` is your Ring handler.
+`:dispatch` maps route ids to routes. Here the one route `:app` sends every request to your Ring handler.
 See xref:ROOT:configuration.adoc[Configuration] for the full config shape.
 
 `start!` saves Busker's opaque server handle in the `server` atom.

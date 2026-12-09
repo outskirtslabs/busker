@@ -81,6 +81,8 @@ typedef struct {
   /* Index of the entrypoint whose listener accepted the connection, or
      CLJ_ENTRYPOINT_UNKNOWN. */
   uint32_t entrypoint;
+  /* Index of the route whose handler H2O selected for the request. */
+  uint32_t route_index;
   /* H2O's id of the request's connection (h2o_conn_t.id). One process-wide
      counter numbers HTTP/1, HTTP/2 and HTTP/3 connections from 1 and never
      reuses an id, unlike the connection's address. */
@@ -92,14 +94,16 @@ typedef struct {
 /* The hosts array given to the accept contexts of one entrypoint's listeners.
  * H2O keeps that pointer in every connection it accepts (conn->hosts, for
  * HTTP/1, HTTP/2 including h2c, and HTTP/3), so the request callback finds
- * the record, and the entrypoint index, from req->conn->hosts. All records
- * point at the one hostconf of the global configuration. */
-typedef struct clj_entrypoint_hosts_t clj_entrypoint_hosts_t;
-struct clj_entrypoint_hosts_t {
-  h2o_hostconf_t *hosts[2]; /* the hostconf, then NULL */
-  const clj_entrypoint_hosts_t *self;
+ * the record, and the entrypoint index, from req->conn->hosts. The hostconfs
+ * are in the global configuration, except globalconf->fallback_host, which
+ * an entrypoint without a catch-all host lists last. Allocate
+ * clj_h2o_entrypoint_hosts_size(host_count) bytes for a record. */
+typedef struct clj_entrypoint_hosts_t {
+  const struct clj_entrypoint_hosts_t *self;
   uint32_t entrypoint;
-};
+  uint32_t host_count;
+  h2o_hostconf_t *hosts[]; /* host_count entries + trailing NULL */
+} clj_entrypoint_hosts_t;
 
 typedef struct clj_req_ctx_t clj_req_ctx_t;
 typedef struct clj_mt_receiver_t clj_mt_receiver_t;
@@ -145,6 +149,7 @@ typedef struct {
   int (*on_request)(clj_req_ctx_t *);
   clj_request_cleanup_cb on_request_cleanup;
   int shutting_down;
+  uint32_t route_index;
 } clj_h2o_handler_t;
 
 void clj_h2o_handler_set_shutting_down(clj_h2o_handler_t *handler,
@@ -259,17 +264,30 @@ size_t clj_h2o_globalconf_size(void);
 /* Return size of h2o_accept_ctx_t for FFI allocation */
 size_t clj_h2o_accept_ctx_size(void);
 
-/* Return size of clj_entrypoint_hosts_t for FFI allocation */
-size_t clj_h2o_entrypoint_hosts_size(void);
+/* Return the size of a clj_entrypoint_hosts_t record with `host_count`
+ * hosts */
+size_t clj_h2o_entrypoint_hosts_size(uint32_t host_count);
 
-/* Fill `record` for entrypoint index `entrypoint` with the single hostconf of
- * `globalconf`. Returns the hosts array to put in the accept contexts of the
- * entrypoint's listeners, or NULL if `globalconf` does not have exactly one
- * hostconf or `entrypoint` is CLJ_ENTRYPOINT_UNKNOWN. `record` must stay
+/* Fill `record` for entrypoint index `entrypoint` with the `host_count`
+ * hostconfs of `hosts`, in order. Returns the hosts array to put in the accept
+ * contexts of the entrypoint's listeners, or NULL if `host_count` is 0, an
+ * entry of `hosts` is NULL or `entrypoint` is CLJ_ENTRYPOINT_UNKNOWN. `record`
+ * must have clj_h2o_entrypoint_hosts_size(host_count) bytes and stay
  * allocated as long as the global configuration. */
-h2o_hostconf_t **clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
-                                               h2o_globalconf_t *globalconf,
-                                               uint32_t entrypoint);
+h2o_hostconf_t **
+clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
+                              uint32_t entrypoint,
+                              h2o_hostconf_t *const *hosts,
+                              uint32_t host_count);
+
+/* Return the hostconf that H2O uses when no host of a connection matches. It
+ * answers every request with 404. It is not in globalconf->hosts. */
+h2o_hostconf_t *clj_h2o_config_fallback_host(h2o_globalconf_t *globalconf);
+
+/* A strict host is used only when the request authority matches it, never
+ * as the default host of a connection. */
+void clj_h2o_hostconf_set_strict_match(h2o_hostconf_t *hostconf,
+                                       int strict_match);
 
 /* Set on_req callback for handler */
 void clj_handler_set_on_req(h2o_handler_t *handler,
@@ -305,13 +323,12 @@ void clj_h2o_send_informational(clj_req_ctx_t *ctx, int status,
                                 const clj_header_t *headers,
                                 size_t headers_len);
 
-/* Create and configure h2o handler with optional callbacks.
- * All callback parameters can be NULL except on_req_callback.
- * supports_request_streaming: 1 to enable, 0 to disable
- * handles_expect: 1 to enable, 0 to disable
- */
+/* Register `path` on `hostconf` with a handler that passes each request to
+ * `on_request` with `route_index` in its metadata. on_request_cleanup can be
+ * NULL. Returns NULL if `path` is NULL. */
 clj_h2o_handler_t *
-clj_h2o_create_handler(h2o_hostconf_t *hostconf,
+clj_h2o_create_handler(h2o_hostconf_t *hostconf, const char *path,
+                       uint32_t route_index,
                        int (*on_request)(clj_req_ctx_t *),
                        clj_request_cleanup_cb on_request_cleanup,
                        const clj_h2o_flat_globalconf_t *flat);

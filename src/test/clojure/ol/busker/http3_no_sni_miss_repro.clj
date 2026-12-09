@@ -22,7 +22,7 @@
         :entrypoints {:tls {:bind (str "127.0.0.1:" port)
                             :http3? true
                             :tls {:tls-compatibility-mode :modern}}}
-        :dispatch [{:handler (fn [_] {:status 200 :body "h3-no-default"})}]})
+        :dispatch {:app {:handler (fn [_] {:status 200 :body "h3-no-default"})}}})
       (Thread/sleep 300)
       (let [result (util/curl :https :h3 port "/" :host "127.0.0.1" :max-time 5)]
         (println "curl-exit" (:exit result))

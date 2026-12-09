@@ -81,11 +81,11 @@
         instance (generation/start!
                   (config/load!
                    {:entrypoints {:http {:bind (str "127.0.0.1:" port) :tls false}}
-                    :dispatch [{:handler (constantly {:status 200 :body "ok"})}]})
+                    :dispatch {:app {:handler (constantly {:status 200 :body "ok"})}}})
                   nil)
         failure (StackOverflowError.)]
     (try
-      (let [on-request-cb (-> instance ::generation/handler ::h2o/on-request-cb)
+      (let [on-request-cb (-> instance ::generation/request-callbacks ::h2o/on-request-cb)
             [result events]
             (with-redefs [request/on-request (fn [& _] (throw failure))]
               (capture-logs #(on-request-cb ffi/null)))]

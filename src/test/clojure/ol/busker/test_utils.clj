@@ -83,7 +83,7 @@
 
 (defn with-handler
   [handler config]
-  (assoc config :dispatch [{:handler handler}]))
+  (assoc config :dispatch {:app {:handler handler}}))
 
 (defn- format-url-host
   [host]
