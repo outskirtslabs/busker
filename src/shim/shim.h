@@ -352,6 +352,23 @@ size_t clj_h2o_start_response(
     clj_response_generator_proceed_cb on_response_generator_proceed,
     clj_response_generator_stop_cb on_response_generator_stop);
 
+/* Starts the final response of `ctx` with a generator of the shim, which
+   gives the body without the JVM. With a NULL `generator`, the caller ends
+   the response without a body at once with clj_h2o_sendvec. Returns false,
+   and starts nothing, when the request ended or its response started. */
+bool clj_h2o_start_native_response(clj_req_ctx_t *ctx,
+                                   h2o_generator_t *generator, int status,
+                                   const clj_header_t *headers,
+                                   size_t headers_len, size_t content_length,
+                                   int compress_hint);
+
+/* Request cleanup frees JVM memory, such as client calls, when it reaches the
+   JVM. Between these two calls a cleanup reaches the JVM only at the end, so a
+   downcall that sends can use that memory after the send. Returns whether
+   this call started the collection. */
+bool clj_h2o_cleanup_batch_begin(void);
+void clj_h2o_cleanup_batch_end(bool started);
+
 void clj_h2o_send_informational(clj_req_ctx_t *ctx, int status,
                                 const clj_header_t *headers,
                                 size_t headers_len);

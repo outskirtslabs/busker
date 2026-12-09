@@ -486,6 +486,10 @@ static void resume_cleanup_batch(bool collecting) {
   tls_cleanup_batch.collecting = collecting;
 }
 
+bool clj_h2o_cleanup_batch_begin(void) { return begin_cleanup_batch(); }
+
+void clj_h2o_cleanup_batch_end(bool started) { end_cleanup_batch(started); }
+
 int clj_h2o_evloop_run(h2o_evloop_t *loop, int32_t max_wait) {
   bool started = begin_cleanup_batch();
   int ret = h2o_evloop_run(loop, max_wait);
@@ -704,6 +708,29 @@ void clj_h2o_send_informational(clj_req_ctx_t *ctx, int status,
   send_informational_response(ctx, status, headers, headers_len);
 }
 
+static void start_streaming_response(clj_req_ctx_t *ctx,
+                                     h2o_generator_t *generator, int status,
+                                     const clj_header_t *headers,
+                                     size_t headers_len, size_t content_length,
+                                     int compress_hint) {
+  h2o_req_t *req = ctx->req;
+  req->res.status = status;
+  req->res.reason = status_reason_phrase(status);
+  req->res.content_length = content_length;
+  copy_headers_to_response(req, headers, headers_len);
+  add_date_unless_set(req);
+  req->compress_hint = compress_hint;
+  ctx->response_started = 1;
+  if (ctx->body_state != CLJ_BODY_AWAITING_CHUNK)
+    h2o_timer_unlink(&ctx->decision_timer);
+  /* The handler can still read the upload after a streaming head. HTTP/1.1
+     cannot reuse a connection whose upload the response may leave unread. */
+  if (ctx->body_state == CLJ_BODY_UNREAD && req->proceed_req != NULL &&
+      req->version < 0x200)
+    req->http1_is_persistent = 0;
+  h2o_start_response(req, generator);
+}
+
 size_t clj_h2o_start_response(
     clj_req_ctx_t *ctx, int status, const clj_header_t *headers,
     size_t headers_len, size_t content_length, int compress_hint,
@@ -713,34 +740,33 @@ size_t clj_h2o_start_response(
   if (!ctx || !ctx->req)
     return 0;
 
-  h2o_req_t *req = ctx->req;
-
-  req->res.status = status;
-  req->res.reason = status_reason_phrase(status);
-
-  req->res.content_length = SIZE_MAX;
-  if (content_length != SIZE_MAX) {
-    req->res.content_length = content_length;
-  }
-
-  copy_headers_to_response(req, headers, headers_len);
-  add_date_unless_set(req);
-
-  req->compress_hint = compress_hint;
   ctx->generator.proceed = clj_generator_proceed;
   ctx->generator.stop = clj_generator_stop;
   ctx->on_response_generator_proceed = on_response_generator_proceed;
   ctx->on_response_generator_stop = on_response_generator_stop;
-  ctx->response_started = 1;
-  if (ctx->body_state != CLJ_BODY_AWAITING_CHUNK)
-    h2o_timer_unlink(&ctx->decision_timer);
-  /* The handler can still read the upload after a streaming head. HTTP/1.1
-     cannot reuse a connection whose upload the response may leave unread. */
-  if (ctx->body_state == CLJ_BODY_UNREAD && req->proceed_req != NULL &&
-      req->version < 0x200)
-    req->http1_is_persistent = 0;
-  h2o_start_response(req, &ctx->generator);
-  return req->preferred_chunk_size;
+  start_streaming_response(ctx, &ctx->generator, status, headers, headers_len,
+                           content_length, compress_hint);
+  return ctx->req->preferred_chunk_size;
+}
+
+bool clj_h2o_start_native_response(clj_req_ctx_t *ctx,
+                                   h2o_generator_t *generator, int status,
+                                   const clj_header_t *headers,
+                                   size_t headers_len, size_t content_length,
+                                   int compress_hint) {
+  if (ctx->cleanup || ctx->req == NULL || ctx->response_started ||
+      ctx->req->_generator != NULL || ctx->fixed_slot != NULL)
+    return false;
+  ctx->on_response_generator_proceed = NULL;
+  ctx->on_response_generator_stop = NULL;
+  if (generator == NULL) {
+    ctx->generator.proceed = NULL;
+    ctx->generator.stop = NULL;
+    generator = &ctx->generator;
+  }
+  start_streaming_response(ctx, generator, status, headers, headers_len,
+                           content_length, compress_hint);
+  return true;
 }
 
 static int clj_h2o_req_has_body(h2o_req_t *req) {

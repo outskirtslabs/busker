@@ -1,9 +1,11 @@
 /* Check client calls of client.c against small upstream servers on loopback:
    responses and their headers, body reads with backpressure, streamed request
-   bodies, deadlines, errors, cancels, early responses, heap use over many
-   calls, and calls on several workers that share the global socket pool. */
+   bodies, deadlines, errors, cancels, early responses, the shortcut that
+   streams a response body to the client, heap use over many calls, and calls
+   on several workers that share the global socket pool. */
 #include "client.c"
 #include "proxy.c"
+#include "shim.c"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -39,7 +41,13 @@ typedef enum {
   /* Reads and never answers */
   UPSTREAM_SILENT,
   /* Answers before it reads, then reads nothing until `drain` */
-  UPSTREAM_EARLY
+  UPSTREAM_EARLY,
+  /* Reads one request, writes the response and closes the connection */
+  UPSTREAM_CLOSE,
+  /* Like UPSTREAM_RESPOND, with a pause between the head and the body */
+  UPSTREAM_PAUSE,
+  /* Sends the head and the first 16 body bytes, then waits for `drain` */
+  UPSTREAM_HOLD_BODY
 } upstream_mode_t;
 
 typedef struct {
@@ -90,8 +98,19 @@ static void write_all(int fd, const char *bytes, size_t len) {
 
 static void write_response(upstream_t *up, int fd) {
   write_all(fd, up->head, strlen(up->head));
+  if (up->mode == UPSTREAM_PAUSE)
+    usleep(100000);
   char chunk[16384];
-  for (size_t sent = 0; sent < up->body_len;) {
+  size_t sent = 0;
+  if (up->mode == UPSTREAM_HOLD_BODY && up->body_len > 16) {
+    for (size_t i = 0; i < 16; ++i)
+      chunk[i] = body_byte(i);
+    write_all(fd, chunk, 16);
+    sent = 16;
+    while (!atomic_load(&up->stop) && !atomic_load(&up->drain))
+      usleep(1000);
+  }
+  while (sent < up->body_len) {
     size_t n = up->body_len - sent < sizeof(chunk) ? up->body_len - sent
                                                    : sizeof(chunk);
     for (size_t i = 0; i < n; ++i)
@@ -213,8 +232,10 @@ static void *serve_connection(void *arg) {
   } else {
     conn_input_t in = {.up = up, .fd = conn->fd};
     while (read_request(&in)) {
-      if (up->mode == UPSTREAM_RESPOND)
+      if (up->mode != UPSTREAM_SILENT)
         write_response(up, conn->fd);
+      if (up->mode == UPSTREAM_CLOSE)
+        break;
     }
   }
   close(conn->fd);
@@ -1166,6 +1187,430 @@ static void check_stream_cancels(worker_t *w) {
   stop_upstream(&up);
 }
 
+/* ---- the shortcut ---- */
+
+/* The client of the parent request. H2O asks the generator for the next
+   slice only when the test calls `proceed`, like a client that reads at the
+   pace it sets. */
+typedef struct {
+  h2o_ostream_t super;
+  worker_t *w;
+  int sends;
+  int ended;
+  h2o_send_state_t end_state;
+  int wants_proceed;
+  size_t bytes;
+  int body_matches;
+  /* Ends the request inside the send that ends the response, as an HTTP/2
+     reset can */
+  int dispose_at_end;
+  /* Request cleanup had released the call when that send returned */
+  int released_in_send;
+} downstream_t;
+
+static downstream_t downstream;
+static clj_client_req_t *release_at_cleanup;
+static int cleanups;
+
+/* Request cleanup as the JVM does it: it releases the calls of the request */
+static void on_parent_cleanup(uint64_t module_id, const uint64_t *request_seqs,
+                              size_t count) {
+  (void)module_id, (void)request_seqs, (void)count;
+  ++cleanups;
+  clj_client_release(release_at_cleanup);
+  release_at_cleanup = NULL;
+}
+
+/* What h2o_dispose_request does to the generator and to the request pool */
+static void dispose_parent(worker_t *w) {
+  h2o_req_t *req = &w->req;
+  if (req->_generator != NULL) {
+    if (req->_generator->stop != NULL)
+      req->_generator->stop(req->_generator, req);
+    req->_generator = NULL;
+  }
+  cleanup_request(&w->parent);
+}
+
+static void downstream_send(h2o_ostream_t *self, h2o_req_t *req,
+                            h2o_sendvec_t *bufs, size_t count,
+                            h2o_send_state_t state) {
+  (void)req;
+  downstream_t *d = (downstream_t *)self;
+  ++d->sends;
+  for (size_t i = 0; i < count; ++i) {
+    for (size_t j = 0; j < bufs[i].len; ++j)
+      if (bufs[i].raw[j] != body_byte(d->bytes + j))
+        d->body_matches = 0;
+    d->bytes += bufs[i].len;
+  }
+  if (h2o_send_state_is_in_progress(state)) {
+    d->wants_proceed = 1;
+    return;
+  }
+  d->ended = 1;
+  d->end_state = state;
+  if (d->dispose_at_end) {
+    clj_client_req_t *call = release_at_cleanup;
+    dispose_parent(d->w);
+    d->released_in_send = call != NULL && release_at_cleanup == NULL;
+  }
+}
+
+/* Gives the parent request of `w` the state of a new request whose client is
+   `downstream` */
+static void open_parent(worker_t *w, const char *method) {
+  w->req = (h2o_req_t){.conn = &w->conn,
+                       .version = 0x101,
+                       .preferred_chunk_size = 16384,
+                       ._ostr_top = &downstream.super};
+  h2o_mem_init_pool(&w->req.pool);
+  w->req.input.method = h2o_iovec_init(method, strlen(method));
+  w->parent = (clj_req_ctx_t){.req = &w->req};
+  downstream = (downstream_t){
+      .super = {.do_send = downstream_send}, .w = w, .body_matches = 1};
+}
+
+static void close_parent(worker_t *w) {
+  if (!w->parent.cleanup)
+    dispose_parent(w);
+  h2o_mem_clear_pool(&w->req.pool);
+  init_parent(w);
+}
+
+/* Lets the client take one slice. Cleanups reach the JVM after a loop turn,
+   as in clj_h2o_evloop_run. */
+static void proceed(worker_t *w) {
+  downstream.wants_proceed = 0;
+  bool batch = clj_h2o_cleanup_batch_begin();
+  h2o_proceed_response(&w->req);
+  clj_h2o_cleanup_batch_end(batch);
+}
+
+/* Runs the loop and lets the client take each slice until the response
+   ends */
+static void pump(worker_t *w) {
+  for (int i = 0; !downstream.ended; ++i) {
+    CHECK(i < 100000);
+    if (downstream.wants_proceed)
+      proceed(w);
+    else
+      clj_h2o_evloop_run(w->loop, 10);
+  }
+}
+
+static int32_t shortcut(worker_t *w, clj_client_req_t *c, int32_t status,
+                        uint64_t content_length, int32_t suppress_body) {
+  static const clj_header_t headers[] = {
+      {.name = "x-via", .name_len = 5, .value = "shortcut", .value_len = 8}};
+  return clj_client_shortcut(&w->parent, c, status, headers, 1, content_length,
+                             H2O_COMPRESS_HINT_AUTO, suppress_body);
+}
+
+/* Starts a call and waits for its head */
+static clj_client_req_t *call_head(worker_t *w, uint64_t id, const char *url,
+                                   uint64_t timeout_ms) {
+  clj_client_req_t *c =
+      start_call(w, id, url, (call_opts_t){.timeout_ms = timeout_ms});
+  run_until(w, &events[id].heads);
+  CHECK(events[id].errors == 0);
+  return c;
+}
+
+static const char close_delimited_head[] =
+    "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n";
+
+/* The body goes from the upstream to the client without a body callback, in
+   slices of the client's preferred size, with the head of the response. A
+   known length ends the response when the body fills it. */
+static void check_shortcut_stream(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND, ok_head, 300000);
+  uint64_t id = fresh_id();
+  open_parent(w, "GET");
+  clj_client_req_t *c = call_head(w, id, url_of(&up, "/"), 0);
+  CHECK(shortcut(w, c, 201, 300000, 0) == 1);
+  CHECK(w->req.res.status == 201);
+  CHECK(w->req.res.content_length == 300000);
+  CHECK(h2o_find_header_by_str(&w->req.res.headers, H2O_STRLIT("x-via"), -1) !=
+        -1);
+  CHECK(h2o_find_header(&w->req.res.headers, H2O_TOKEN_DATE, -1) != -1);
+  pump(w);
+  CHECK(downstream.end_state == H2O_SEND_STATE_FINAL);
+  CHECK(downstream.bytes == 300000);
+  CHECK(downstream.body_matches);
+  CHECK(events[id].answers == 0);
+  /* The connection went back to the pool */
+  CHECK(c->client == NULL && c->req_done && c->res_done);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&up);
+
+  /* A body without a length, with no length or the length that it has */
+  upstream_t open;
+  start_upstream(&open, UPSTREAM_CLOSE, close_delimited_head, 300000);
+  uint64_t lengths[] = {UINT64_MAX, 300000};
+  for (size_t i = 0; i < 2; ++i) {
+    id = fresh_id();
+    open_parent(w, "GET");
+    c = call_head(w, id, url_of(&open, "/"), 0);
+    CHECK(events[id].content_length == UINT64_MAX);
+    CHECK(shortcut(w, c, 200, lengths[i], 0) == 1);
+    pump(w);
+    CHECK(downstream.end_state == H2O_SEND_STATE_FINAL);
+    CHECK(downstream.bytes == 300000);
+    CHECK(downstream.body_matches);
+    close_parent(w);
+    clj_client_release(c);
+  }
+  stop_upstream(&open);
+}
+
+/* A body that does not have the declared length, an upstream that fails or
+   stalls, and a client that stalls fail the response with an error send. */
+static void check_shortcut_failures(worker_t *w) {
+  upstream_t open;
+  start_upstream(&open, UPSTREAM_CLOSE, close_delimited_head, 300000);
+  uint64_t declared[] = {299999, 300001};
+  for (size_t i = 0; i < 2; ++i) {
+    uint64_t id = fresh_id();
+    open_parent(w, "GET");
+    clj_client_req_t *c = call_head(w, id, url_of(&open, "/"), 0);
+    CHECK(shortcut(w, c, 200, declared[i], 0) == 1);
+    pump(w);
+    CHECK(downstream.end_state == H2O_SEND_STATE_ERROR);
+    CHECK(downstream.bytes <= declared[i] && downstream.bytes <= 300000);
+    CHECK(c->client == NULL);
+    close_parent(w);
+    clj_client_release(c);
+  }
+  stop_upstream(&open);
+
+  /* The upstream closes before its body fills its content length */
+  upstream_t cut;
+  start_upstream(&cut, UPSTREAM_CLOSE,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 300000\r\n\r\n", 1000);
+  uint64_t id = fresh_id();
+  open_parent(w, "GET");
+  clj_client_req_t *c = call_head(w, id, url_of(&cut, "/"), 0);
+  CHECK(shortcut(w, c, 200, 300000, 0) == 1);
+  pump(w);
+  CHECK(downstream.end_state == H2O_SEND_STATE_ERROR);
+  CHECK(downstream.bytes <= 1000);
+  CHECK(events[id].answers == 0);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&cut);
+
+  /* The upstream stops sending and keeps its connection open */
+  upstream_t stall;
+  start_upstream(&stall, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 300000\r\n\r\n", 1000);
+  id = fresh_id();
+  open_parent(w, "GET");
+  c = call_head(w, id, url_of(&stall, "/"), 100);
+  CHECK(shortcut(w, c, 200, 300000, 0) == 1);
+  pump(w);
+  CHECK(downstream.end_state == H2O_SEND_STATE_ERROR);
+  CHECK(c->client == NULL && c->error == client_timed_out);
+  CHECK(events[id].answers == 0);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&stall);
+
+  /* The client stops taking slices: the deadline closes the upstream
+     connection, and the next slice the client asks for is the error */
+  upstream_t large;
+  start_upstream(&large, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 67108864\r\n\r\n",
+                 67108864);
+  id = fresh_id();
+  open_parent(w, "GET");
+  c = call_head(w, id, url_of(&large, "/"), 100);
+  CHECK(shortcut(w, c, 200, 67108864, 0) == 1);
+  run_for(w, 300);
+  CHECK(c->client == NULL && c->error == client_timed_out);
+  CHECK(!downstream.ended && downstream.wants_proceed);
+  pump(w);
+  CHECK(downstream.end_state == H2O_SEND_STATE_ERROR);
+  CHECK(downstream.bytes < 67108864);
+  CHECK(events[id].answers == 0);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&large);
+
+  /* Back-to-back downstream and upstream pauses each below the timeout
+     both succeed because proceeding into an upstream wait rearms the deadline */
+  upstream_t held;
+  start_upstream(&held, UPSTREAM_HOLD_BODY,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 32\r\n\r\n", 32);
+  h2o_evloop_run(w->loop, 0);
+  id = fresh_id();
+  open_parent(w, "GET");
+  c = call_head(w, id, url_of(&held, "/"), 300);
+  CHECK(shortcut(w, c, 200, 32, 0) == 1);
+  for (int i = 0; downstream.bytes < 16; ++i) {
+    CHECK(i < 1000);
+    if (downstream.wants_proceed)
+      proceed(w);
+    else
+      clj_h2o_evloop_run(w->loop, 10);
+  }
+  CHECK(downstream.bytes == 16 && downstream.wants_proceed);
+  uint64_t expire_before = c->deadline.expire_at;
+  run_for(w, 180);
+  CHECK(!downstream.ended && c->client != NULL);
+  proceed(w);
+  CHECK(!downstream.wants_proceed);
+  CHECK(c->deadline.expire_at > expire_before);
+  run_for(w, 180);
+  CHECK(!downstream.ended && c->client != NULL);
+  atomic_store(&held.drain, 1);
+  pump(w);
+  CHECK(downstream.ended && downstream.end_state == H2O_SEND_STATE_FINAL);
+  CHECK(downstream.bytes == 32 && downstream.body_matches);
+  CHECK(events[id].answers == 0);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&held);
+
+  /* A body that ended before the shortcut and is longer than the length
+     sends nothing of it */
+  upstream_t small;
+  start_upstream(&small, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n", 10);
+  id = fresh_id();
+  open_parent(w, "GET");
+  c = call_head(w, id, url_of(&small, "/"), 0);
+  for (int i = 0; c->client != NULL; ++i) {
+    CHECK(i < 1000);
+    h2o_evloop_run(w->loop, 10);
+  }
+  CHECK(c->res_done);
+  CHECK(shortcut(w, c, 200, 9, 0) == 1);
+  CHECK(downstream.ended && downstream.end_state == H2O_SEND_STATE_ERROR);
+  CHECK(downstream.bytes == 0);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&small);
+
+  /* The same body when it ends, in one read, after the shortcut started */
+  upstream_t paused;
+  start_upstream(&paused, UPSTREAM_PAUSE,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n", 10);
+  id = fresh_id();
+  open_parent(w, "GET");
+  c = call_head(w, id, url_of(&paused, "/"), 0);
+  CHECK(!c->res_done);
+  CHECK(shortcut(w, c, 200, 9, 0) == 1);
+  pump(w);
+  CHECK(downstream.end_state == H2O_SEND_STATE_ERROR);
+  CHECK(downstream.bytes == 0);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&paused);
+}
+
+/* A client that goes away stops the shortcut and cancels the call, and a
+   response without a body, or of a call that ended before, does not stream. */
+static void check_shortcut_ends(worker_t *w) {
+  upstream_t large;
+  start_upstream(&large, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 67108864\r\n\r\n",
+                 67108864);
+  uint64_t id = fresh_id();
+  open_parent(w, "GET");
+  clj_client_req_t *c = call_head(w, id, url_of(&large, "/"), 0);
+  CHECK(shortcut(w, c, 200, 67108864, 0) == 1);
+  for (int i = 0; i < 8; ++i) {
+    for (int j = 0; !downstream.wants_proceed; ++j) {
+      CHECK(j < 1000);
+      clj_h2o_evloop_run(w->loop, 10);
+    }
+    proceed(w);
+  }
+  dispose_parent(w);
+  CHECK(c->client == NULL && c->parent == NULL);
+  CHECK(c->shortcut->parent == NULL);
+  int sends = downstream.sends;
+  run_for(w, 50);
+  CHECK(downstream.sends == sends && !downstream.ended);
+  CHECK(events[id].answers == 0);
+  close_parent(w);
+  clj_client_release(c);
+
+  /* HEAD, or a status without a body, sends the head and ends */
+  upstream_t ok;
+  start_upstream(&ok, UPSTREAM_RESPOND, ok_head, 300000);
+  const char *methods[] = {"HEAD", "GET"};
+  int32_t statuses[] = {200, 304};
+  for (size_t i = 0; i < 2; ++i) {
+    id = fresh_id();
+    open_parent(w, methods[i]);
+    c = call_head(w, id, url_of(&ok, "/"), 0);
+    CHECK(shortcut(w, c, statuses[i], 300000, 1) == 1);
+    CHECK(downstream.ended && downstream.end_state == H2O_SEND_STATE_FINAL);
+    CHECK(downstream.bytes == 0);
+    CHECK(c->client == NULL);
+    CHECK(w->req.res.content_length == 300000);
+    close_parent(w);
+    clj_client_release(c);
+  }
+
+  /* A call that ended before fails the response after its head */
+  open_parent(w, "GET");
+  CHECK(shortcut(w, NULL, 200, UINT64_MAX, 0) == 1);
+  CHECK(downstream.ended && downstream.end_state == H2O_SEND_STATE_ERROR);
+  CHECK(downstream.bytes == 0);
+  close_parent(w);
+
+  /* An ended request sends nothing and cancels the call */
+  id = fresh_id();
+  open_parent(w, "GET");
+  c = call_head(w, id, url_of(&ok, "/"), 0);
+  dispose_parent(w);
+  CHECK(shortcut(w, c, 200, 300000, 0) == 0);
+  CHECK(downstream.sends == 0 && c->client == NULL);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&ok);
+  stop_upstream(&large);
+}
+
+/* The send that ends the response can end the request at once, and request
+   cleanup then releases the call. The cleanup reaches the JVM only after the
+   shortcut stopped using the call. */
+static void check_shortcut_disposal(worker_t *w) {
+  upstream_t small;
+  start_upstream(&small, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n", 10);
+  for (int buffered = 0; buffered < 2; ++buffered) {
+    uint64_t id = fresh_id();
+    open_parent(w, "GET");
+    clj_client_req_t *c = call_head(w, id, url_of(&small, "/"), 0);
+    if (buffered) {
+      for (int i = 0; c->client != NULL; ++i) {
+        CHECK(i < 1000);
+        h2o_evloop_run(w->loop, 10);
+      }
+    }
+    w->parent.on_request_cleanup = on_parent_cleanup;
+    w->parent.dispatch_module_id = 1;
+    w->parent.dispatch_request_seq = 1;
+    downstream.dispose_at_end = 1;
+    release_at_cleanup = c;
+    cleanups = 0;
+    CHECK(shortcut(w, c, 200, 10, 0) == 1);
+    pump(w);
+    CHECK(downstream.end_state == H2O_SEND_STATE_FINAL);
+    CHECK(downstream.bytes == 10 && downstream.body_matches);
+    CHECK(!downstream.released_in_send);
+    CHECK(cleanups == 1 && release_at_cleanup == NULL);
+    close_parent(w);
+  }
+  stop_upstream(&small);
+}
+
 /* ---- heap ---- */
 
 /* Small enough that the socket buffers do not grow, which H2O's buffer
@@ -1238,6 +1683,17 @@ static void heap_stream_cancel(void) {
   clj_client_release(c);
 }
 
+static void heap_shortcut(void) {
+  uint64_t id = fresh_id();
+  open_parent(&heap_worker, "GET");
+  clj_client_req_t *c = call_head(&heap_worker, id, heap_ok_url, 0);
+  CHECK(shortcut(&heap_worker, c, 200, 4000, 0) == 1);
+  pump(&heap_worker);
+  CHECK(downstream.end_state == H2O_SEND_STATE_FINAL);
+  close_parent(&heap_worker);
+  clj_client_release(c);
+}
+
 static void heap_idle(void) { h2o_evloop_run(heap_worker.loop, 0); }
 
 static size_t growth(void (*cycle)(void)) {
@@ -1270,11 +1726,13 @@ static void check_heap(void) {
   snprintf(heap_refused_url, sizeof(heap_refused_url), "http://127.0.0.1:%u/",
            (unsigned)port);
   size_t idle = growth(heap_idle);
-  void (*cycles[])(void) = {heap_round_trip, heap_cancel,
-                            heap_timeout,    heap_refused,
-                            heap_stream_upload, heap_stream_cancel};
-  const char *names[] = {"round trip", "cancel",        "timeout",
-                         "refused",    "stream upload", "stream cancel"};
+  void (*cycles[])(void) = {heap_round_trip,    heap_cancel,
+                            heap_timeout,       heap_refused,
+                            heap_stream_upload, heap_stream_cancel,
+                            heap_shortcut};
+  const char *names[] = {"round trip",    "cancel",       "timeout",
+                         "refused",       "stream upload", "stream cancel",
+                         "shortcut"};
   /* The first calls grow H2O's buffer recycling and the allocator's arenas
      once, so every kind of call warms up before any is measured */
   for (size_t i = 0; i < sizeof(cycles) / sizeof(cycles[0]); ++i)
@@ -1468,6 +1926,10 @@ int main(void) {
   check_write_failure(&w);
   check_stream_early_response(&w);
   check_stream_cancels(&w);
+  check_shortcut_stream(&w);
+  check_shortcut_failures(&w);
+  check_shortcut_ends(&w);
+  check_shortcut_disposal(&w);
   stop_worker(&w);
   check_shared_pool();
   check_heap();

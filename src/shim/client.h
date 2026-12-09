@@ -124,8 +124,35 @@ void clj_client_read(clj_client_req_t *c);
 int32_t clj_client_write(clj_client_req_t *c, const char *bytes, size_t len,
                          int32_t is_end);
 
+/* Sends the final response of `parent` with `status` and `headers`, and the
+ * response body of its call `c`, which the shim streams from the upstream to
+ * the client without the JVM, as lib/core/proxy.c does. Call it once per
+ * call, after the response head, when the JVM did not read the body.
+ *
+ * `content_length` is the downstream Content-Length, or UINT64_MAX when it is
+ * unknown. When it is known, a body of another length fails the response.
+ * With `suppress_body`, for a HEAD request or a 204, 205 or 304 status, the
+ * response has no body and the call is cancelled. `c` is NULL when the call
+ * ended before: the response then fails after its head, unless
+ * `suppress_body`.
+ *
+ * A failed upstream body fails the response with H2O_SEND_STATE_ERROR: H2O
+ * closes an HTTP/1.1 connection, resets an HTTP/2 stream, and the shim
+ * resets an HTTP/3 stream. The end of the request cancels the call. The
+ * deadline of the call covers each pause of the body, also when the client
+ * is slow. No response-body callback of the call runs after this, so the JVM
+ * releases the call after request cleanup.
+ *
+ * Returns 1 when the response started, and 0 when the request ended or its
+ * response started before. */
+int32_t clj_client_shortcut(clj_req_ctx_t *parent, clj_client_req_t *c,
+                            int32_t status, const clj_header_t *headers,
+                            size_t headers_len, uint64_t content_length,
+                            int32_t compress_hint, int32_t suppress_body);
+
 /* Cancels the native call if it runs and frees `c`. Never call it from a
- * callback of this file. */
+ * callback of this file, nor while the response of a shortcut can still
+ * send, that is before request cleanup. */
 void clj_client_release(clj_client_req_t *c);
 
 /* Cancels the native calls of `parent` and detaches them from it. Request

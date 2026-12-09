@@ -10,6 +10,26 @@
 static const char client_timed_out[] = "client request timed out";
 static const char client_request_ended[] = "the request of the client call ended";
 static const char client_write_failed[] = "a request body write failed";
+static const char client_body_too_long[] =
+    "the upstream body is longer than the response content length";
+
+/* Streams the response body of a call to the client of its parent request,
+   as lib/core/proxy.c does: H2O calls `super.proceed` when it sent the slice
+   of `sending`. The generator is in the pool of the call, and the JVM frees
+   the call only after request cleanup reached it, so a send that ends the
+   request leaves the generator readable. That replaces the stack flag of
+   lib/core/proxy.c, whose generator is in the request pool. */
+typedef struct {
+  h2o_generator_t super;
+  h2o_doublebuffer_t sending;
+  clj_client_req_t *call;
+  /* NULL once the response ended or the request ended */
+  clj_req_ctx_t *parent;
+  /* The bytes of the content length that H2O did not finish sending, or
+     UINT64_MAX when the length is unknown */
+  uint64_t remaining;
+  size_t in_flight;
+} clj_shortcut_generator_t;
 
 /* One call. The three response events of lib/core/proxy.c decide when the
    native client goes away: the request is sent (`req_done`), the response
@@ -54,6 +74,8 @@ struct clj_client_req_t {
      would let the next turn free the socket while the list still holds it. */
   h2o_buffer_t *upload_buf;
   h2o_timer_t write_timer;
+  /* Set when the shim sends the response body to the client */
+  clj_shortcut_generator_t *shortcut;
   /* http1client asserts that no request write is in flight. A write credit
      comes from each proceed callback and allows one clj_client_write. */
   unsigned write_credit : 1;
@@ -160,10 +182,120 @@ static void close_response(clj_client_req_t *c, h2o_httpclient_t *client,
   rearm_deadline(c);
 }
 
+/* Stops the native client of a call whose response nobody takes any more.
+   A response that did not end fails with `errstr`. */
+static void end_call(clj_client_req_t *c, const char *errstr) {
+  cancel_client(c);
+  h2o_timer_unlink(&c->deadline);
+  c->head_done = 1;
+  c->req_done = 1;
+  if (!c->res_done && !c->had_body_error) {
+    c->had_body_error = 1;
+    c->error = errstr;
+  }
+}
+
+static int shortcut_overruns(clj_shortcut_generator_t *gen) {
+  return gen->remaining != UINT64_MAX &&
+         gen->sending.buf->size + (*pending_input(gen->call))->size >
+             gen->remaining;
+}
+
+/* Hands the next slice to H2O, or ends the response once the upstream body
+   ended or failed. A body longer than the content length fails before H2O
+   gets any byte past it. Call it only when H2O sends nothing of `sending`.
+   The send can end the request and run request cleanup. */
+static void shortcut_send(clj_shortcut_generator_t *gen) {
+  clj_client_req_t *c = gen->call;
+  clj_req_ctx_t *parent = gen->parent;
+  h2o_send_state_t state = H2O_SEND_STATE_IN_PROGRESS;
+  h2o_iovec_t slice = h2o_iovec_init(NULL, 0);
+  if (!c->had_body_error && shortcut_overruns(gen)) {
+    c->had_body_error = 1;
+    c->error = client_body_too_long;
+  }
+  if (c->had_body_error) {
+    state = H2O_SEND_STATE_ERROR;
+  } else {
+    h2o_buffer_t **input = pending_input(c);
+    slice = h2o_doublebuffer_prepare(&gen->sending, input,
+                                     parent->req->preferred_chunk_size);
+    if (c->res_done && slice.len == gen->sending.buf->size &&
+        (*input)->size == 0) {
+      /* A known length that the upstream body does not fill is a
+         truncation */
+      state = gen->remaining == UINT64_MAX || gen->remaining == slice.len
+                  ? H2O_SEND_STATE_FINAL
+                  : H2O_SEND_STATE_ERROR;
+    } else if (slice.len == 0) {
+      return;
+    }
+  }
+  gen->in_flight = slice.len;
+  if (h2o_send_state_is_in_progress(state))
+    rearm_deadline(c);
+  else
+    gen->parent = NULL;
+  h2o_sendvec_t vec;
+  h2o_sendvec_init_raw(&vec, slice.base, slice.len);
+  clj_h2o_sendvec(parent, &vec, slice.len != 0 ? 1 : 0, state);
+}
+
+static void shortcut_proceed(h2o_generator_t *self, h2o_req_t *req) {
+  (void)req;
+  clj_shortcut_generator_t *gen =
+      H2O_STRUCT_FROM_MEMBER(clj_shortcut_generator_t, super, self);
+  clj_client_req_t *c = gen->call;
+  if (gen->remaining != UINT64_MAX)
+    gen->remaining -= gen->in_flight;
+  gen->in_flight = 0;
+  h2o_doublebuffer_consume(&gen->sending);
+  if (gen->parent == NULL)
+    return;
+  shortcut_send(gen);
+  if (c->client != NULL && !c->res_done && !c->had_body_error) {
+    /* Give the upstream a fresh deadline budget when proceeding into a wait
+       for more bytes after a slow downstream consume. */
+    if (gen->parent != NULL && !gen->sending.inflight)
+      rearm_deadline(c);
+    c->client->update_window(c->client);
+  }
+}
+
+/* H2O stops a response whose client went away before the response ended */
+static void shortcut_stop(h2o_generator_t *self, h2o_req_t *req) {
+  (void)req;
+  clj_shortcut_generator_t *gen =
+      H2O_STRUCT_FROM_MEMBER(clj_shortcut_generator_t, super, self);
+  gen->parent = NULL;
+  end_call(gen->call, client_request_ended);
+}
+
+static int shortcut_on_body(clj_client_req_t *c, h2o_httpclient_t *client,
+                            const char *errstr) {
+  clj_shortcut_generator_t *gen = c->shortcut;
+  int ret = 0;
+  if (errstr != NULL) {
+    close_response(c, client, errstr);
+  } else if (shortcut_overruns(gen)) {
+    /* H2O closes a client whose body callback returns non-zero */
+    detach_client(c);
+    h2o_timer_unlink(&c->deadline);
+    c->had_body_error = 1;
+    c->error = client_body_too_long;
+    ret = -1;
+  }
+  if (gen->parent != NULL && !gen->sending.inflight)
+    shortcut_send(gen);
+  return ret;
+}
+
 static int on_body(h2o_httpclient_t *client, const char *errstr,
                    h2o_header_t *trailers, size_t num_trailers) {
   (void)trailers, (void)num_trailers;
   clj_client_req_t *c = client->data;
+  if (c->shortcut != NULL)
+    return shortcut_on_body(c, client, errstr);
   if (errstr != NULL)
     close_response(c, client, errstr);
   if (c->read_pending) {
@@ -296,6 +428,13 @@ on_connect(h2o_httpclient_t *client, const char *errstr, h2o_iovec_t *method,
 
 /* Cancels the native client and fails the call with `errstr`. */
 static void fail_call(clj_client_req_t *c, const char *errstr) {
+  clj_shortcut_generator_t *gen = c->shortcut;
+  if (gen != NULL) {
+    end_call(c, errstr);
+    if (gen->parent != NULL && !gen->sending.inflight)
+      shortcut_send(gen);
+    return;
+  }
   cancel_client(c);
   c->req_done = 1;
   if (!c->head_done) {
@@ -507,6 +646,69 @@ static void detach_parent(clj_client_req_t *c) {
     return;
   h2o_linklist_unlink(&c->parent_link);
   c->parent = NULL;
+  if (c->shortcut != NULL)
+    c->shortcut->parent = NULL;
+}
+
+static int32_t start_shortcut(clj_req_ctx_t *parent, clj_client_req_t *c,
+                              int32_t status, const clj_header_t *headers,
+                              size_t headers_len, uint64_t content_length,
+                              int32_t compress_hint, int32_t suppress_body) {
+  if (c == NULL || suppress_body) {
+    if (c != NULL)
+      end_call(c, client_request_ended);
+    if (!clj_h2o_start_native_response(parent, NULL, status, headers,
+                                       headers_len, content_length,
+                                       compress_hint))
+      return 0;
+    clj_h2o_sendvec(parent, NULL, 0,
+                    suppress_body ? H2O_SEND_STATE_FINAL
+                                  : H2O_SEND_STATE_ERROR);
+    return 1;
+  }
+  clj_shortcut_generator_t *gen =
+      h2o_mem_alloc_pool(&c->pool, clj_shortcut_generator_t, 1);
+  *gen = (clj_shortcut_generator_t){
+      .super = {.proceed = shortcut_proceed, .stop = shortcut_stop},
+      .call = c,
+      .parent = parent,
+      .remaining = content_length};
+  h2o_doublebuffer_init(&gen->sending, &h2o_socket_buffer_prototype);
+  if (!clj_h2o_start_native_response(parent, &gen->super, status, headers,
+                                     headers_len, content_length,
+                                     compress_hint)) {
+    end_call(c, client_request_ended);
+    return 0;
+  }
+  c->shortcut = gen;
+  if (shortcut_overruns(gen))
+    end_call(c, client_body_too_long);
+  else
+    rearm_deadline(c);
+  shortcut_send(gen);
+  /* Sends the head at once when no body bytes are ready */
+  if (gen->parent != NULL && !gen->sending.inflight) {
+    h2o_doublebuffer_prepare_empty(&gen->sending);
+    clj_h2o_sendvec(parent, NULL, 0, H2O_SEND_STATE_IN_PROGRESS);
+  }
+  return 1;
+}
+
+int32_t clj_client_shortcut(clj_req_ctx_t *parent, clj_client_req_t *c,
+                            int32_t status, const clj_header_t *headers,
+                            size_t headers_len, uint64_t content_length,
+                            int32_t compress_hint, int32_t suppress_body) {
+  if (parent == NULL)
+    return 0;
+  /* A call of another request is not the JVM's to give */
+  if (c != NULL && (c->parent != parent || c->shortcut != NULL))
+    c = NULL;
+  bool batch = clj_h2o_cleanup_batch_begin();
+  int32_t started = start_shortcut(parent, c, status, headers, headers_len,
+                                   content_length, compress_hint,
+                                   suppress_body);
+  clj_h2o_cleanup_batch_end(batch);
+  return started;
 }
 
 void clj_client_release(clj_client_req_t *c) {
@@ -515,6 +717,8 @@ void clj_client_release(clj_client_req_t *c) {
   cancel_client(c);
   h2o_timer_unlink(&c->deadline);
   detach_parent(c);
+  if (c->shortcut != NULL)
+    h2o_doublebuffer_dispose(&c->shortcut->sending);
   h2o_buffer_dispose(&c->after_closed);
   h2o_buffer_dispose(&c->upload_buf);
   h2o_mem_clear_pool(&c->pool);
@@ -528,13 +732,6 @@ void clj_client_cancel_all(clj_req_ctx_t *parent) {
     clj_client_req_t *c = H2O_STRUCT_FROM_MEMBER(clj_client_req_t, parent_link,
                                                  parent->clients.next);
     detach_parent(c);
-    cancel_client(c);
-    h2o_timer_unlink(&c->deadline);
-    c->head_done = 1;
-    c->req_done = 1;
-    if (!c->res_done && !c->had_body_error) {
-      c->had_body_error = 1;
-      c->error = client_request_ended;
-    }
+    end_call(c, client_request_ended);
   }
 }
