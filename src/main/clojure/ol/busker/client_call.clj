@@ -452,6 +452,7 @@
   fails it when the call was closed, the request ended (nil), or a limit is
   reached."
   [^Registry registry ^ClientCall call req-ctx-ptr]
+  (release-finished! registry)
   (let [^ConcurrentLinkedQueue siblings (.get ^ConcurrentHashMap (:by-request registry) (:request-seq call))]
     (cond
       (.get ^AtomicBoolean (:closed?_ call))
