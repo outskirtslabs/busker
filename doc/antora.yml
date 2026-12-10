@@ -1,7 +1,6 @@
 ---
 name: ol.busker
 title: ol.busker
-version: next
-prerelease: true
+version: '0.0.6'
 nav:
   - modules/ROOT/nav.adoc
