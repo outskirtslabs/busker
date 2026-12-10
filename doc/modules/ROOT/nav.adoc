@@ -14,7 +14,7 @@
 * xref:ring-reference.adoc[Ring requests and responses]
 include::partial$api-nav.adoc[]
 
-.Project
+//
 * xref:security.adoc[Security]
 * xref:changelog.adoc[Changelog]
 * xref:roadmap.adoc[Roadmap]
