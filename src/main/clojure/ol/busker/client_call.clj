@@ -566,6 +566,7 @@
   [^Registry registry request-seq]
   (when-let [^ConcurrentLinkedQueue calls (.get ^ConcurrentHashMap (:by-request registry) request-seq)]
     (doseq [call (vec calls)]
+      (.compareAndSet ^AtomicReference (:consumption_ call) :unclaimed :closed)
       (settle! call (call-failure call "failed: its request ended"))
       (release! registry call))))
 
