@@ -3,7 +3,7 @@
  :deps           {borkdude/rewrite-edn   {:mvn/version "0.4.9"}
                   lambdaisland/kaocha    {:mvn/version "1.91.1392"}
                   outskirtslabs/bb-tasks {:git/url "https://github.com/outskirtslabs/bb-tasks"
-                                          :git/sha "8b2b33290230e8fea64d35e925d7ff509d06473b"}}
+                                          :git/sha "efccaf815b98872f1b7729646a07de2455b6e533"}}
  :pods           {clj-kondo/clj-kondo {:version "2026.01.19"}}
  :tasks          {:requires ([babashka.fs :as fs]
                              [tasks.build  :as build]
@@ -13,6 +13,8 @@
                              [tasks.smoke  :as smoke]
                              [clojure.string :as str]
                              [babashka.tasks :refer [shell]]
+                             [ol.bb-tasks.deps-list :as deps-list]
+                             [ol.bb-tasks.sbom :as sbom]
                              [ol.bb-tasks.gen-docs :as gen-docs]
                              [ol.bb-tasks.publish-clojars :as publish-clojars])
                   :init     (do (def paths ["src" "dev"])
@@ -151,9 +153,8 @@
                    :task (shell "cljfmt check src")}
 
                   lint:copy-configs
-                  {:doc  "Copy clj-kondo config files from deps in the project"
-                   :task (let [cp (-> (shell {:out :string} "clojure -Spath -M:test:dev") :out str/trim)]
-                           (shell (str "clj-kondo --lint " cp " --dependencies --copy-configs --skip-lint")))}
+                  {:doc  "Copy clj-kondo configs from dependencies"
+                   :task (shell "clj-kondo" "--lint" (-> (shell {:out :string} "clojure -Spath -M:test:dev") :out str/trim) "--dependencies" "--copy-configs" "--skip-lint")}
 
                   lint
                   {:doc  "Run the clj-kondo linter as the Nix package check does; warnings fail"
@@ -195,9 +196,13 @@
                                      "python3 bench/graph.py bench/fixtures/sample-results.json $dir/second; "
                                      "diff -r $dir/first $dir/second; rm -rf $dir"))}
 
-                  deps-tree
-                  {:doc  "Show dependency tree"
-                   :task (clojure "-X:deps tree :aliases '[:dev]'")}
+                  deps
+                  {:doc  "Inspect dependencies: bb deps; bb deps flat; bb deps count; bb deps why DEPENDENCY"
+                   :task (apply deps-list/-main *command-line-args*)}
+
+                  sbom
+                  {:doc  "Generate CycloneDX SBOM in target/: bb sbom --help"
+                   :task (apply sbom/-main *command-line-args*)}
 
                   lockfile
                   {:doc "Update the clojure nix lockfile"
