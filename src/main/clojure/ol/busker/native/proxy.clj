@@ -1,14 +1,13 @@
 (ns ^:no-doc ol.busker.native.proxy
-  "FFM calls that register static reverse proxy routes with stock
-  `lib/handler/proxy.c`, and that hand a request to stock `lib/core/proxy.c`
-  or to a route of its entrypoint for `ol.busker.proxy/forward`.
+  "FFM calls that register and update dynamic per-worker reverse proxy routes,
+  and that hand a request to stock `lib/core/proxy.c` or to a route of its
+  entrypoint for `ol.busker.proxy/forward`.
 
   Busker builds one client `SSL_CTX` for each upstream trust policy of a
-  generation. Socket pools hold references to it via `h2o_socketpool_set_ssl_ctx`,
-  and Busker releases its reference when registration ends, so `h2o_config_dispose`
-  frees each `SSL_CTX`. The header commands of a route live in the
-  generation arena, which H2O reads until the global configuration is
-  disposed.
+  generation or differential reload batch. Descriptors and worker-local socket
+  pools take references on it and release them on disposal. Route descriptors
+  and per-worker revisions live on the C heap rather than in the generation
+  arena.
 
   ## Related Namespaces
 
@@ -24,8 +23,12 @@
 (defcfn client-ssl-ctx-create* "clj_proxy_client_ssl_ctx_create" [:int :pointer] :pointer)
 (defcfn client-ssl-ctx-release "clj_proxy_client_ssl_ctx_release" [:pointer] :void)
 (defcfn configure-global* "clj_proxy_configure_global" [:pointer :pointer :pointer] :void)
-(defcfn headers-size "clj_proxy_headers_size" [:uint32] :long)
-(defcfn register* "clj_proxy_register" [:pointer :pointer :pointer] :int)
+(defcfn desc-create* "clj_proxy_desc_create" [:pointer :pointer] :pointer)
+(defcfn desc-release "clj_proxy_desc_release" [:pointer] :void)
+(defcfn register* "clj_proxy_register" [:pointer :pointer :pointer] :pointer)
+(defcfn worker-prepare* "clj_proxy_worker_prepare" [:pointer :pointer :pointer] :int)
+(defcfn worker-publish* "clj_proxy_worker_publish" [:pointer :pointer] :void)
+(defcfn worker-discard* "clj_proxy_worker_discard" [:pointer :pointer] :void)
 (defcfn forward-url-check* "clj_proxy_forward_url_check" [:string] :int)
 (defcfn forward-path-check* "clj_proxy_forward_path_check" [:string] :int)
 (defcfn forward-host-check* "clj_proxy_forward_host_check" [:string] :int)
@@ -45,7 +48,6 @@
             [:header_cmds :pointer]
             [:header_names :pointer]
             [:header_values :pointer]
-            [:headers_storage :pointer]
             [:target_count :uint32]
             [:header_count :uint32]
             [:balancer :uint32]
@@ -162,13 +164,9 @@
   [arena strings]
   (write-array arena :pointer (map #(if % (ffi/string->ptr arena %) ffi/null) strings)))
 
-(defn register!
-  "Attaches a reverse proxy handler for the compiled proxy `route` to the
-  `h2o_pathconf_t` at `pathconf-ptr`. An https target uses `ssl-ctx`. `arena`
-  must stay open until the global configuration is disposed."
-  [arena pathconf-ptr route ssl-ctx]
-  (let [{:keys [targets balancer preserve-host? tunnel? headers]} route
-        route-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-route-t))]
+(defn- write-route
+  [arena {:keys [targets balancer preserve-host? tunnel? headers] :as route}]
+  (let [route-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-route-t))]
     (ffi/write route-ptr ffi-clj-proxy-route-t
                {:timeouts (timeouts (:timeouts route))
                 :target_urls (write-strings arena (map :url targets))
@@ -176,17 +174,67 @@
                 :header_cmds (write-array arena :int (map (comp header-cmd-code first) headers))
                 :header_names (write-strings arena (map second headers))
                 :header_values (write-strings arena (map #(nth % 2) headers))
-                :headers_storage (if (seq headers)
-                                   (ffi/alloc arena (headers-size (count headers)))
-                                   ffi/null)
                 :target_count (count targets)
                 :header_count (count headers)
                 :balancer (balancer-code balancer)
                 :preserve_host (if preserve-host? 1 0)
                 :tunnel (if tunnel? 1 0)})
-    (when-not (zero? (register* pathconf-ptr route-ptr (or ssl-ctx ffi/null)))
-      (throw (ex-info "Could not register a native proxy route"
-                      {:route route})))))
+    route-ptr))
+
+(defn create-desc
+  "Allocates an immutable C-heap proxy route descriptor for `route` and
+  `ssl-ctx`. Release with [[release-desc!]]."
+  [route ssl-ctx]
+  (with-open [arena (ffi/confined-arena)]
+    (let [route-ptr (write-route arena route)
+          desc-ptr (desc-create* route-ptr (or ssl-ctx ffi/null))]
+      (when (or (nil? desc-ptr) (ffi/null? desc-ptr))
+        (throw (ex-info "Could not create a native proxy route descriptor"
+                        {:route route})))
+      desc-ptr)))
+
+(defn release-desc!
+  "Releases a native proxy route descriptor created by [[create-desc]]."
+  [desc-ptr]
+  (when (and desc-ptr (not (ffi/null? desc-ptr)))
+    (desc-release desc-ptr)))
+
+(defn register!
+  "Attaches a dynamic reverse proxy handler for the compiled proxy `route` to
+  the `h2o_pathconf_t` at `pathconf-ptr`. An https target uses `ssl-ctx`.
+  Copies all descriptor data onto the C heap and returns the handler pointer."
+  [pathconf-ptr route ssl-ctx]
+  (with-open [arena (ffi/confined-arena)]
+    (let [route-ptr (write-route arena route)
+          handler-ptr (register* pathconf-ptr route-ptr (or ssl-ctx ffi/null))]
+      (when (or (nil? handler-ptr) (ffi/null? handler-ptr))
+        (throw (ex-info "Could not register a native proxy route"
+                        {:route route})))
+      handler-ptr)))
+
+(def ^:private prepare-status
+  {0 :ok
+   -1 :error
+   -2 :cap-full})
+
+(defn worker-prepare!
+  "Prepares a candidate proxy revision from `desc-ptr` on the worker context
+  `ctx-ptr` for `handler-ptr`. Must run on that worker's event loop thread.
+  Returns `:ok`, `:cap-full`, or `:error`."
+  [ctx-ptr handler-ptr desc-ptr]
+  (prepare-status (worker-prepare* ctx-ptr handler-ptr desc-ptr) :error))
+
+(defn worker-publish!
+  "Publishes the prepared proxy revision on `ctx-ptr` for `handler-ptr`.
+  Must run on that worker's event loop thread."
+  [ctx-ptr handler-ptr]
+  (worker-publish* ctx-ptr handler-ptr))
+
+(defn worker-discard!
+  "Discards the prepared proxy revision on `ctx-ptr` for `handler-ptr`.
+  Must run on that worker's event loop thread."
+  [ctx-ptr handler-ptr]
+  (worker-discard* ctx-ptr handler-ptr))
 
 (def ^:private forward-status
   {0 :ok

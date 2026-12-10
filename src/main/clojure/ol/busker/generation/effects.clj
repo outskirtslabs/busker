@@ -270,10 +270,11 @@
   and native request counters. A route with `:on-log` also gets the log upcall
   stub, which gives its events to `close-callback-dispatch`. Challenge paths
   get no headers, counters or log. A `:handler` path passes its requests to
-  the stubs of `request-callbacks`. A `:proxy` path forwards them in C, with
-  the client `SSL_CTX` of its trust policy in `ssl-ctxs`. Returns the handler
-  pointers of the Ring paths, the route counters and the hosts array of each
-  entrypoint."
+  the stubs of `request-callbacks`. A `:proxy` path registers a dynamic native
+  proxy handler with the client `SSL_CTX` of its trust policy in `ssl-ctxs`.
+  Returns the handler pointers of the Ring paths, the map of proxy route ids to
+  their native proxy handler pointers, the route counters and the hosts array
+  of each entrypoint."
   [arena config-ptr flat-config-ptr request-callbacks close-callback-dispatch ssl-ctxs route-dispatch_ config]
   (let [{:keys [route-ids route-headers route-internal? challenge-index hostconfs entrypoints]} (config/route-table config)
         route-proxies (config/route-proxies config)
@@ -282,29 +283,34 @@
         header-commands (mapv #(route-path/create-header-commands arena %) route-headers)
         route-metrics (route-path/create-route-metrics arena (count route-ids))
         hostconf-ptrs (mapv #(register-hostconf config-ptr %) hostconfs)
-        fallback-host (h2o/config-fallback-host config-ptr)]
+        fallback-host (h2o/config-fallback-host config-ptr)
+        proxy-handlers_ (volatile! {})]
     {:handlers (into []
                      (keep (fn [[hostconf-ptr path route-index]]
                              (if (= challenge-index route-index)
                                (-> (route-path/register-path hostconf-ptr path mem/null flat-config-ptr false)
                                    (h2o/create-handler route-index request-callbacks))
-                               (let [pathconf (route-path/register-route-path
+                               (let [route-id (nth route-ids route-index)
+                                     pathconf (route-path/register-route-path
                                                hostconf-ptr path
                                                (header-commands route-index)
                                                flat-config-ptr
                                                (nth route-internal? route-index)
                                                route-metrics route-index
-                                               (if (contains? on-logs (nth route-ids route-index))
+                                               (if (contains? on-logs route-id)
                                                  log-callback
                                                  mem/null))]
                                  (if-let [route-proxy (nth route-proxies route-index)]
-                                   (do (native-proxy/register! arena pathconf route-proxy
-                                                               (ssl-ctxs (:tls route-proxy)))
-                                       nil)
+                                   (let [handler-ptr (native-proxy/register!
+                                                      pathconf route-proxy
+                                                      (ssl-ctxs (:tls route-proxy)))]
+                                     (vswap! proxy-handlers_ update route-id (fnil conj []) handler-ptr)
+                                     nil)
                                    (h2o/create-handler pathconf route-index request-callbacks))))))
                      (for [[hostconf-ptr {:keys [paths]}] (map vector hostconf-ptrs hostconfs)
                            [path route-index] paths]
                        [hostconf-ptr path route-index]))
+     :proxy-handlers @proxy-handlers_
      :route-metrics route-metrics
      :entrypoint-hosts (into {}
                              (map-indexed
@@ -336,7 +342,7 @@
                                 h2o/CLJ_HANDLER_OVERLOADED)))
             request-callbacks (h2o/create-request-callbacks on-request-cb request/on-request-cleanup arena)
             proxy-defaults (config/proxy-defaults config)
-            {:keys [handlers route-metrics entrypoint-hosts]}
+            {:keys [handlers proxy-handlers route-metrics entrypoint-hosts]}
             (native-proxy/call-with-client-ssl-ctxs
              (proxy-config/tls-policies proxy-defaults (config/route-proxies config))
              (fn [ssl-ctxs]
@@ -349,7 +355,8 @@
                ::g/entrypoint-hosts entrypoint-hosts
                ::g/route-metrics route-metrics
                ::g/request-callbacks request-callbacks
-               ::g/handlers handlers))
+               ::g/handlers handlers
+               ::g/proxy-handlers proxy-handlers))
       (catch Throwable t
         (undo-and-throw t #(h2o/config-dispose config-ptr))))))
 

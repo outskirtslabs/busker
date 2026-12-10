@@ -69,8 +69,9 @@
              (proxy-config/tls-policies (cfg/proxy-defaults config) (cfg/route-proxies config)))))))
 
 (deftest targets-test
-  (testing "accepts http, https and Unix socket targets"
+  (testing "accepts http, https, Unix socket targets, and an empty target vector"
     (are [targets] (= #{} (route-error-ids {:targets targets}))
+      []
       target
       [target "https://example.com"]
       ["http://[unix:/run/app.sock]/"]
@@ -78,7 +79,6 @@
 
   (testing "rejects targets that H2O cannot use"
     (are [targets error] (= #{error} (route-error-ids {:targets targets}))
-      [] ::proxy-config/targets-invalid
       '(target) ::proxy-config/targets-invalid
       ["ftp://example.com"] ::proxy-config/target-invalid
       ["masque://example.com/"] ::proxy-config/target-invalid

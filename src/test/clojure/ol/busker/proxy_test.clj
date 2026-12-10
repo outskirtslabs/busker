@@ -79,12 +79,14 @@
                  b (start-upstream! :b)]
     (testing "round robin alternates between targets"
       (with-servers [px (start-proxy!
-                         {:dispatch {:api {:proxy {:targets [(upstream-url a) (upstream-url b)]
+                         {:n-workers 1
+                          :dispatch {:api {:proxy {:targets [(upstream-url a) (upstream-url b)]
                                                    :keepalive-timeout-ms 0}}}})]
         (is (= [:a :b :a :b] (ids px 4)))))
     (testing "round robin uses the weight of each target"
       (with-servers [px (start-proxy!
-                         {:dispatch {:api {:proxy {:targets [{:url (upstream-url a) :weight 3}
+                         {:n-workers 1
+                          :dispatch {:api {:proxy {:targets [{:url (upstream-url a) :weight 3}
                                                              (upstream-url b)]
                                                    :keepalive-timeout-ms 0}}}})]
         (is (= [:a :a :a :b :a :a :a :b] (ids px 8)))))
@@ -106,7 +108,8 @@
       (with-servers [a (start-upstream! :a :handler (slow-handler :a))
                      b (start-upstream! :b :handler (slow-handler :b))
                      px (start-proxy!
-                         {:dispatch {:api {:proxy {:targets [(upstream-url a) (upstream-url b)]
+                         {:n-workers 1
+                          :dispatch {:api {:proxy {:targets [(upstream-url a) (upstream-url b)]
                                                    :balancer :least-conn
                                                    :keepalive-timeout-ms 0}}}})]
         (let [slow (future (fetch-edn [:http :h1] (:ports px) "/slow"))]

@@ -238,7 +238,7 @@ static void test_internal_only_handler(void) {
       .target_count = 1,
       .balancer = CLJ_PROXY_BALANCER_ROUND_ROBIN,
   };
-  CHECK(clj_proxy_register(proxy_path, &route, NULL) == 0);
+  CHECK(clj_proxy_register(proxy_path, &route, NULL) != NULL);
   CHECK(proxy_path->handlers.size == 2);
   CHECK(proxy_path->handlers.entries[0]->on_req == internal_only_on_req);
   CHECK(!path_has_ring_handler(proxy_path));

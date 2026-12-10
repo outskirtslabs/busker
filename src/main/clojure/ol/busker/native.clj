@@ -322,13 +322,14 @@
   [:pointer] :int)
 
 (defn context-dispose
-  "Frees the DNS replies queued for the h2o context, then disposes it. Call it
-  while no other thread runs the loop of the context. Throws when queued
-  replies could not be drained, leaving the context undisposed."
+  "Drains worker-local proxy revisions and queued DNS replies for the h2o
+  context, then disposes it. Call it while no other thread runs the loop of the
+  context. Throws when proxy revisions or queued DNS replies could not be
+  drained, leaving the context undisposed."
   [ctx-ptr]
   (let [rc (context-dispose* ctx-ptr)]
     (when-not (zero? rc)
-      (throw (ex-info "Could not drain queued DNS replies before disposing native context"
+      (throw (ex-info "Could not drain proxy revisions or queued DNS replies before disposing native context"
                       {:code rc})))))
 
 (defcfn context-request-shutdown

@@ -25,22 +25,38 @@
   #{:handler :on-log})
 
 (def ^:private proxy-route-in-place-keys
-  #{:on-log})
+  #{:on-log :proxy})
+
+(def ^:private proxy-option-in-place-keys
+  #{:targets :balancer :preserve-host? :tunnel? :request-headers
+    :connect-timeout-ms :first-byte-timeout-ms :io-timeout-ms
+    :keepalive-timeout-ms :max-buffer-size :tls})
 
 (defn- same-entry?
   [a b k]
   (and (= (contains? a k) (contains? b k))
        (= (get a k) (get b k))))
 
+(defn- classify-proxy-options
+  [old-proxy new-proxy]
+  (cond
+    (= old-proxy new-proxy) false
+    (and (map? old-proxy)
+         (map? new-proxy)
+         (every? proxy-option-in-place-keys (keys old-proxy))
+         (every? proxy-option-in-place-keys (keys new-proxy)))
+    true
+    :else :full-generation))
+
 (defn- classify-route
   "Classifies one route present in both `old-dispatch` and `new-dispatch`.
   Returns `:full-generation` when the route changed structurally, or a map of
-  in-place changes (`{:handler? bool :on-log? bool}`)."
+  in-place changes (`{:handler? bool :on-log? bool :proxy? bool}`)."
   [old-route new-route]
   (cond
     (not (and (map? old-route) (map? new-route)))
     (if (= old-route new-route)
-      {:handler? false :on-log? false}
+      {:handler? false :on-log? false :proxy? false}
       :full-generation)
 
     :else
@@ -66,13 +82,20 @@
               (if-not (and on-log-key-same?
                            (= (some? old-on-log) (some? new-on-log)))
                 :full-generation
-                (let [on-log-changed? (and (some? old-on-log)
-                                           (not= old-on-log new-on-log))
-                      handler-changed? (and old-handler?
-                                            (not= (:handler old-route)
-                                                  (:handler new-route)))]
-                  {:handler? handler-changed?
-                   :on-log? on-log-changed?})))))))))
+                (let [proxy-change (if old-proxy?
+                                     (classify-proxy-options (:proxy old-route)
+                                                             (:proxy new-route))
+                                     false)]
+                  (if (= :full-generation proxy-change)
+                    :full-generation
+                    (let [on-log-changed? (and (some? old-on-log)
+                                               (not= old-on-log new-on-log))
+                          handler-changed? (and old-handler?
+                                                (not= (:handler old-route)
+                                                      (:handler new-route)))]
+                      {:handler? handler-changed?
+                       :on-log? on-log-changed?
+                       :proxy? (boolean proxy-change)})))))))))))
 
 (defn- classify-dispatch
   [old-dispatch new-dispatch]
@@ -92,7 +115,8 @@
                   (reduced :full-generation)
                   (cond-> changes
                     (:handler? result) (update :handlers (fnil conj #{}) route-id)
-                    (:on-log? result) (update :on-logs (fnil conj #{}) route-id)))))
+                    (:on-log? result) (update :on-logs (fnil conj #{}) route-id)
+                    (:proxy? result) (update :proxies (fnil conj #{}) route-id)))))
             {}
             old-dispatch)))
 

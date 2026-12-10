@@ -175,16 +175,38 @@
       (is (= {:mode :full-generation}
              (classify-configs cfg-no-log cfg-b))))))
 
-(deftest combined-in-place-changes-classify-together-test
-  (let [cfg-a (base-user-config)
-        cfg-b (-> cfg-a
-                  (assoc-in [:dispatch :app :handler] (fn [_] {:status 200}))
-                  (assoc-in [:dispatch :app :on-log] #'sample-log-b)
-                  (assoc-in [:dispatch :api :on-log] #'sample-log-b))]
-    (is (= {:mode :in-place
-            :changes {:handlers #{:app}
-                      :on-logs #{:app :api}}}
-           (classify-configs cfg-a cfg-b)))))
+(deftest proxy-route-option-changes-classify-as-in-place-test
+  (let [base (base-user-config)]
+    (doseq [[label mutation]
+            [["targets" #(assoc-in % [:dispatch :api :proxy :targets] ["http://127.0.0.1:9001"])]
+             ["empty targets" #(assoc-in % [:dispatch :api :proxy :targets] [])]
+             ["balancer" #(assoc-in % [:dispatch :api :proxy :balancer] :least-conn)]
+             ["preserve-host?" #(assoc-in % [:dispatch :api :proxy :preserve-host?] true)]
+             ["tunnel?" #(assoc-in % [:dispatch :api :proxy :tunnel?] true)]
+             ["request-headers" #(assoc-in % [:dispatch :api :proxy :request-headers] {:set {"x-a" "1"}})]
+             ["connect-timeout-ms" #(assoc-in % [:dispatch :api :proxy :connect-timeout-ms] 1000)]
+             ["first-byte-timeout-ms" #(assoc-in % [:dispatch :api :proxy :first-byte-timeout-ms] 2000)]
+             ["io-timeout-ms" #(assoc-in % [:dispatch :api :proxy :io-timeout-ms] 3000)]
+             ["keepalive-timeout-ms" #(assoc-in % [:dispatch :api :proxy :keepalive-timeout-ms] 0)]
+             ["max-buffer-size" #(assoc-in % [:dispatch :api :proxy :max-buffer-size] 65536)]
+             ["route :tls" #(assoc-in % [:dispatch :api :proxy :tls] {:verify? false})]]]
+      (testing (str "changing route :proxy " label)
+        (is (= {:mode :in-place
+                :changes {:proxies #{:api}}}
+               (classify-configs base (mutation base))))))
+    (testing "combined handler, on-log, and proxy route changes classify together"
+      (let [next-cfg (-> base
+                         (assoc-in [:dispatch :app :handler] #'sample-handler-b)
+                         (assoc-in [:dispatch :api :on-log] #'sample-log-b)
+                         (assoc-in [:dispatch :api :proxy :targets] ["http://127.0.0.1:9002"]))]
+        (is (= {:mode :in-place
+                :changes {:handlers #{:app}
+                          :on-logs #{:api}
+                          :proxies #{:api}}}
+               (classify-configs base next-cfg)))))
+    (testing "unknown key inside route :proxy escalates to :full-generation"
+      (is (= {:mode :full-generation}
+             (classify-configs base (assoc-in base [:dispatch :api :proxy :unknown-proxy-key] true)))))))
 
 (deftest route-structural-and-mixed-changes-escalate-to-full-generation-test
   (let [base (base-user-config)]
@@ -211,10 +233,6 @@
       (is (= {:mode :full-generation}
              (classify-configs base (assoc-in base [:dispatch :app :headers]
                                               {:set {"x-test" "1"}})))))
-    (testing "changing :proxy on a proxy route"
-      (is (= {:mode :full-generation}
-             (classify-configs base (assoc-in base [:dispatch :api :proxy :targets]
-                                              ["http://127.0.0.1:9001"])))))
     (testing "switching route kind between :handler and :proxy"
       (is (= {:mode :full-generation}
              (classify-configs base (-> base
@@ -229,6 +247,15 @@
              (classify-configs base (-> base
                                         (assoc-in [:dispatch :app :handler] #'sample-handler-b)
                                         (assoc :server-name "changed"))))))
+    (testing "mixed structural and proxy-option changes escalate to :full-generation"
+      (let [proxy-base (assoc-in base [:dispatch :api]
+                                 {:match {:path "/api"}
+                                  :proxy {:targets ["http://127.0.0.1:9000"]}})]
+        (is (= {:mode :full-generation}
+               (classify-configs proxy-base (-> proxy-base
+                                                (assoc-in [:dispatch :api :proxy :targets]
+                                                          ["http://127.0.0.1:9001"])
+                                                (assoc :server-name "changed")))))))
     (testing "mixed structural direct callable (:tls :storage :factory) and handler change escalates to :full-generation"
       (let [cfg-a (assoc-in base [:tls :storage] {:factory (fn [_] :store-a)})
             cfg-b (-> base

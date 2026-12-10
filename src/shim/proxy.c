@@ -1,19 +1,22 @@
 #include "proxy.h"
 #include "h2o/balancer.h"
 #include "h2o/socketpool.h"
+#include <assert.h>
 #include <errno.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/un.h>
 
 _Static_assert(offsetof(clj_proxy_route_t, target_urls) == 40,
                "FFM proxy route target offset");
-_Static_assert(offsetof(clj_proxy_route_t, target_count) == 88,
+_Static_assert(offsetof(clj_proxy_route_t, target_count) == 80,
                "FFM proxy route count offset");
-_Static_assert(offsetof(clj_proxy_route_t, tunnel) == 104,
+_Static_assert(offsetof(clj_proxy_route_t, tunnel) == 96,
                "FFM proxy route tunnel offset");
+_Static_assert(sizeof(clj_proxy_route_t) == 104, "FFM proxy route size");
 _Static_assert(offsetof(clj_proxy_forward_t, host) == 16,
                "FFM proxy forward host offset");
 _Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 32,
@@ -21,6 +24,9 @@ _Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 32,
 _Static_assert(offsetof(clj_proxy_forward_t, header_count) == 56,
                "FFM proxy forward count offset");
 _Static_assert(sizeof(clj_proxy_forward_t) == 64, "FFM proxy forward size");
+
+#define CLJ_PROXY_MAX_RETIRING_REVS 16
+#define CLJ_PROXY_RECLAIM_INTERVAL_MS 50
 
 typedef struct {
   h2o_headers_command_arg_t arg;
@@ -176,7 +182,7 @@ void clj_proxy_configure_global(h2o_globalconf_t *conf,
   h2o_socketpool_set_ssl_ctx(&conf->proxy.global_socketpool, ssl_ctx);
 }
 
-size_t clj_proxy_headers_size(uint32_t header_count) {
+static size_t clj_proxy_headers_size(uint32_t header_count) {
   return ((size_t)header_count + 1) * sizeof(h2o_headers_command_t) +
          (size_t)header_count * sizeof(clj_proxy_header_arg_t);
 }
@@ -259,10 +265,11 @@ static int has_tls_target(const clj_proxy_route_t *route) {
 }
 
 static int route_valid(const clj_proxy_route_t *route, SSL_CTX *ssl_ctx) {
-  if (route->target_count == 0 || route->target_urls == NULL ||
-      route->target_weights == NULL ||
-      route->timeouts.max_buffer_size == 0 ||
+  if (route->timeouts.max_buffer_size == 0 ||
       route->balancer > CLJ_PROXY_BALANCER_LEAST_CONN)
+    return 0;
+  if (route->target_count > 0 &&
+      (route->target_urls == NULL || route->target_weights == NULL))
     return 0;
   for (uint32_t i = 0; i < route->target_count; ++i) {
     uint32_t weight = route->target_weights[i];
@@ -271,8 +278,6 @@ static int route_valid(const clj_proxy_route_t *route, SSL_CTX *ssl_ctx) {
       return 0;
   }
   if (ssl_ctx == NULL && has_tls_target(route))
-    return 0;
-  if (route->header_count != 0 && route->headers_storage == NULL)
     return 0;
   return headers_valid(route->header_count, route->header_cmds,
                        route->header_names, route->header_values, 1);
@@ -291,57 +296,538 @@ static h2o_socketpool_target_t *create_target(const char *url,
   return target;
 }
 
-int clj_proxy_register(h2o_pathconf_t *pathconf,
-                       const clj_proxy_route_t *route, SSL_CTX *ssl_ctx) {
-  if (pathconf == NULL || route == NULL || !route_valid(route, ssl_ctx))
-    return -1;
+struct st_clj_proxy_desc_t {
+  clj_proxy_timeouts_t timeouts;
+  char **target_urls;
+  uint32_t *target_weights;
+  int32_t *header_cmds;
+  char **header_names;
+  char **header_values;
+  SSL_CTX *ssl_ctx;
+  uint32_t target_count;
+  uint32_t header_count;
+  uint32_t balancer;
+  uint32_t preserve_host;
+  uint32_t tunnel;
+};
 
-  h2o_socketpool_target_t **targets =
-      h2o_mem_alloc(sizeof(*targets) * route->target_count);
-  for (uint32_t i = 0; i < route->target_count; ++i)
-    targets[i] = create_target(route->target_urls[i], route->target_weights[i]);
+typedef struct st_clj_proxy_rev_t {
+  h2o_linklist_t link;
+  h2o_socketpool_t pool;
+  h2o_httpclient_connection_pool_t connpool;
+  h2o_httpclient_ctx_t client_ctx;
+  h2o_headers_command_t *headers_cmds;
+  uint8_t *headers_storage;
+  uint32_t target_count;
+  uint32_t preserve_host;
+  uint32_t active_refs;
+  int pool_initialized;
+} clj_proxy_rev_t;
 
-  /* lib/handler/proxy.c on_handler_dispose disposes the pool and passes it
-     to free(), so it comes from the C heap, not the generation arena */
-  h2o_socketpool_t *sockpool = h2o_mem_alloc(sizeof(*sockpool));
-  h2o_socketpool_init_specific(
-      sockpool, SIZE_MAX, targets, route->target_count,
-      route->balancer == CLJ_PROXY_BALANCER_LEAST_CONN
-          ? h2o_balancer_create_lc()
-          : h2o_balancer_create_rr());
-  free(targets);
-  h2o_socketpool_set_timeout(sockpool, route->timeouts.keepalive_timeout);
-  if (has_tls_target(route))
-    h2o_socketpool_set_ssl_ctx(sockpool, ssl_ctx);
+typedef struct {
+  clj_proxy_rev_t *rev;
+} clj_proxy_rev_pin_t;
 
-  h2o_proxy_config_vars_t config = {
-      .connect_timeout = route->timeouts.connect_timeout,
-      .first_byte_timeout = route->timeouts.first_byte_timeout,
-      .io_timeout = route->timeouts.io_timeout,
-      .keepalive_timeout = route->timeouts.keepalive_timeout,
-      .max_buffer_size = route->timeouts.max_buffer_size,
-      .happy_eyeballs =
-          {.name_resolution_delay =
-               H2O_DEFAULT_HAPPY_EYEBALLS_NAME_RESOLUTION_DELAY,
-           .connection_attempt_delay =
-               H2O_DEFAULT_HAPPY_EYEBALLS_CONNECTION_ATTEMPT_DELAY},
-      .expect_mode = H2O_PROXY_EXPECT_OFF,
-      .client_cert_headers = H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
-      .preserve_host = route->preserve_host != 0,
-      .tunnel_enabled = route->tunnel != 0,
-      .headers_cmds = route->header_count > 0
-                          ? init_headers(route->headers_storage,
-                                         route->header_count,
-                                         route->header_cmds,
-                                         route->header_names,
-                                         route->header_values)
-                          : NULL,
-      .http2 = {.max_concurrent_streams =
-                    H2O_DEFAULT_PROXY_HTTP2_MAX_CONCURRENT_STREAMS},
-      .protocol_ratio = {.http2 = 0, .http3 = 0},
-  };
-  h2o_proxy_register_reverse_proxy(pathconf, &config, sockpool);
+typedef struct st_clj_proxy_worker_slot_t {
+  h2o_context_t *ctx;
+  clj_proxy_rev_t *current;
+  clj_proxy_rev_t *prepared;
+  h2o_linklist_t retiring;
+  uint32_t retiring_count;
+  h2o_timer_t reclaim_timer;
+} clj_proxy_worker_slot_t;
+
+struct st_clj_proxy_handler_t {
+  h2o_handler_t super;
+  clj_proxy_desc_t *initial_desc;
+};
+
+static char *dup_cstr(const char *s) {
+  size_t len = strlen(s) + 1;
+  char *copy = malloc(len);
+  if (copy != NULL)
+    memcpy(copy, s, len);
+  return copy;
+}
+
+void clj_proxy_desc_release(clj_proxy_desc_t *desc) {
+  if (desc == NULL)
+    return;
+  if (desc->target_urls != NULL) {
+    for (uint32_t i = 0; i < desc->target_count; ++i)
+      free(desc->target_urls[i]);
+    free(desc->target_urls);
+  }
+  free(desc->target_weights);
+  free(desc->header_cmds);
+  if (desc->header_names != NULL) {
+    for (uint32_t i = 0; i < desc->header_count; ++i)
+      free(desc->header_names[i]);
+    free(desc->header_names);
+  }
+  if (desc->header_values != NULL) {
+    for (uint32_t i = 0; i < desc->header_count; ++i)
+      free(desc->header_values[i]);
+    free(desc->header_values);
+  }
+  if (desc->ssl_ctx != NULL)
+    SSL_CTX_free(desc->ssl_ctx);
+  free(desc);
+}
+
+clj_proxy_desc_t *clj_proxy_desc_create(const clj_proxy_route_t *route,
+                                        SSL_CTX *ssl_ctx) {
+  if (route == NULL || !route_valid(route, ssl_ctx))
+    return NULL;
+  clj_proxy_desc_t *desc = calloc(1, sizeof(*desc));
+  if (desc == NULL)
+    return NULL;
+  desc->timeouts = route->timeouts;
+  desc->target_count = route->target_count;
+  desc->header_count = route->header_count;
+  desc->balancer = route->balancer;
+  desc->preserve_host = route->preserve_host;
+  desc->tunnel = route->tunnel;
+
+  if (route->target_count > 0) {
+    desc->target_urls = calloc(route->target_count, sizeof(char *));
+    desc->target_weights = calloc(route->target_count, sizeof(uint32_t));
+    if (desc->target_urls == NULL || desc->target_weights == NULL) {
+      clj_proxy_desc_release(desc);
+      return NULL;
+    }
+    for (uint32_t i = 0; i < route->target_count; ++i) {
+      desc->target_urls[i] = dup_cstr(route->target_urls[i]);
+      if (desc->target_urls[i] == NULL) {
+        clj_proxy_desc_release(desc);
+        return NULL;
+      }
+      desc->target_weights[i] = route->target_weights[i];
+    }
+  }
+
+  if (route->header_count > 0) {
+    desc->header_cmds = calloc(route->header_count, sizeof(int32_t));
+    desc->header_names = calloc(route->header_count, sizeof(char *));
+    desc->header_values = calloc(route->header_count, sizeof(char *));
+    if (desc->header_cmds == NULL || desc->header_names == NULL ||
+        desc->header_values == NULL) {
+      clj_proxy_desc_release(desc);
+      return NULL;
+    }
+    for (uint32_t i = 0; i < route->header_count; ++i) {
+      desc->header_cmds[i] = route->header_cmds[i];
+      desc->header_names[i] = dup_cstr(route->header_names[i]);
+      if (desc->header_names[i] == NULL) {
+        clj_proxy_desc_release(desc);
+        return NULL;
+      }
+      if (route->header_values[i] != NULL) {
+        desc->header_values[i] = dup_cstr(route->header_values[i]);
+        if (desc->header_values[i] == NULL) {
+          clj_proxy_desc_release(desc);
+          return NULL;
+        }
+      }
+    }
+  }
+
+  if (has_tls_target(route)) {
+    SSL_CTX_up_ref(ssl_ctx);
+    desc->ssl_ctx = ssl_ctx;
+  }
+  return desc;
+}
+
+static h2o_headers_command_t *
+init_heap_headers(uint32_t n, const int32_t *header_cmds,
+                  char *const *names, char *const *values,
+                  uint8_t **out_storage) {
+  size_t base_size = clj_proxy_headers_size(n);
+  size_t str_bytes = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    str_bytes += strlen(names[i]) + 1;
+    if (values[i] != NULL)
+      str_bytes += strlen(values[i]) + 1;
+  }
+  uint8_t *storage = malloc(base_size + str_bytes);
+  const char **ptrs = malloc(sizeof(*ptrs) * (size_t)n * 2);
+  if (storage == NULL || ptrs == NULL) {
+    free(storage);
+    free(ptrs);
+    return NULL;
+  }
+  const char **name_copies = ptrs;
+  const char **value_copies = ptrs + n;
+  char *dst = (char *)(storage + base_size);
+  for (uint32_t i = 0; i < n; ++i) {
+    size_t name_len = strlen(names[i]);
+    memcpy(dst, names[i], name_len + 1);
+    name_copies[i] = dst;
+    dst += name_len + 1;
+
+    if (values[i] != NULL) {
+      size_t value_len = strlen(values[i]);
+      memcpy(dst, values[i], value_len + 1);
+      value_copies[i] = dst;
+      dst += value_len + 1;
+    } else {
+      value_copies[i] = NULL;
+    }
+  }
+  h2o_headers_command_t *cmds =
+      init_headers(storage, n, header_cmds, name_copies, value_copies);
+  free(ptrs);
+  *out_storage = storage;
+  return cmds;
+}
+
+static void dispose_rev(clj_proxy_rev_t *rev) {
+  if (rev == NULL)
+    return;
+  if (rev->pool_initialized)
+    h2o_socketpool_dispose(&rev->pool);
+  free(rev->headers_storage);
+  free(rev);
+}
+
+static clj_proxy_rev_t *create_rev(h2o_context_t *ctx,
+                                   const clj_proxy_desc_t *desc) {
+  clj_proxy_rev_t *rev = calloc(1, sizeof(*rev));
+  if (rev == NULL)
+    return NULL;
+  rev->target_count = desc->target_count;
+  rev->preserve_host = desc->preserve_host;
+
+  if (desc->header_count > 0) {
+    rev->headers_cmds = init_heap_headers(desc->header_count, desc->header_cmds,
+                                          desc->header_names,
+                                          desc->header_values,
+                                          &rev->headers_storage);
+    if (rev->headers_cmds == NULL) {
+      dispose_rev(rev);
+      return NULL;
+    }
+  }
+
+  if (desc->target_count > 0) {
+    h2o_socketpool_target_t **targets =
+        malloc(sizeof(*targets) * desc->target_count);
+    if (targets == NULL) {
+      dispose_rev(rev);
+      return NULL;
+    }
+    for (uint32_t i = 0; i < desc->target_count; ++i)
+      targets[i] = create_target(desc->target_urls[i], desc->target_weights[i]);
+
+    h2o_socketpool_init_specific(
+        &rev->pool, SIZE_MAX, targets, desc->target_count,
+        desc->balancer == CLJ_PROXY_BALANCER_LEAST_CONN
+            ? h2o_balancer_create_lc()
+            : h2o_balancer_create_rr());
+    free(targets);
+    h2o_socketpool_set_timeout(&rev->pool, desc->timeouts.keepalive_timeout);
+    if (desc->ssl_ctx != NULL)
+      h2o_socketpool_set_ssl_ctx(&rev->pool, desc->ssl_ctx);
+    h2o_socketpool_register_loop(&rev->pool, ctx->loop);
+    h2o_httpclient_connection_pool_init(&rev->connpool, &rev->pool);
+
+    /* Keep HTTP/2 and HTTP/3 protocol ratios at 0 because revision reclamation
+     * counts socketpool sockets and HTTP/3 upstream clients bypass it. */
+    rev->client_ctx = (h2o_httpclient_ctx_t){
+        .loop = ctx->loop,
+        .getaddr_receiver = &ctx->receivers.hostinfo_getaddr,
+        .io_timeout = desc->timeouts.io_timeout,
+        .connect_timeout = desc->timeouts.connect_timeout,
+        .first_byte_timeout = desc->timeouts.first_byte_timeout,
+        .keepalive_timeout = desc->timeouts.keepalive_timeout,
+        .max_buffer_size = desc->timeouts.max_buffer_size,
+        .tunnel_enabled = desc->tunnel != 0,
+        .protocol_selector = {.ratio = {.http2 = 0, .http3 = 0}},
+        .force_cleartext_http2 = 0,
+        .http2 = {.latency_optimization =
+                      ctx->globalconf->http2.latency_optimization,
+                  .max_concurrent_streams =
+                      H2O_DEFAULT_PROXY_HTTP2_MAX_CONCURRENT_STREAMS},
+        .http3 = NULL,
+    };
+    rev->pool_initialized = 1;
+  }
+  return rev;
+}
+
+/* Idle pooled entries are exported sockets destroyed directly by
+ * h2o_socketpool_dispose without invoking socket on_close, while leased,
+ * connecting, and DNS-pending sockets count in (count - pooled_count). */
+static int rev_leased_zero(const clj_proxy_rev_t *rev) {
+  return rev->active_refs == 0 &&
+         (!rev->pool_initialized ||
+          rev->pool._shared.count == rev->pool._shared.pooled_count);
+}
+
+static void reclaim_retiring(clj_proxy_worker_slot_t *slot) {
+  h2o_linklist_t *node = slot->retiring.next;
+  while (node != &slot->retiring) {
+    h2o_linklist_t *next = node->next;
+    clj_proxy_rev_t *rev =
+        H2O_STRUCT_FROM_MEMBER(clj_proxy_rev_t, link, node);
+    if (rev_leased_zero(rev)) {
+      h2o_linklist_unlink(&rev->link);
+      assert(slot->retiring_count > 0);
+      --slot->retiring_count;
+      dispose_rev(rev);
+    }
+    node = next;
+  }
+}
+
+static void on_reclaim_timer(h2o_timer_t *timer) {
+  clj_proxy_worker_slot_t *slot =
+      H2O_STRUCT_FROM_MEMBER(clj_proxy_worker_slot_t, reclaim_timer, timer);
+  reclaim_retiring(slot);
+  if (!h2o_linklist_is_empty(&slot->retiring)) {
+    h2o_timer_link(slot->ctx->loop, CLJ_PROXY_RECLAIM_INTERVAL_MS,
+                   &slot->reclaim_timer);
+  }
+}
+
+static void on_rev_pin_dispose(void *ptr) {
+  clj_proxy_rev_pin_t *pin = ptr;
+  if (pin->rev != NULL) {
+    assert(pin->rev->active_refs > 0);
+    --pin->rev->active_refs;
+  }
+}
+
+h2o_iovec_t clj_h2o_format_proxy_status_identity(h2o_mem_pool_t *pool,
+                                                 const char *s, size_t len) {
+  static const char tfirst[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz*";
+  static const char tchars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
+                               "klmnopqrstuvwxyz!#$%&'*+-.^_`|~:/";
+  if (s == NULL || len == 0)
+    return h2o_iovec_init(NULL, 0);
+  int is_token = strchr(tfirst, (unsigned char)s[0]) != NULL;
+  for (size_t i = 0; i < len; ++i) {
+    unsigned char b = (unsigned char)s[i];
+    if (b < 0x20 || b > 0x7E)
+      return h2o_iovec_init(NULL, 0);
+    if (is_token && strchr(tchars, b) == NULL)
+      is_token = 0;
+  }
+  if (is_token)
+    return h2o_strdup(pool, s, len);
+  return h2o_encode_sf_string(pool, s, len);
+}
+
+int clj_h2o_send_plain_response(h2o_req_t *req, int status, const char *reason,
+                                const char *body_str, size_t body_len,
+                                const char *extra_name, size_t extra_name_len,
+                                h2o_iovec_t extra_value) {
+  static h2o_generator_t generator = {NULL, NULL};
+  h2o_iovec_t body = h2o_iovec_init(body_str, body_len);
+  int allows_body = !h2o_memis(req->input.method.base, req->input.method.len,
+                               H2O_STRLIT("HEAD"));
+  req->res.status = status;
+  req->res.reason = reason;
+  req->res.content_length = body.len;
+  req->compress_hint = H2O_COMPRESS_HINT_DISABLE;
+  memset(&req->res.headers, 0, sizeof(req->res.headers));
+  h2o_add_header(&req->pool, &req->res.headers, H2O_TOKEN_CONTENT_TYPE, NULL,
+                 H2O_STRLIT("text/plain; charset=utf-8"));
+  if (extra_name != NULL && extra_name_len > 0 && extra_value.base != NULL) {
+    h2o_add_header_by_str(&req->pool, &req->res.headers, extra_name,
+                          extra_name_len, 0, NULL, extra_value.base,
+                          extra_value.len);
+  }
+  if (req->proceed_req != NULL && req->version < 0x200)
+    req->http1_is_persistent = 0;
+  h2o_start_response(req, &generator);
+  if (req->proceed_req != NULL) {
+    if (req->version < 0x200) {
+      req->proceed_req(req, "request body discarded");
+    } else if (req->version < 0x300) {
+      req->proceed_req(req, h2o_httpclient_error_is_eos);
+    }
+  }
+  h2o_send(req, allows_body ? &body : NULL, allows_body ? 1 : 0,
+           H2O_SEND_STATE_FINAL);
   return 0;
+}
+
+static int clj_proxy_on_req(h2o_handler_t *super, h2o_req_t *req) {
+  clj_proxy_handler_t *self =
+      H2O_STRUCT_FROM_MEMBER(clj_proxy_handler_t, super, super);
+  clj_proxy_worker_slot_t *slot =
+      h2o_context_get_handler_context(req->conn->ctx, &self->super);
+  clj_proxy_rev_t *rev = slot->current;
+
+  if (rev->target_count == 0) {
+    h2o_iovec_t proxy_status = h2o_iovec_init(NULL, 0);
+    if (req->conn->ctx->globalconf != NULL &&
+        req->conn->ctx->globalconf->proxy_status_identity.base != NULL &&
+        req->conn->ctx->globalconf->proxy_status_identity.len > 0) {
+      h2o_iovec_t identity = req->conn->ctx->globalconf->proxy_status_identity;
+      h2o_iovec_t suffix =
+          h2o_iovec_init(H2O_STRLIT("; error=destination_unavailable"));
+      proxy_status = h2o_concat(&req->pool, identity, suffix);
+    }
+    return clj_h2o_send_plain_response(
+        req, 503, "Service Unavailable", H2O_STRLIT("service unavailable"),
+        proxy_status.base != NULL ? "proxy-status" : NULL,
+        proxy_status.base != NULL ? sizeof("proxy-status") - 1 : 0,
+        proxy_status);
+  }
+
+  /* Allocate the pin before entering libh2o proxy. h2o_mem_clear_pool runs
+   * shared destructors in LIFO order, so libh2o disposes the proxy generator
+   * and cancels any upstream client before active_refs drops. */
+  clj_proxy_rev_pin_t *pin =
+      h2o_mem_alloc_shared(&req->pool, sizeof(*pin), on_rev_pin_dispose);
+  pin->rev = rev;
+  ++rev->active_refs;
+
+  h2o_req_overrides_t *overrides =
+      h2o_mem_alloc_pool(&req->pool, h2o_req_overrides_t, 1);
+  *overrides = (h2o_req_overrides_t){
+      .client_ctx = &rev->client_ctx,
+      .connpool = &rev->connpool,
+      .upstream = NULL,
+      .location_rewrite = {.match = NULL, .path_prefix = req->pathconf->path},
+      .proxy_expect_mode = H2O_PROXY_EXPECT_OFF,
+      .proxy_client_cert_headers = H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
+      .use_proxy_protocol = 0,
+      .proxy_preserve_host = rev->preserve_host != 0,
+      .forward_close_connection = 0,
+      .headers_cmds = rev->headers_cmds,
+  };
+
+  h2o_iovec_t path = h2o_build_destination(req, NULL, 0, 0);
+  h2o_reprocess_request(req, req->method, req->scheme, req->authority, path,
+                        overrides, 0);
+  return 0;
+}
+
+static void clj_proxy_on_context_init(h2o_handler_t *super,
+                                      h2o_context_t *ctx) {
+  clj_proxy_handler_t *self =
+      H2O_STRUCT_FROM_MEMBER(clj_proxy_handler_t, super, super);
+  clj_proxy_worker_slot_t *slot = h2o_mem_alloc(sizeof(*slot));
+  memset(slot, 0, sizeof(*slot));
+  slot->ctx = ctx;
+  h2o_linklist_init_anchor(&slot->retiring);
+  h2o_timer_init(&slot->reclaim_timer, on_reclaim_timer);
+  slot->current = create_rev(ctx, self->initial_desc);
+  if (slot->current == NULL)
+    h2o_fatal("failed to initialize worker proxy revision");
+  h2o_context_set_handler_context(ctx, &self->super, slot);
+}
+
+static void clj_proxy_on_context_dispose(h2o_handler_t *super,
+                                         h2o_context_t *ctx) {
+  clj_proxy_handler_t *self =
+      H2O_STRUCT_FROM_MEMBER(clj_proxy_handler_t, super, super);
+  clj_proxy_worker_slot_t *slot =
+      h2o_context_get_handler_context(ctx, &self->super);
+  if (slot == NULL)
+    return;
+  h2o_timer_unlink(&slot->reclaim_timer);
+  dispose_rev(slot->prepared);
+  slot->prepared = NULL;
+  dispose_rev(slot->current);
+  slot->current = NULL;
+  while (!h2o_linklist_is_empty(&slot->retiring)) {
+    clj_proxy_rev_t *rev =
+        H2O_STRUCT_FROM_MEMBER(clj_proxy_rev_t, link, slot->retiring.next);
+    h2o_linklist_unlink(&rev->link);
+    dispose_rev(rev);
+  }
+  slot->retiring_count = 0;
+  free(slot);
+  h2o_context_set_handler_context(ctx, &self->super, NULL);
+}
+
+static void clj_proxy_on_handler_dispose(h2o_handler_t *super) {
+  clj_proxy_handler_t *self =
+      H2O_STRUCT_FROM_MEMBER(clj_proxy_handler_t, super, super);
+  clj_proxy_desc_release(self->initial_desc);
+  self->initial_desc = NULL;
+}
+
+clj_proxy_handler_t *clj_proxy_register(h2o_pathconf_t *pathconf,
+                                        const clj_proxy_route_t *route,
+                                        SSL_CTX *ssl_ctx) {
+  if (pathconf == NULL || route == NULL)
+    return NULL;
+  clj_proxy_desc_t *desc = clj_proxy_desc_create(route, ssl_ctx);
+  if (desc == NULL)
+    return NULL;
+  clj_proxy_handler_t *self =
+      (clj_proxy_handler_t *)h2o_create_handler(pathconf, sizeof(*self));
+  self->super.on_context_init = clj_proxy_on_context_init;
+  self->super.on_context_dispose = clj_proxy_on_context_dispose;
+  self->super.dispose = clj_proxy_on_handler_dispose;
+  self->super.on_req = clj_proxy_on_req;
+  self->super.supports_request_streaming = 1;
+  self->super.handles_expect = 0;
+  self->initial_desc = desc;
+  return self;
+}
+
+clj_proxy_prepare_status_t
+clj_proxy_worker_prepare(h2o_context_t *ctx, clj_proxy_handler_t *handler,
+                         const clj_proxy_desc_t *desc) {
+  if (ctx == NULL || handler == NULL || desc == NULL)
+    return CLJ_PROXY_PREPARE_ERR;
+  clj_proxy_worker_slot_t *slot =
+      h2o_context_get_handler_context(ctx, &handler->super);
+  if (slot == NULL || slot->prepared != NULL)
+    return CLJ_PROXY_PREPARE_ERR;
+  reclaim_retiring(slot);
+  if (slot->retiring_count >= CLJ_PROXY_MAX_RETIRING_REVS)
+    return CLJ_PROXY_PREPARE_CAP_FULL;
+  clj_proxy_rev_t *cand = create_rev(ctx, desc);
+  if (cand == NULL)
+    return CLJ_PROXY_PREPARE_ERR;
+  slot->prepared = cand;
+  return CLJ_PROXY_PREPARE_OK;
+}
+
+void clj_proxy_worker_publish(h2o_context_t *ctx,
+                              clj_proxy_handler_t *handler) {
+  if (ctx == NULL || handler == NULL)
+    return;
+  clj_proxy_worker_slot_t *slot =
+      h2o_context_get_handler_context(ctx, &handler->super);
+  if (slot == NULL || slot->prepared == NULL)
+    return;
+  clj_proxy_rev_t *old = slot->current;
+  slot->current = slot->prepared;
+  slot->prepared = NULL;
+  if (old != NULL) {
+    if (old->pool_initialized)
+      h2o_socketpool_set_timeout(&old->pool, 0);
+    h2o_linklist_insert(&slot->retiring, &old->link);
+    ++slot->retiring_count;
+    reclaim_retiring(slot);
+    if (!h2o_linklist_is_empty(&slot->retiring) &&
+        !h2o_timer_is_linked(&slot->reclaim_timer)) {
+      h2o_timer_link(ctx->loop, CLJ_PROXY_RECLAIM_INTERVAL_MS,
+                     &slot->reclaim_timer);
+    }
+  }
+}
+
+void clj_proxy_worker_discard(h2o_context_t *ctx,
+                              clj_proxy_handler_t *handler) {
+  if (ctx == NULL || handler == NULL)
+    return;
+  clj_proxy_worker_slot_t *slot =
+      h2o_context_get_handler_context(ctx, &handler->super);
+  if (slot == NULL || slot->prepared == NULL)
+    return;
+  dispose_rev(slot->prepared);
+  slot->prepared = NULL;
 }
 
 static h2o_headers_command_t *
@@ -607,15 +1093,84 @@ static void detach_queue_fence(h2o_multithread_queue_t *queue,
   pthread_mutex_unlock(&queue->mutex);
 }
 
-/* h2o_context_dispose asserts that the hostinfo receiver holds no message. A
- * lookup that ended before its cancel leaves its reply queued until a loop
- * turn delivers it, and one h2o_evloop_run call does not show that the turn
- * read the queue. The queue delivers active receivers in the order they
- * became active, so the fence arrives after every reply queued before it.
- * Fails cleanly without disposing `ctx` if the event loop errors or the fence
- * does not arrive within bounded polls. */
+static void prepare_context_proxy_slots_drain(h2o_context_t *ctx) {
+  h2o_globalconf_t *conf = ctx->globalconf;
+  if (conf == NULL || conf->hosts == NULL)
+    return;
+  for (size_t i = 0; conf->hosts[i] != NULL; ++i) {
+    h2o_hostconf_t *hostconf = conf->hosts[i];
+    for (size_t j = 0; j < hostconf->paths.size; ++j) {
+      h2o_pathconf_t *pathconf = hostconf->paths.entries[j];
+      for (size_t k = 0; k < pathconf->handlers.size; ++k) {
+        h2o_handler_t *handler = pathconf->handlers.entries[k];
+        if (handler->on_req != clj_proxy_on_req)
+          continue;
+        clj_proxy_worker_slot_t *slot =
+            h2o_context_get_handler_context(ctx, handler);
+        if (slot == NULL)
+          continue;
+        if (slot->prepared != NULL) {
+          dispose_rev(slot->prepared);
+          slot->prepared = NULL;
+        }
+        if (slot->current != NULL && slot->current->pool_initialized)
+          h2o_socketpool_set_timeout(&slot->current->pool, 0);
+        reclaim_retiring(slot);
+      }
+    }
+  }
+}
+
+static int context_proxy_slots_drained(h2o_context_t *ctx) {
+  h2o_globalconf_t *conf = ctx->globalconf;
+  if (conf == NULL || conf->hosts == NULL)
+    return 1;
+  for (size_t i = 0; conf->hosts[i] != NULL; ++i) {
+    h2o_hostconf_t *hostconf = conf->hosts[i];
+    for (size_t j = 0; j < hostconf->paths.size; ++j) {
+      h2o_pathconf_t *pathconf = hostconf->paths.entries[j];
+      for (size_t k = 0; k < pathconf->handlers.size; ++k) {
+        h2o_handler_t *handler = pathconf->handlers.entries[k];
+        if (handler->on_req != clj_proxy_on_req)
+          continue;
+        clj_proxy_worker_slot_t *slot =
+            h2o_context_get_handler_context(ctx, handler);
+        if (slot == NULL)
+          continue;
+        reclaim_retiring(slot);
+        if (!h2o_linklist_is_empty(&slot->retiring))
+          return 0;
+        if (slot->current != NULL && !rev_leased_zero(slot->current))
+          return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int drain_context_proxy_slots(h2o_context_t *ctx) {
+  prepare_context_proxy_slots_drain(ctx);
+  if (context_proxy_slots_drained(ctx))
+    return 0;
+  for (int polls = 0; polls < 150; ++polls) {
+    errno = 0;
+    int rc = h2o_evloop_run(ctx->loop, 10);
+    if (rc != 0 && errno != EINTR)
+      return -1;
+    if (context_proxy_slots_drained(ctx))
+      return 0;
+  }
+  return context_proxy_slots_drained(ctx) ? 0 : -1;
+}
+
+/* Drains worker-local proxy revisions and any queued hostinfo replies before
+ * calling h2o_context_dispose. Fails cleanly without disposing `ctx` if any
+ * revision does not drain or the hostinfo fence does not arrive within bounded
+ * polls. */
 int clj_proxy_context_dispose(h2o_context_t *ctx) {
   if (ctx == NULL)
+    return -1;
+  if (drain_context_proxy_slots(ctx) != 0)
     return -1;
   if (!hostinfo_replies_queued(ctx)) {
     h2o_context_dispose(ctx);

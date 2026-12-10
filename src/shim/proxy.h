@@ -4,9 +4,20 @@
 #include <h2o.h>
 #include <stdint.h>
 
-/* Static reverse proxy routes on stock lib/handler/proxy.c. Busker registers
- * them before h2o_context_init, and requests on them make no JVM upcall.
- * Also the plans of ol.busker.proxy/forward for h2o_reprocess_request. */
+/* Dynamic per-worker reverse proxy routes built on stock libh2o primitives.
+ * Busker registers one stable handler per :proxy route path before
+ * h2o_context_init, and each worker holds a private revision with a
+ * worker-local socket pool. Also the plans of ol.busker.proxy/forward for
+ * h2o_reprocess_request. */
+
+typedef struct st_clj_proxy_desc_t clj_proxy_desc_t;
+typedef struct st_clj_proxy_handler_t clj_proxy_handler_t;
+
+typedef enum {
+  CLJ_PROXY_PREPARE_OK = 0,
+  CLJ_PROXY_PREPARE_ERR = -1,
+  CLJ_PROXY_PREPARE_CAP_FULL = -2
+} clj_proxy_prepare_status_t;
 
 typedef enum {
   CLJ_PROXY_URL_OK = 0,
@@ -40,15 +51,42 @@ typedef struct {
   const int32_t *header_cmds;
   const char *const *header_names;
   const char *const *header_values;
-  /* clj_proxy_headers_size(header_count) bytes that H2O reads for as long
-     as the global configuration exists */
-  uint8_t *headers_storage;
   uint32_t target_count;
   uint32_t header_count;
   uint32_t balancer; /* clj_proxy_balancer_t */
   uint32_t preserve_host;
   uint32_t tunnel;
 } clj_proxy_route_t;
+
+/* Copies `route` and takes a reference on `ssl_ctx` (when an https target is
+ * present) into an immutable C-heap descriptor. Returns NULL when `route` is
+ * invalid or allocation fails. */
+clj_proxy_desc_t *clj_proxy_desc_create(const clj_proxy_route_t *route,
+                                        SSL_CTX *ssl_ctx);
+
+/* Releases a descriptor created by clj_proxy_desc_create. */
+void clj_proxy_desc_release(clj_proxy_desc_t *desc);
+
+/* Registers a dynamic Busker proxy handler on `pathconf` with `route` as its
+ * initial revision. Returns the handler pointer, or NULL on error. */
+clj_proxy_handler_t *clj_proxy_register(h2o_pathconf_t *pathconf,
+                                        const clj_proxy_route_t *route,
+                                        SSL_CTX *ssl_ctx);
+
+/* Prepares a candidate revision from `desc` on `ctx`'s worker slot for
+ * `handler`. Must run on `ctx`'s event loop thread. */
+clj_proxy_prepare_status_t
+clj_proxy_worker_prepare(h2o_context_t *ctx, clj_proxy_handler_t *handler,
+                         const clj_proxy_desc_t *desc);
+
+/* Publishes the prepared candidate revision on `ctx`'s worker slot for
+ * `handler` and moves the previous revision to the retiring list. Must run on
+ * `ctx`'s event loop thread. */
+void clj_proxy_worker_publish(h2o_context_t *ctx, clj_proxy_handler_t *handler);
+
+/* Discards the prepared candidate revision on `ctx`'s worker slot for
+ * `handler`. Must run on `ctx`'s event loop thread. */
+void clj_proxy_worker_discard(h2o_context_t *ctx, clj_proxy_handler_t *handler);
 
 /* Returns whether H2O can use `url` as a target of a reverse proxy socket
  * pool: an http or https URL of printable ASCII without a query or fragment,
@@ -128,5 +166,20 @@ h2o_pathconf_t *clj_proxy_forward_local_path(h2o_mem_pool_t *pool,
                                              h2o_hostconf_t **global_hosts,
                                              h2o_hostconf_t **entrypoint_hosts,
                                              const clj_proxy_forward_plan_t *plan);
+
+/* Sends a plain-text response with `status`, `reason`, and `body_str`,
+ * optionally adding one extra response header, and terminates any unread
+ * upload per protocol so HTTP/1.1 connections do not hang waiting on
+ * proceed_req. */
+int clj_h2o_send_plain_response(h2o_req_t *req, int status, const char *reason,
+                                const char *body_str, size_t body_len,
+                                const char *extra_name, size_t extra_name_len,
+                                h2o_iovec_t extra_value);
+
+/* Formats a Proxy-Status identity as an RFC 8941 sf-token or sf-string,
+ * matching H2O's proxy.proxy-status.identity configurator. Returns an empty
+ * iovec when `s` is NULL, empty, or contains non-printable ASCII bytes. */
+h2o_iovec_t clj_h2o_format_proxy_status_identity(h2o_mem_pool_t *pool,
+                                                 const char *s, size_t len);
 
 #endif /* CLJ_H2O_PROXY_H */

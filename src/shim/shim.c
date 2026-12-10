@@ -2017,8 +2017,8 @@ clj_h2o_apply_flat_config(h2o_globalconf_t *conf,
 
   if (flat->has_proxy_status_identity && flat->proxy_status_identity != NULL) {
     size_t len = strlen(flat->proxy_status_identity);
-    conf->proxy_status_identity =
-        h2o_strdup(NULL, flat->proxy_status_identity, len);
+    conf->proxy_status_identity = clj_h2o_format_proxy_status_identity(
+        NULL, flat->proxy_status_identity, len);
   }
 
   if (flat->has_max_request_entity_size) {

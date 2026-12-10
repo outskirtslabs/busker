@@ -41,6 +41,7 @@
    [ol.busker.lifecycle.generation :as gen]
    [ol.busker.listen :as listen]
    [ol.busker.native :as h2o]
+   [ol.busker.native.proxy :as native-proxy]
    [ol.busker.request :as request]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.response-queue :as rq]
@@ -129,6 +130,54 @@
     :h2o/respond-shortcut
     (let [[module-id request-seq call head] args]
       (with-live-request module-id request-seq #(client-call/start-shortcut! % call head)))
+
+    :h2o/proxy-prepare
+    (let [[ctx-ptr batch result_] args
+          prepared_ (volatile! [])]
+      (try
+        (let [status (loop [[[handler-ptr desc-ptr] & more] batch]
+                       (if-not handler-ptr
+                         :ok
+                         (let [st (native-proxy/worker-prepare! ctx-ptr handler-ptr desc-ptr)]
+                           (if (= :ok st)
+                             (do (vswap! prepared_ conj handler-ptr)
+                                 (recur more))
+                             st))))]
+          (if (= :ok status)
+            (deliver result_ {:status :ok})
+            (do
+              (doseq [h @prepared_]
+                (native-proxy/worker-discard! ctx-ptr h))
+              (deliver result_ {:status status}))))
+        (catch Throwable t
+          (doseq [h @prepared_]
+            (try
+              (native-proxy/worker-discard! ctx-ptr h)
+              (catch Throwable _ nil)))
+          (deliver result_ {:status :error :error t}))))
+
+    :h2o/proxy-publish
+    (let [[ctx-ptr handler-ptrs result_] args]
+      (try
+        (doseq [h handler-ptrs]
+          (native-proxy/worker-publish! ctx-ptr h))
+        (deliver result_ {:status :ok})
+        (catch Throwable t
+          (when-let [worker (worker-context/get-current-worker)]
+            (when-let [fail (:on-native-failure! worker)]
+              (try
+                (fail worker t)
+                (catch Throwable _ nil))))
+          (deliver result_ {:status :error :error t}))))
+
+    :h2o/proxy-discard
+    (let [[ctx-ptr handler-ptrs result_] args]
+      (try
+        (doseq [h handler-ptrs]
+          (native-proxy/worker-discard! ctx-ptr h))
+        (deliver result_ {:status :ok})
+        (catch Throwable t
+          (deliver result_ {:status :error :error t}))))
     nil))
 
 ;;; Worker
@@ -404,6 +453,8 @@
                                       (case op
                                         :h2o/output (rq/discard-record! st record)
                                         (:h2o/client-start :h2o/client-read :h2o/client-write) (client-call/discard! command)
+                                        (:h2o/proxy-prepare :h2o/proxy-publish :h2o/proxy-discard)
+                                        (deliver (nth command 3) {:status :worker-stopped})
                                         nil))
                   :response-receiver (nth response-receivers i)
                   :response-slots (nth response-slots i)
@@ -655,13 +706,180 @@
   [{::keys [config route-metrics]}]
   (route-metrics/snapshot (:route-ids (config/route-table config)) route-metrics))
 
+(defn- reserve-worker-proxy-permits!
+  "Pre-reserves prepare, publish, and discard mailbox permits on every worker
+  before any prepare command is sent. Tracks every reserved permit in the
+  `unconsumed_` map keyed by the opaque permit object so cleanup never hashes
+  the worker record."
+  [workers unconsumed_]
+  (mapv (fn [worker]
+          (let [stopped? #(not (.get ^AtomicBoolean (:running?_ worker)))
+                reserve-one! (fn []
+                               (let [p (evloop/reserve-command! worker true stopped?)]
+                                 (when (or (= :closed p) (= :full p))
+                                   (throw (ex-info "Worker mailbox unavailable for proxy revision update"
+                                                   {:worker-id (:id worker) :status p})))
+                                 (vswap! unconsumed_ assoc p worker)
+                                 p))]
+            {:worker worker
+             :prepare (reserve-one!)
+             :publish (reserve-one!)
+             :discard (reserve-one!)}))
+        workers))
+
+(defn- consume-permit!
+  [unconsumed_ permit]
+  (vswap! unconsumed_ dissoc permit)
+  permit)
+
+(defn- publish-proxy-command!
+  [unconsumed_ worker permit command]
+  (evloop/publish-command! worker (consume-permit! unconsumed_ permit) command))
+
+(defn- release-unused-permits!
+  [unconsumed_]
+  (let [unused @unconsumed_]
+    (vreset! unconsumed_ {})
+    (doseq [[permit worker] unused]
+      (evloop/release-command! worker permit))))
+
+(defn- deref-uninterruptibly
+  [p interrupted?_]
+  (loop []
+    (let [result (try
+                   {:value @p}
+                   (catch InterruptedException _
+                     (vreset! interrupted?_ true)
+                     ::retry))]
+      (if (identical? ::retry result)
+        (recur)
+        (:value result)))))
+
+(defn- rollback-submitted-prepares!
+  [handler-ptrs submitted-prepares unconsumed_ discarded?_ interrupted?_]
+  (let [discard-results
+        (into []
+              (keep (fn [{:keys [idx worker ctx discard res_]}]
+                      (let [outcome (deref-uninterruptibly res_ interrupted?_)]
+                        (when (and (= :ok (:status outcome))
+                                   (not (contains? @discarded?_ idx)))
+                          (vswap! discarded?_ conj idx)
+                          (let [discard-res_ (promise)]
+                            (publish-proxy-command!
+                             unconsumed_ worker discard
+                             [:h2o/proxy-discard ctx handler-ptrs discard-res_])
+                            discard-res_)))))
+              submitted-prepares)]
+    (doseq [res_ discard-results]
+      (deref-uninterruptibly res_ interrupted?_))))
+
+(defn- apply-native-proxy-batch!
+  "Runs the two-phase atomic proxy revision update across all workers for
+  `changed-routes`, a vector of `[route-id compiled-route-proxy handler-ptrs]`.
+  Calls `on-commit!` immediately after sending the reserved publish commands
+  so JVM dispatch updates occur after the native commit point. Returns `:ok`
+  or `:escalate-full-generation` when a worker reports its retiring cap full."
+  [{::keys [workers contexts]} changed-routes on-commit!]
+  (let [tls-policies (into #{} (map (comp :tls second)) changed-routes)
+        descs_ (volatile! [])
+        unconsumed_ (volatile! {})
+        submitted-prepares_ (volatile! [])
+        handler-ptrs_ (volatile! nil)
+        discarded?_ (volatile! #{})
+        committed?_ (volatile! false)
+        interrupted?_ (volatile! false)]
+    (native-proxy/call-with-client-ssl-ctxs
+     tls-policies
+     (fn [ssl-ctxs]
+       (try
+         (let [batch (into []
+                           (mapcat (fn [[_ route-proxy handler-ptrs]]
+                                     (let [desc-ptr (native-proxy/create-desc
+                                                     route-proxy
+                                                     (ssl-ctxs (:tls route-proxy)))]
+                                       (vswap! descs_ conj desc-ptr)
+                                       (mapv (fn [h] [h desc-ptr]) handler-ptrs))))
+                           changed-routes)
+               handler-ptrs (mapv first batch)
+               _ (vreset! handler-ptrs_ handler-ptrs)
+               permits (reserve-worker-proxy-permits! workers unconsumed_)]
+           (doseq [i (range (count workers))]
+             (let [{:keys [worker prepare discard]} (nth permits i)
+                   ctx-ptr (nth contexts i)
+                   res_ (promise)]
+               (publish-proxy-command!
+                unconsumed_ worker prepare
+                [:h2o/proxy-prepare ctx-ptr batch res_])
+               (vswap! submitted-prepares_ conj {:idx i
+                                                 :worker worker
+                                                 :ctx ctx-ptr
+                                                 :discard discard
+                                                 :res_ res_})))
+           (let [outcomes (mapv #(deref-uninterruptibly (:res_ %) interrupted?_)
+                                @submitted-prepares_)
+                 all-ok? (every? #(= :ok (:status %)) outcomes)]
+             (when (Thread/interrupted)
+               (vreset! interrupted?_ true))
+             (if (and all-ok? (not @interrupted?_))
+               (let [publish-results
+                     (mapv (fn [i {:keys [worker publish]}]
+                             (let [res_ (promise)]
+                               (publish-proxy-command!
+                                unconsumed_ worker publish
+                                [:h2o/proxy-publish (nth contexts i) handler-ptrs res_])
+                               (when (zero? i)
+                                 (vreset! committed?_ true))
+                               [worker res_]))
+                           (range (count workers))
+                           permits)]
+                 (doseq [{:keys [worker discard]} permits]
+                   (evloop/release-command! worker (consume-permit! unconsumed_ discard)))
+                 (on-commit!)
+                 (doseq [[worker res_] publish-results]
+                   (let [outcome (deref-uninterruptibly res_ interrupted?_)]
+                     (when-not (contains? #{:ok :worker-stopped} (:status outcome))
+                       (when (nil? (.get ^AtomicReference (:native-failure_ worker)))
+                         (worker-native-failure!
+                          worker
+                          (or (:error outcome)
+                              (ex-info "Failed to publish native proxy revision"
+                                       {:worker-id (:id worker) :outcome outcome})))))))
+                 :ok)
+               (do
+                 (rollback-submitted-prepares!
+                  handler-ptrs @submitted-prepares_ unconsumed_ discarded?_ interrupted?_)
+                 (cond
+                   @interrupted?_
+                   (throw (InterruptedException. "Interrupted while preparing native proxy revision"))
+
+                   (and (some #(= :cap-full (:status %)) outcomes)
+                        (every? #(contains? #{:ok :cap-full} (:status %)) outcomes))
+                   :escalate-full-generation
+
+                   :else
+                   (throw (ex-info "Failed to prepare native proxy revision"
+                                   {:outcomes outcomes})))))))
+         (finally
+           (try
+             (when (and (not @committed?_) (seq @submitted-prepares_))
+               (rollback-submitted-prepares!
+                @handler-ptrs_ @submitted-prepares_ unconsumed_ discarded?_ interrupted?_))
+             (finally
+               (try
+                 (release-unused-permits! unconsumed_)
+                 (finally
+                   (doseq [desc-ptr @descs_]
+                     (native-proxy/release-desc! desc-ptr))
+                   (when @interrupted?_
+                     (.interrupt (Thread/currentThread)))))))))))))
+
 (defn apply-in-place!
   "Applies the in-place `plan` from `compiled-config` to the running
   `generation` without replacing workers or listeners. Validates route-id
-  order, challenge index, handler count, and on-log route keys before
-  publishing the new `{:handlers ... :on-logs ...}` revision in one atomic
-  reference update."
-  [{::keys [config cert-runtime route-dispatch_] :as generation}
+  order, challenge index, handler count, on-log route keys, and proxy route
+  handlers before applying native proxy revisions and publishing the new
+  `{:handlers ... :on-logs ...}` map."
+  [{::keys [config cert-runtime route-dispatch_ proxy-handlers] :as generation}
    compiled-config
    {:keys [changes]}]
   (let [old-table (config/route-table config)
@@ -690,10 +908,27 @@
                                             {:old-routes (set (keys old-on-logs))
                                              :new-routes (set (keys logs))})))
                           logs)
-                        old-on-logs)]
-      (.set ^AtomicReference route-dispatch_ {:handlers new-handlers
-                                              :on-logs new-on-logs})
-      generation)))
+                        old-on-logs)
+          commit-jvm! (fn []
+                        (.set ^AtomicReference route-dispatch_ {:handlers new-handlers
+                                                                :on-logs new-on-logs}))]
+      (if-let [changed-proxy-ids (seq (:proxies changes))]
+        (let [route-ids (:route-ids new-table)
+              route-index-by-id (zipmap route-ids (range))
+              route-proxies (config/route-proxies compiled-config)
+              changed-routes (mapv (fn [route-id]
+                                     (let [idx (get route-index-by-id route-id)
+                                           route-proxy (when idx (nth route-proxies idx))
+                                           handlers (get proxy-handlers route-id)]
+                                       (when-not (and route-proxy (seq handlers))
+                                         (throw (ex-info "In-place reload proxy handler mismatch"
+                                                         {:route-id route-id})))
+                                       [route-id route-proxy handlers]))
+                                   (sort-by str changed-proxy-ids))]
+          (apply-native-proxy-batch! generation changed-routes commit-jvm!))
+        (do
+          (commit-jvm!)
+          :ok)))))
 
 (defn begin-stop!
   "Stops `generation` accepting new work, once. Returns `generation`."

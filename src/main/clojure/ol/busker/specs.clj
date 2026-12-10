@@ -13,6 +13,14 @@
   (and (string? v)
        (not (str/blank? v))))
 
+(defn- printable-ascii-string?
+  [v]
+  (and (non-blank-string? v)
+       (every? (fn [^Character ch]
+                 (let [code (int ch)]
+                   (and (>= code 0x20) (<= code 0x7E))))
+               v)))
+
 (defn- qualified-symbol-ref?
   [v]
   (and (symbol? v)
@@ -500,7 +508,7 @@
   {:key ::proxy-status-identity
    :doc "Identity for Proxy-Status header (RFC 9209)."
    :default nil})
-(s/def ::proxy-status-identity non-blank-string?)
+(s/def ::proxy-status-identity printable-ascii-string?)
 
 (def max-request-entity-size
   {:key ::max-request-entity-size

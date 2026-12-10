@@ -121,32 +121,9 @@ static int internal_only_on_req(h2o_handler_t *self, h2o_req_t *req) {
     return -1;
   if (req->hostconf != NULL)
     h2o_req_bind_conf(req, req->hostconf, &req->hostconf->fallback_path);
-  static h2o_generator_t generator = {NULL, NULL};
-  static const char body_str[] = "not found";
-  h2o_iovec_t body = h2o_iovec_init(body_str, sizeof(body_str) - 1);
-  int allows_body = !h2o_memis(req->input.method.base, req->input.method.len,
-                               H2O_STRLIT("HEAD"));
-  req->res.status = 404;
-  req->res.reason = "Not Found";
-  req->res.content_length = body.len;
-  req->compress_hint = H2O_COMPRESS_HINT_DISABLE;
-  memset(&req->res.headers, 0, sizeof(req->res.headers));
-  h2o_add_header(&req->pool, &req->res.headers, H2O_TOKEN_CONTENT_TYPE, NULL,
-                 H2O_STRLIT("text/plain; charset=utf-8"));
-  if (req->proceed_req != NULL && req->version < 0x200)
-    req->http1_is_persistent = 0;
-  h2o_start_response(req, &generator);
-  if (req->proceed_req != NULL) {
-    if (req->version < 0x200) {
-      req->http1_is_persistent = 0;
-      req->proceed_req(req, "request body discarded");
-    } else if (req->version < 0x300) {
-      req->proceed_req(req, h2o_httpclient_error_is_eos);
-    }
-  }
-  h2o_send(req, allows_body ? &body : NULL, allows_body ? 1 : 0,
-           H2O_SEND_STATE_FINAL);
-  return 0;
+  return clj_h2o_send_plain_response(req, 404, "Not Found",
+                                     H2O_STRLIT("not found"), NULL, 0,
+                                     h2o_iovec_init(NULL, 0));
 }
 
 static int is_internal_only_handler(const h2o_handler_t *handler) {

@@ -91,11 +91,11 @@
 
 (defn- target-entries
   "Returns the targets of `targets` as maps, or nil when its shape is not a
-  URL string or a non-empty vector."
+  URL string or a vector."
   [targets]
   (cond
     (string? targets) [{:url targets}]
-    (and (vector? targets) (seq targets)) (mapv #(if (string? %) {:url %} %) targets)))
+    (vector? targets) (mapv #(if (string? %) {:url %} %) targets)))
 
 (defn- target-errors
   [where targets]
@@ -116,7 +116,7 @@
                         max-target-weight ".")
                    (assoc where :target target :url-status status)))
     [(proxy-error ::targets-invalid
-                  ":targets must be a URL string or a non-empty vector of URL strings or {:url :weight} maps."
+                  ":targets must be a URL string or a vector of URL strings or {:url :weight} maps."
                   (assoc where :targets targets))]))
 
 (defn- header-errors

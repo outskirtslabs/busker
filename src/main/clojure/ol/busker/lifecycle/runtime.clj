@@ -212,7 +212,8 @@
                                  :failed-worker? failed-worker?})]
         (case (:mode plan)
           :unchanged (done progress {:value :unchanged})
-          :in-place (go (assoc progress :plan plan) :compile-in-place [:compile-config])
+          :in-place (go (assoc progress :plan plan :next-generation-id next-generation-id)
+                        :compile-in-place [:compile-config])
           :full-generation (build progress next-generation-id))))))
 
 (defn begin-stop
@@ -340,8 +341,15 @@
           [:apply-in-place old (:compiled-config value) (:plan progress)]))
 
     :apply-in-place
-    (if error
+    (cond
+      error
       (done progress (reload-failure error))
+
+      (= :escalate-full-generation value)
+      (build (dissoc progress :plan :compiled-config :next-snapshot :next-comparison-snapshot)
+             (:next-generation-id progress))
+
+      :else
       (go progress :publish-in-place
           [:swap publish-in-place (:next-snapshot progress) (:next-comparison-snapshot progress)]))
 

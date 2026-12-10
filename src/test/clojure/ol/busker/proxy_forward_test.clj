@@ -807,7 +807,8 @@
   (with-servers [a (start-echo-upstream! :a)
                  b (start-echo-upstream! :b)
                  px (start-proxy!
-                     {:dispatch {:front (forward-route
+                     {:n-workers 1
+                      :dispatch {:front (forward-route
                                          (fn [req]
                                            {:path (str "/v2" (:uri req))
                                             :host "api.internal"
@@ -1027,7 +1028,8 @@
                                                     (swap! upstream-hits_ inc)
                                                     ((echo-handler :b) req)))
                    px (start-proxy!
-                       {:dispatch {:front-proxy (forward-route
+                       {:n-workers 1
+                        :dispatch {:front-proxy (forward-route
                                                  (fn [req]
                                                    {:path (str "/v2" (subs (:uri req) (count "/to-proxy")))
                                                     :host "pool.internal"
