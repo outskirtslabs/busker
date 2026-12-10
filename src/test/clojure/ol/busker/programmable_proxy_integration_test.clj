@@ -293,6 +293,7 @@
           :headers {:set {"x-route" "edge"}}
           :on-log log}
    :pool {:match {:host "pool.internal"}
+          :internal? true
           :proxy {:targets [(upstream-url a) (upstream-url b)]
                   :keepalive-timeout-ms 0
                   :preserve-host? true}
@@ -474,7 +475,12 @@
                     (is (= {:site 1 :api 1 :edge 1 :ext 1 :int 0 :pool 1 :client 1}
                            (into {} (map (juxt identity delta)) [:site :api :edge :ext :int :pool :client]))
                         "the internal forward counts under its target route")
-                    (is (= #{:site :api :edge :pool :ext :int :client} (set (keys after)))))))))
+                    (is (= #{:site :api :edge :pool :ext :int :client} (set (keys after)))))))
+
+              (testing "direct external requests to the :internal? true :pool route receive 404"
+                (doseq [protocol protocols]
+                  (is (= 404 (:status (fetch protocol ports "pool.internal" "/v2/items")))
+                      (str protocol))))))
           (finally
             (.delete ^File upload)))))))
 
@@ -495,6 +501,7 @@
                                        :request-headers gen}
                                :headers gen}
                          :pool {:match {:host "pool.internal"}
+                                :internal? true
                                 :proxy {:targets [(upstream-url a) (upstream-url b)]
                                         :preserve-host? true}
                                 :headers gen}

@@ -12,8 +12,9 @@ shows each way to send a request to an upstream:
   `ol.busker.proxy/forward` with the URL of `blue`. libh2o streams the request
   and the response.
 - `/internal/...` is a handler that checks a token and forwards the request
-  to the `:pool` route of host `pool.internal`, a `:proxy` route with both
-  backends.
+  to the `:pool` route of host `pool.internal`, an `:internal? true` `:proxy`
+  route with both backends. Direct external requests with
+  `Host: pool.internal` receive `404`.
 - `/edge/...` is a handler that calls the backends with
   `ol.busker.client/request`: it changes a response head, streams an upload,
   tries the next backend after a failure, and calls both backends at once.

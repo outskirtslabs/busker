@@ -75,14 +75,15 @@
 
   With `:path`, libh2o selects the route of the path and the authority among
   the routes of the entrypoint that accepted the request, and that route
-  answers. Its request has the edited headers, the new method, path and
-  authority, and the scheme of the client request. The `:headers` and
-  `:on-log` of that route apply, and its `:on-log` event has the route id of
-  that route and the client URI as `:original-uri`. `:ol.busker/entrypoint`
-  of its Ring request is the entrypoint that accepted the request. The
-  forward does not go to a route of another entrypoint, does not go to a
-  host that no route binds, and never makes a network connection to find
-  the route. A route of `\"*\"` that has a different path table on another
+  answers. Set `:internal? true` on a route to accept only these internal
+  forwards and answer direct external requests with `404`. Its request has the
+  edited headers, the new method, path and authority, and the scheme of the
+  client request. The `:headers` and `:on-log` of that route apply, and its
+  `:on-log` event has the route id of that route and the client URI as
+  `:original-uri`. `:ol.busker/entrypoint` of its Ring request is the
+  entrypoint that accepted the request. The forward does not go to a route of
+  another entrypoint, does not go to a host that no route binds, and never
+  makes a network connection to find the route. A route of `\"*\"` that has a different path table on another
   entrypoint can be out of reach, because libh2o takes the first host of the
   server that matches. When no route of the entrypoint matches, Busker logs
   an error and answers `500`. A request that libh2o processed again more

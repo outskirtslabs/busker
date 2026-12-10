@@ -758,12 +758,15 @@ clj_h2o_header_commands_init(char *storage, const clj_header_command_t *cmds,
 
 /* Registers `path` on `hostconf` with the filters of a route: the header
  * commands `headers` from clj_h2o_header_commands_init, or none when NULL,
- * and response compression when the flat configuration enables it. Returns
- * the path for the route's handler. */
+ * and response compression when the flat configuration enables it. When
+ * `internal_only` is nonzero, registers a handler first that answers direct
+ * external requests with 404 and lets reprocessed requests continue to the
+ * route handler. Returns the path for the route's handler. */
 h2o_pathconf_t *
 clj_h2o_register_route_path(h2o_hostconf_t *hostconf, const char *path,
                             h2o_headers_command_t *headers,
-                            const clj_h2o_flat_globalconf_t *flat);
+                            const clj_h2o_flat_globalconf_t *flat,
+                            int internal_only);
 
 /* The request counters of one route. Each worker of a generation adds to
  * them in its route logger. Counters only grow. */
@@ -817,6 +820,7 @@ typedef struct {
   clj_route_metrics_t *metrics;
   clj_route_log_cb on_log; /* NULL for a route without a log callback */
   uint32_t route_index;
+  int internal_only;
 } clj_route_logger_t;
 
 /* Adds to `pathconf` a logger that counts each request of the path in
@@ -834,6 +838,13 @@ clj_route_logger_t *clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
    compiled :dispatch paths register a route logger on pathconf->_loggers. */
 static inline int clj_h2o_is_dispatch_path(const h2o_pathconf_t *pathconf) {
   return pathconf != NULL && pathconf->_loggers.size != 0;
+}
+
+static inline int
+clj_h2o_is_internal_only_path(const h2o_pathconf_t *pathconf) {
+  return clj_h2o_is_dispatch_path(pathconf) &&
+         ((const clj_route_logger_t *)pathconf->_loggers.entries[0])
+             ->internal_only;
 }
 
 size_t clj_route_metrics_size(void);

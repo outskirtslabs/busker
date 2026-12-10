@@ -104,17 +104,86 @@ clj_h2o_header_commands_init(char *storage, const clj_header_command_t *cmds,
   return commands;
 }
 
+static int is_external_request(const h2o_req_t *req) {
+  return req->conn == NULL || req->conn->ctx == NULL ||
+         req->conn->ctx->globalconf == NULL ||
+         req->remaining_reprocesses ==
+             req->conn->ctx->globalconf->max_reprocesses;
+}
+
+/* Reject direct external requests on `:internal? true` routes immediately on
+ * headers, without buffering uploads or sending 100 Continue, while allowing
+ * requests that entered via h2o_reprocess_request, which decrements
+ * remaining_reprocesses below max_reprocesses. */
+static int internal_only_on_req(h2o_handler_t *self, h2o_req_t *req) {
+  (void)self;
+  if (!is_external_request(req))
+    return -1;
+  if (req->hostconf != NULL)
+    h2o_req_bind_conf(req, req->hostconf, &req->hostconf->fallback_path);
+  static h2o_generator_t generator = {NULL, NULL};
+  static const char body_str[] = "not found";
+  h2o_iovec_t body = h2o_iovec_init(body_str, sizeof(body_str) - 1);
+  int allows_body = !h2o_memis(req->input.method.base, req->input.method.len,
+                               H2O_STRLIT("HEAD"));
+  req->res.status = 404;
+  req->res.reason = "Not Found";
+  req->res.content_length = body.len;
+  req->compress_hint = H2O_COMPRESS_HINT_DISABLE;
+  memset(&req->res.headers, 0, sizeof(req->res.headers));
+  h2o_add_header(&req->pool, &req->res.headers, H2O_TOKEN_CONTENT_TYPE, NULL,
+                 H2O_STRLIT("text/plain; charset=utf-8"));
+  if (req->proceed_req != NULL && req->version < 0x200)
+    req->http1_is_persistent = 0;
+  h2o_start_response(req, &generator);
+  if (req->proceed_req != NULL) {
+    if (req->version < 0x200) {
+      req->http1_is_persistent = 0;
+      req->proceed_req(req, "request body discarded");
+    } else if (req->version < 0x300) {
+      req->proceed_req(req, h2o_httpclient_error_is_eos);
+    }
+  }
+  h2o_send(req, allows_body ? &body : NULL, allows_body ? 1 : 0,
+           H2O_SEND_STATE_FINAL);
+  return 0;
+}
+
+static int is_internal_only_handler(const h2o_handler_t *handler) {
+  return handler != NULL && handler->on_req == internal_only_on_req;
+}
+
+/* Skip the route's response filters (compression and :headers) for any
+ * external request that fails in libh2o before internal_only_on_req runs. */
+static void internal_only_filter_setup(h2o_filter_t *self, h2o_req_t *req,
+                                       h2o_ostream_t **slot) {
+  (void)self;
+  if (is_external_request(req)) {
+    req->_next_filter_index = req->num_filters;
+    return;
+  }
+  h2o_setup_next_ostream(req, slot);
+}
+
 /* h2o_create_filter puts each new filter first, so compression, registered
- * last, sets up its output stream before the header filter. The header
- * commands then see the content-encoding, vary and etag that compression
- * set. */
+ * after headers, sets up its output stream before the header filter. On an
+ * internal-only route, internal_only_filter_setup is registered last so it
+ * sits at index 0 and suppresses later filters for external requests. */
 h2o_pathconf_t *
 clj_h2o_register_route_path(h2o_hostconf_t *hostconf, const char *path,
                             h2o_headers_command_t *headers,
-                            const clj_h2o_flat_globalconf_t *flat) {
+                            const clj_h2o_flat_globalconf_t *flat,
+                            int internal_only) {
   if (hostconf == NULL || path == NULL || flat == NULL)
     return NULL;
   h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, path, 0);
+  if (internal_only) {
+    h2o_handler_t *handler =
+        h2o_create_handler(pathconf, sizeof(h2o_handler_t));
+    handler->on_req = internal_only_on_req;
+    handler->supports_request_streaming = 1;
+    handler->handles_expect = 1;
+  }
   if (headers != NULL)
     h2o_headers_register(pathconf, headers);
   if (flat->has_compress_args) {
@@ -125,6 +194,10 @@ clj_h2o_register_route_path(h2o_hostconf_t *hostconf, const char *path,
         .zstd = {.quality = flat->compress_args_zstd_quality},
     };
     h2o_compress_register(pathconf, &comp);
+  }
+  if (internal_only) {
+    h2o_filter_t *filter = h2o_create_filter(pathconf, sizeof(h2o_filter_t));
+    filter->on_setup_ostream = internal_only_filter_setup;
   }
   return pathconf;
 }
@@ -153,6 +226,8 @@ static uint64_t request_duration_ns(h2o_req_t *req) {
    is a relaxed atomic add. Only a route with a log callback calls the JVM. */
 static void log_route_access(h2o_logger_t *super, h2o_req_t *req) {
   clj_route_logger_t *logger = (clj_route_logger_t *)super;
+  if (logger->internal_only && is_external_request(req))
+    return;
   _Atomic uint64_t *counters = logger->metrics->counters;
   uint64_t duration_ns = request_duration_ns(req);
   atomic_fetch_add_explicit(&counters[CLJ_ROUTE_METRIC_REQUESTS], 1,
@@ -196,6 +271,9 @@ clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
   logger->metrics = metrics;
   logger->on_log = on_log;
   logger->route_index = route_index;
+  logger->internal_only =
+      pathconf->handlers.size > 0 &&
+      is_internal_only_handler(pathconf->handlers.entries[0]);
   return logger;
 }
 

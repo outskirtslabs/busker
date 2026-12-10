@@ -363,6 +363,12 @@
    :default nil})
 (s/def :ol.busker.specs.route/proxy map?)
 
+(def internal?
+  {:key ::internal?
+   :doc "When true, only internal proxy/forward requests can reach the route. External requests receive 404."
+   :default false})
+(s/def ::internal? boolean?)
+
 (def route
   {:key ::route
    :doc "A route of :dispatch, with exactly one of :handler and :proxy."
@@ -373,7 +379,8 @@
                    :ol.busker.specs.route/proxy
                    ::entrypoints
                    ::match
-                   ::headers]))
+                   ::headers
+                   ::internal?]))
 
 (def dispatch
   {:key ::dispatch
@@ -743,6 +750,7 @@
    handler
    headers
    route-proxy
+   internal?
    route
    dispatch
    proxy

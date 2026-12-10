@@ -116,7 +116,7 @@ static void test_registers_route_path(void) {
   CHECK(commands != NULL);
 
   h2o_pathconf_t *pathconf =
-      clj_h2o_register_route_path(hostconf, "/app", commands, &flat);
+      clj_h2o_register_route_path(hostconf, "/app", commands, &flat, 0);
   CHECK(pathconf != NULL);
   CHECK(pathconf->handlers.size == 0);
   CHECK(pathconf->_filters.size == 2);
@@ -135,13 +135,202 @@ static void test_registers_route_path(void) {
   CHECK(handler->route_index == 3);
 
   h2o_pathconf_t *plain =
-      clj_h2o_register_route_path(hostconf, "/plain", NULL, &flat);
+      clj_h2o_register_route_path(hostconf, "/plain", NULL, &flat, 0);
   CHECK(plain->_filters.size == 1);
   flat.has_compress_args = 0;
-  CHECK(clj_h2o_register_route_path(hostconf, "/none", NULL, &flat)
+  CHECK(clj_h2o_register_route_path(hostconf, "/none", NULL, &flat, 0)
             ->_filters.size == 0);
   h2o_config_dispose(&globalconf);
   free(commands);
+}
+
+typedef struct {
+  h2o_ostream_t super;
+  int calls;
+  int status;
+  h2o_send_state_t state;
+  char body[64];
+  size_t body_len;
+} capture_ostream_t;
+
+static void capture_do_send(h2o_ostream_t *super, h2o_req_t *req,
+                            h2o_sendvec_t *inbufs, size_t inbufcnt,
+                            h2o_send_state_t state) {
+  capture_ostream_t *out = (capture_ostream_t *)super;
+  out->calls++;
+  out->status = req->res.status;
+  out->state = state;
+  out->body_len = 0;
+  for (size_t i = 0; i < inbufcnt; ++i) {
+    CHECK(inbufs[i].callbacks->read_ == &h2o_sendvec_read_raw);
+    CHECK(out->body_len + inbufs[i].len < sizeof(out->body));
+    memcpy(out->body + out->body_len, inbufs[i].raw, inbufs[i].len);
+    out->body_len += inbufs[i].len;
+  }
+  out->body[out->body_len] = '\0';
+}
+
+static int proceed_calls;
+static const char *last_proceed_err;
+
+static void record_proceed_req(h2o_req_t *req, const char *errstr) {
+  (void)req;
+  proceed_calls++;
+  last_proceed_err = errstr;
+}
+
+static void test_internal_only_handler(void) {
+  h2o_globalconf_t conf;
+  h2o_config_init(&conf);
+  h2o_hostconf_t *host = h2o_config_register_host(
+      &conf, h2o_iovec_init(H2O_STRLIT("pool.internal")), 65535);
+  clj_h2o_flat_globalconf_t flat = {0};
+
+  clj_header_command_t header_spec = {
+      .cmd = H2O_HEADERS_CMD_SET,
+      .name = "x-internal",
+      .name_len = strlen("x-internal"),
+      .value = "secret",
+      .value_len = strlen("secret"),
+  };
+  char *hdr_storage =
+      malloc(clj_h2o_header_commands_size(&header_spec, 1));
+  CHECK(hdr_storage != NULL);
+  h2o_headers_command_t *hdr_cmds =
+      clj_h2o_header_commands_init(hdr_storage, &header_spec, 1);
+  CHECK(hdr_cmds != NULL);
+  clj_route_metrics_t route_metrics = {0};
+
+  h2o_pathconf_t *ring_path =
+      clj_h2o_register_route_path(host, "/handler", hdr_cmds, &flat, 1);
+  CHECK(ring_path != NULL);
+  CHECK(clj_h2o_register_route_logger(ring_path, &route_metrics, 0, NULL) !=
+        NULL);
+  CHECK(ring_path->handlers.size == 1);
+  CHECK(ring_path->handlers.entries[0]->on_req == internal_only_on_req);
+  CHECK(ring_path->handlers.entries[0]->supports_request_streaming == 1);
+  CHECK(ring_path->handlers.entries[0]->handles_expect == 1);
+  CHECK(ring_path->_filters.size == 2);
+  clj_h2o_handler_t *ring_handler =
+      clj_h2o_create_handler(ring_path, 0, ok_request, NULL);
+  CHECK(ring_handler != NULL);
+  CHECK(ring_path->handlers.size == 2);
+  CHECK(ring_path->handlers.entries[1] == &ring_handler->super);
+  CHECK(path_has_ring_handler(ring_path));
+  CHECK(path_handles_expect(ring_path));
+
+  clj_route_metrics_t proxy_metrics = {0};
+  h2o_pathconf_t *proxy_path =
+      clj_h2o_register_route_path(host, "/proxy", NULL, &flat, 1);
+  CHECK(proxy_path != NULL);
+  CHECK(clj_h2o_register_route_logger(proxy_path, &proxy_metrics, 1, NULL) !=
+        NULL);
+  const char *urls[] = {"http://127.0.0.1:9000"};
+  uint32_t weights[] = {1};
+  clj_proxy_route_t route = {
+      .timeouts = {.connect_timeout = 1000,
+                   .first_byte_timeout = 1000,
+                   .io_timeout = 1000,
+                   .keepalive_timeout = 1000,
+                   .max_buffer_size = 65536},
+      .target_urls = urls,
+      .target_weights = weights,
+      .target_count = 1,
+      .balancer = CLJ_PROXY_BALANCER_ROUND_ROBIN,
+  };
+  CHECK(clj_proxy_register(proxy_path, &route, NULL) == 0);
+  CHECK(proxy_path->handlers.size == 2);
+  CHECK(proxy_path->handlers.entries[0]->on_req == internal_only_on_req);
+  CHECK(!path_has_ring_handler(proxy_path));
+  CHECK(!path_handles_expect(proxy_path));
+
+  h2o_evloop_t *loop = h2o_evloop_create();
+  h2o_context_t context;
+  h2o_context_init(&context, loop, &conf);
+  h2o_conn_t conn = {.ctx = &context};
+
+  h2o_req_t external_req;
+  h2o_init_request(&external_req, &conn, NULL);
+  h2o_req_bind_conf(&external_req, host, ring_path);
+  CHECK(external_req.num_filters == 2);
+  CHECK(external_req.num_loggers == 1);
+  external_req.version = 0x101;
+  external_req.http1_is_persistent = 1;
+  external_req.proceed_req = record_proceed_req;
+  external_req.input.method = h2o_iovec_init(H2O_STRLIT("POST"));
+  capture_ostream_t out = {.super = {.do_send = capture_do_send}};
+  external_req._ostr_top = &out.super;
+  proceed_calls = 0;
+  last_proceed_err = NULL;
+  CHECK(external_req.remaining_reprocesses == conf.max_reprocesses);
+  CHECK(ring_path->handlers.entries[0]->on_req(
+            ring_path->handlers.entries[0], &external_req) == 0);
+  CHECK(external_req.pathconf == &host->fallback_path);
+  CHECK(external_req.num_filters == 0);
+  CHECK(external_req.num_loggers == 0);
+  CHECK(external_req.http1_is_persistent == 0);
+  CHECK(proceed_calls == 1);
+  CHECK(last_proceed_err != NULL);
+  CHECK(out.calls == 1);
+  CHECK(out.status == 404);
+  CHECK(out.state == H2O_SEND_STATE_FINAL);
+  CHECK(strcmp(out.body, "not found") == 0);
+  h2o_dispose_request(&external_req);
+  CHECK(atomic_load(&route_metrics.counters[CLJ_ROUTE_METRIC_REQUESTS]) == 0);
+
+  /* HTTP/2 external upload receives 404 immediately and ends via EOS. */
+  h2o_req_t external_h2;
+  h2o_init_request(&external_h2, &conn, NULL);
+  h2o_req_bind_conf(&external_h2, host, ring_path);
+  external_h2.version = 0x200;
+  external_h2.proceed_req = record_proceed_req;
+  external_h2.input.method = h2o_iovec_init(H2O_STRLIT("POST"));
+  out = (capture_ostream_t){.super = {.do_send = capture_do_send}};
+  external_h2._ostr_top = &out.super;
+  proceed_calls = 0;
+  last_proceed_err = NULL;
+  CHECK(ring_path->handlers.entries[0]->on_req(
+            ring_path->handlers.entries[0], &external_h2) == 0);
+  CHECK(proceed_calls == 1);
+  CHECK(last_proceed_err == h2o_httpclient_error_is_eos);
+  CHECK(out.status == 404);
+  h2o_dispose_request(&external_h2);
+
+  /* Early protocol error before on_req still skips filters and route logger. */
+  h2o_req_t early_err;
+  h2o_init_request(&early_err, &conn, NULL);
+  h2o_req_bind_conf(&early_err, host, ring_path);
+  early_err.input.method = h2o_iovec_init(H2O_STRLIT("POST"));
+  out = (capture_ostream_t){.super = {.do_send = capture_do_send}};
+  early_err._ostr_top = &out.super;
+  h2o_send_error_400(&early_err, "Bad Request", "broken chunked-encoding", 0);
+  CHECK(out.status == 400);
+  CHECK(h2o_find_header_by_str(&early_err.res.headers, H2O_STRLIT("x-internal"),
+                               -1) == -1);
+  h2o_dispose_request(&early_err);
+  CHECK(atomic_load(&route_metrics.counters[CLJ_ROUTE_METRIC_REQUESTS]) == 0);
+
+  /* Reprocessed internal request passes the guard, runs filters, and logs. */
+  h2o_req_t reprocessed_req;
+  h2o_init_request(&reprocessed_req, &conn, NULL);
+  h2o_req_bind_conf(&reprocessed_req, host, ring_path);
+  reprocessed_req.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+  out = (capture_ostream_t){.super = {.do_send = capture_do_send}};
+  reprocessed_req._ostr_top = &out.super;
+  reprocessed_req.remaining_reprocesses = conf.max_reprocesses - 1;
+  CHECK(ring_path->handlers.entries[0]->on_req(
+            ring_path->handlers.entries[0], &reprocessed_req) == -1);
+  CHECK(out.calls == 0);
+  h2o_send_error_400(&reprocessed_req, "Bad Request", "internal", 0);
+  CHECK(h2o_find_header_by_str(&reprocessed_req.res.headers,
+                               H2O_STRLIT("x-internal"), -1) != -1);
+  h2o_dispose_request(&reprocessed_req);
+  CHECK(atomic_load(&route_metrics.counters[CLJ_ROUTE_METRIC_REQUESTS]) == 1);
+
+  h2o_context_dispose(&context);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+  free(hdr_storage);
 }
 
 static h2o_req_t *fake_request(h2o_conn_t *conn, int status,
@@ -342,6 +531,7 @@ int main(void) {
   test_rejects_commands();
   test_rewrites_headers();
   test_registers_route_path();
+  test_internal_only_handler();
   test_dispatch_path_marker();
 
   h2o_evloop_t *loop = h2o_evloop_create();

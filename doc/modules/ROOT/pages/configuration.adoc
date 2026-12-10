@@ -213,6 +213,10 @@ entrypoints only:
 - `:headers` - Optional static response headers (see <<Route response headers>>).
 - `:on-log` - Optional access log function, var, or qualified symbol (see
   <<Route access logs>>).
+- `:internal?` - Optional boolean (default: `false`). When `true`, only
+  internal xref:ring-reference.adoc#forwarding_to_another_route[`ol.busker.proxy/forward`]
+  requests can reach the route. Direct external requests receive `404` without
+  applying `:headers`, `:on-log`, `route-metrics`, `:handler`, or `:proxy`.
 
 Busker selects a route with libh2o's host and path matching before it calls
 any Clojure code:

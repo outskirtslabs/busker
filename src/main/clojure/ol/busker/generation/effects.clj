@@ -275,7 +275,7 @@
   pointers of the Ring paths, the route counters and the hosts array of each
   entrypoint."
   [arena config-ptr flat-config-ptr request-callbacks close-callback-dispatch ssl-ctxs config]
-  (let [{:keys [route-ids route-headers challenge-index hostconfs entrypoints]} (config/route-table config)
+  (let [{:keys [route-ids route-headers route-internal? challenge-index hostconfs entrypoints]} (config/route-table config)
         route-proxies (config/route-proxies config)
         on-logs (into {}
                       (keep-indexed (fn [i on-log] (when on-log [(nth route-ids i) on-log])))
@@ -288,12 +288,13 @@
     {:handlers (into []
                      (keep (fn [[hostconf-ptr path route-index]]
                              (if (= challenge-index route-index)
-                               (-> (route-path/register-path hostconf-ptr path mem/null flat-config-ptr)
+                               (-> (route-path/register-path hostconf-ptr path mem/null flat-config-ptr false)
                                    (h2o/create-handler route-index request-callbacks))
                                (let [pathconf (route-path/register-route-path
                                                hostconf-ptr path
                                                (header-commands route-index)
                                                flat-config-ptr
+                                               (nth route-internal? route-index)
                                                route-metrics route-index
                                                (if (contains? on-logs (nth route-ids route-index))
                                                  log-callback

@@ -184,6 +184,7 @@
                       :headers {:set {"x-route" "api"}}
                       :on-log log-access}
                 :pool {:match {:host "pool.internal"}
+                       :internal? true
                        :proxy {:targets both}
                        :headers {:set {"x-route" "pool"}}
                        :on-log log-access}

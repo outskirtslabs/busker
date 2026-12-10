@@ -275,8 +275,9 @@
 (defn- response-head
   "Sends one request and returns its status and headers, with names in lower
   case."
-  [[scheme proto] ports path]
-  (let [result (util/curl scheme proto (ports scheme) path :args ["-o" "/dev/null" "-D" "-"])
+  [[scheme proto] ports path & {:keys [args]}]
+  (let [result (util/curl scheme proto (ports scheme) path
+                          :args (into ["-o" "/dev/null" "-D" "-"] args))
         [status-line & lines] (str/split-lines (:out result))]
     (is (= 0 (:exit result)) (:err result))
     {:status (parse-long (second (str/split status-line #" ")))
@@ -1014,3 +1015,200 @@
             (reset! logged [])
             (is (= 500 (:status (fetch protocol (:ports px) path))))
             (is (await-logged logged [:error ::request/handler-failed]))))))))
+
+(deftest internal-only-routes-test
+  (let [events_ (atom [])
+        upstream-hits_ (atom 0)
+        handler-hits_ (atom 0)]
+    (with-servers [a (start-upstream! :a :handler (fn [req]
+                                                    (swap! upstream-hits_ inc)
+                                                    ((echo-handler :a) req)))
+                   b (start-upstream! :b :handler (fn [req]
+                                                    (swap! upstream-hits_ inc)
+                                                    ((echo-handler :b) req)))
+                   px (start-proxy!
+                       {:dispatch {:front-proxy (forward-route
+                                                 (fn [req]
+                                                   {:path (str "/v2" (subs (:uri req) (count "/to-proxy")))
+                                                    :host "pool.internal"
+                                                    :method :put
+                                                    :headers {:set {"x-user" "42"}
+                                                              :unset ["user-agent"]}})
+                                                 :match {:path "/to-proxy"}
+                                                 :headers {:set {"x-route" "front-proxy"}})
+                                   :front-handler (forward-route
+                                                   (fn [req]
+                                                     {:path (str "/priv" (subs (:uri req) (count "/to-handler")))
+                                                      :host "app.internal"
+                                                      :method :put
+                                                      :headers {:set {"x-user" "99"}}})
+                                                   :match {:path "/to-handler"}
+                                                   :headers {:set {"x-route" "front-handler"}})
+                                   :pool {:match {:host "pool.internal"}
+                                          :internal? true
+                                          :proxy {:targets [(upstream-url a) (upstream-url b)]
+                                                  :keepalive-timeout-ms 0
+                                                  :preserve-host? true}
+                                          :headers {:set {"x-route" "pool"}}
+                                          :on-log #(swap! events_ conj %)}
+                                   :priv {:match {:host "app.internal" :path "/priv"}
+                                          :internal? true
+                                          :handler (fn [req]
+                                                     (swap! handler-hits_ inc)
+                                                     {:status 200
+                                                      :headers {"content-type" "application/edn"}
+                                                      :body (pr-str {:id :priv
+                                                                     :method (:request-method req)
+                                                                     :uri (:uri req)
+                                                                     :host (:server-name req)
+                                                                     :headers (:headers req)
+                                                                     :body (when (:body req) (slurp (:body req)))})})
+                                          :headers {:set {"x-route" "priv"}}
+                                          :on-log #(swap! events_ conj %)}}})]
+      (let [upstream-before @upstream-hits_
+            handler-before @handler-hits_]
+        (testing "direct external requests to :internal? true :proxy and :handler routes receive 404 without route headers, logs or metrics"
+          (let [before (busker/route-metrics (:server px))]
+            (doseq [protocol protocols]
+              (testing (str protocol)
+                (let [pool-resp (response-head protocol (:ports px) "/items"
+                                               :args ["-H" "Host: pool.internal"])
+                      priv-resp (response-head protocol (:ports px) "/priv/items"
+                                               :args ["-H" "Host: app.internal"])]
+                  (is (= 404 (:status pool-resp)))
+                  (is (nil? (get-in pool-resp [:headers "x-route"])))
+                  (is (= 404 (:status priv-resp)))
+                  (is (nil? (get-in priv-resp [:headers "x-route"]))))))
+            (is (= upstream-before @upstream-hits_) "direct requests never reach upstream targets")
+            (is (= handler-before @handler-hits_) "direct requests never invoke the internal Ring handler")
+            (is (= (get-in before [:pool :requests])
+                   (get-in (busker/route-metrics (:server px)) [:pool :requests])))
+            (is (= (get-in before [:priv :requests])
+                   (get-in (busker/route-metrics (:server px)) [:priv :requests])))
+            (is (empty? @events_))))
+        (testing "external POST uploads to :internal? true routes return 404 cleanly without hanging"
+          (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]
+                  [host path] [["pool.internal" "/upload"]
+                               ["app.internal" "/priv/upload"]]]
+            (testing (str protocol " " host path)
+              (let [tmp (temp-file)]
+                (try
+                  (spit tmp (apply str (repeat (* 256 1024) "u")))
+                  (is (= 404 (:status (fetch protocol (:ports px) path
+                                             :args ["-H" (str "Host: " host)
+                                                    "--data-binary" (str "@" (.getAbsolutePath tmp))
+                                                    "-H" "Expect:"]))))
+                  (finally (io/delete-file tmp true))))))
+          (is (= upstream-before @upstream-hits_))
+          (is (= handler-before @handler-hits_))))
+      (testing "internal proxy/forward reaches the :internal? true :proxy route with balancer, headers, logs and metrics"
+        (reset! events_ [])
+        (let [before (busker/route-metrics (:server px))]
+          (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
+            (let [seen (vec (repeatedly 4 #(fetch-edn protocol (:ports px) "/to-proxy/items")))]
+              (is (= #{:a :b} (set (map :id seen))) (str protocol))
+              (doseq [{:keys [method uri host headers]} seen]
+                (is (= [:put "/v2/items" "pool.internal" "42"]
+                       [method uri host (get headers "x-user")]))
+                (is (not (contains? headers "user-agent")))))
+            (is (= "pool" (get-in (response-head protocol (:ports px) "/to-proxy/check")
+                                  [:headers "x-route"]))))
+          (let [after (await-metrics (:server px)
+                                     #(<= 15 (- (get-in % [:pool :requests])
+                                                (get-in before [:pool :requests]))))
+                events (await-events events_ 15)]
+            (is (= 15 (- (get-in after [:pool :requests]) (get-in before [:pool :requests]))))
+            (is (= 15 (count events)))
+            (is (every? #(= :pool (:route-id %)) events))
+            (is (some #(= ["/to-proxy/items" "/v2/items"] [(:original-uri %) (:uri %)]) events)))))
+      (testing "internal proxy/forward reaches the :internal? true :handler route with body, headers, logs and metrics"
+        (reset! events_ [])
+        (let [before (busker/route-metrics (:server px))]
+          (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
+            (let [resp (fetch-edn protocol (:ports px) "/to-handler/data"
+                                  :args ["--data-binary" "payload"])]
+              (is (= {:id :priv :method :put :uri "/priv/data" :host "app.internal" :body "payload"}
+                     (dissoc resp :headers))
+                  (str protocol))
+              (is (= "99" (get-in resp [:headers "x-user"]))))
+            (is (= "priv" (get-in (response-head protocol (:ports px) "/to-handler/check")
+                                  [:headers "x-route"]))))
+          (let [after (await-metrics (:server px)
+                                     #(<= 6 (- (get-in % [:priv :requests])
+                                               (get-in before [:priv :requests]))))
+                events (await-events events_ 6)]
+            (is (= 6 (- (get-in after [:priv :requests]) (get-in before [:priv :requests]))))
+            (is (= 6 (count events)))
+            (is (every? #(= :priv (:route-id %)) events))))))))
+
+(deftest internal-route-reprocess-budget-test
+  (with-logged [logged]
+    (testing "an :internal? true :handler route needs one reprocess slot and supports Expect: 100-continue"
+      (with-servers [px (start-proxy!
+                         {:max-reprocesses 1
+                          :dispatch {:front (forward-route (fn [_] {:path "/leaf" :host "app.internal"}))
+                                     :leaf (echo-route :leaf
+                                                       :match {:host "app.internal" :path "/leaf"}
+                                                       :internal? true)}})]
+        (doseq [[scheme proto :as protocol] [[:http :h1] [:https :h2] [:https :h3]]]
+          (let [result (util/curl scheme proto ((:ports px) scheme) "/"
+                                  :args ["--data-binary" "hello"
+                                         "-H" "Expect: 100-continue"
+                                         "--expect100-timeout" "5"
+                                         "-i"])]
+            (is (= 0 (:exit result)) (:err result))
+            (is (str/includes? (:out result) "100") (str protocol " expected 100 Continue"))
+            (let [body-str (last (str/split (:out result) #"\r?\n\r?\n"))]
+              (is (= {:id :leaf :uri "/leaf" :host "app.internal" :body "hello"}
+                     (select-keys (edn/read-string body-str)
+                                  [:id :uri :host :body]))
+                  (str protocol)))))))
+    (testing "a two-hop chain across :internal? true :handler routes needs two reprocess slots"
+      (with-servers [px-ok (start-proxy!
+                            {:max-reprocesses 2
+                             :dispatch {:front (forward-route (fn [_] {:path "/mid" :host "app.internal"}))
+                                        :mid (forward-route (fn [_] {:path "/leaf" :host "app.internal"})
+                                                            :match {:host "app.internal" :path "/mid"}
+                                                            :internal? true)
+                                        :leaf (echo-route :leaf
+                                                          :match {:host "app.internal" :path "/leaf"}
+                                                          :internal? true)}})
+                     px-low (start-proxy!
+                             {:max-reprocesses 1
+                              :dispatch {:front (forward-route (fn [_] {:path "/mid" :host "app.internal"}))
+                                         :mid (forward-route (fn [_] {:path "/leaf" :host "app.internal"})
+                                                             :match {:host "app.internal" :path "/mid"}
+                                                             :internal? true)
+                                         :leaf (echo-route :leaf
+                                                           :match {:host "app.internal" :path "/leaf"}
+                                                           :internal? true)}})]
+        (is (= {:id :leaf :uri "/leaf"}
+               (select-keys (fetch-edn [:http :h1] (:ports px-ok) "/") [:id :uri])))
+        (reset! logged [])
+        (is (= 502 (:status (fetch [:http :h1] (:ports px-low) "/"))))
+        (is (await-logged logged [:error ::request/forward-loop]))))
+    (testing "an :internal? true :proxy route needs two reprocess slots"
+      (with-servers [up (start-echo-upstream! :up)
+                     px-ok (start-proxy!
+                            {:max-reprocesses 2
+                             :dispatch {:front (forward-route (fn [_] {:path "/up" :host "pool.internal"}))
+                                        :up {:match {:host "pool.internal" :path "/up"}
+                                             :internal? true
+                                             :proxy {:targets (upstream-url up)}}}})
+                     px-low (start-proxy!
+                             {:max-reprocesses 1
+                              :dispatch {:front (forward-route (fn [_] {:path "/up" :host "pool.internal"}))
+                                         :up {:match {:host "pool.internal" :path "/up"}
+                                              :internal? true
+                                              :proxy {:targets (upstream-url up)}}}})]
+        (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
+          (is (= :up (:id (fetch-edn protocol (:ports px-ok) "/start"))) (str protocol)))
+        (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]
+                mode [:get :upload :expect]]
+          (reset! logged [])
+          (is (= 502 (:status (case mode
+                                :get (fetch protocol (:ports px-low) "/start")
+                                :upload (fetch-with-upload protocol (:ports px-low) "/start")
+                                :expect (fetch-with-upload protocol (:ports px-low) "/start" :expect? true))))
+              (str protocol " " (name mode)))
+          (is (await-logged logged [:error ::request/forward-loop])))))))

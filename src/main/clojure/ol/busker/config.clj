@@ -350,6 +350,12 @@
       entrypoint
       (assoc entrypoint :http3? (map? (:tls entrypoint))))))
 
+(defn- apply-route-defaults
+  [route]
+  (if (and (map? route) (not (contains? route :internal?)))
+    (assoc route :internal? false)
+    route))
+
 (defn- base-config-with-defaults
   [user-config]
   (let [config (merge specs/default-config (dissoc user-config :tls))
@@ -362,7 +368,15 @@
                                  (map (fn [[entrypoint-id entrypoint]]
                                         [entrypoint-id
                                          (apply-entrypoint-defaults entrypoint)]))
-                                 entrypoints))))]
+                                 entrypoints))))
+        config (update config :dispatch
+                       (fn [dispatch]
+                         (if (map? dispatch)
+                           (into (empty dispatch)
+                                 (map (fn [[route-id route]]
+                                        [route-id (apply-route-defaults route)]))
+                                 dispatch)
+                           dispatch)))]
     config))
 
 (defn apply-config-defaults

@@ -48,7 +48,7 @@
 
 (defcfn register-route-path*
   "clj_h2o_register_route_path"
-  [:pointer :pointer :pointer :pointer] :pointer)
+  [:pointer :pointer :pointer :pointer :int] :pointer)
 
 (defcfn register-route-logger*
   "clj_h2o_register_route_logger"
@@ -162,12 +162,14 @@
 
 (defn register-path
   "Registers `path` on the hostconf at `hostconf-ptr` with the header
-  commands `headers` from [[create-header-commands]] and response compression
-  when `flat-config-ptr` enables it. Returns the path."
-  [hostconf-ptr path headers flat-config-ptr]
+  commands `headers` from [[create-header-commands]], response compression
+  when `flat-config-ptr` enables it, and an internal-only filter handler when
+  `internal?` is true. Returns the path."
+  [hostconf-ptr path headers flat-config-ptr internal?]
   (let [pathconf (with-open [scratch (ffi/confined-arena)]
                    (register-route-path* hostconf-ptr (ffi/string->ptr scratch path)
-                                         headers flat-config-ptr))]
+                                         headers flat-config-ptr
+                                         (if internal? 1 0)))]
     (when (ffi/null? pathconf)
       (throw (ex-info "Could not register a native path" {:path path})))
     pathconf))
@@ -177,8 +179,8 @@
   each request in the counters of `route-index` in `route-metrics`. When
   `log-callback` is not NULL, the logger also passes each request's event to
   it, from [[create-log-callback]]. Returns the path for the route's handler."
-  [hostconf-ptr path headers flat-config-ptr route-metrics route-index log-callback]
-  (let [pathconf (register-path hostconf-ptr path headers flat-config-ptr)
+  [hostconf-ptr path headers flat-config-ptr internal? route-metrics route-index log-callback]
+  (let [pathconf (register-path hostconf-ptr path headers flat-config-ptr internal?)
         size (long (route-metrics-size))]
     (when (ffi/null? (register-route-logger*
                       pathconf

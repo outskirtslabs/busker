@@ -288,7 +288,8 @@
                            ":uri \"/private/items\", :query nil, :x-user \"demo\""))
         (let [out (get-body "/internal/items" "-H" "authorization: Bearer demo")]
           (is (= "pool" (header-value out "x-route")))
-          (is (str/includes? out ":uri \"/v2/items\""))))
+          (is (str/includes? out ":uri \"/v2/items\"")))
+        (is (str/includes? (get-body "/v2/items" "-H" "Host: pool.internal") "404 Not Found")))
       (testing "client calls"
         (let [out (get-body "/edge/rewrite")]
           (is (= "busker" (header-value out "x-served-by")))

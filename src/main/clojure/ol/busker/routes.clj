@@ -40,7 +40,7 @@
   "/.well-known/acme-challenge")
 
 (def ^:private route-keys
-  #{:entrypoints :match :handler :proxy :headers :on-log})
+  #{:entrypoints :match :handler :proxy :headers :on-log :internal?})
 
 (def ^:private match-keys
   #{:host :path})
@@ -177,6 +177,13 @@
 
         (contains? route :headers)
         (into (route-headers/errors route-id (:headers route) compress?))
+
+        (and (contains? route :internal?)
+             (not (boolean? (:internal? route))))
+        (conj (route-error ::route-internal-invalid
+                           "Route :internal? must be a boolean."
+                           {:route route-id
+                            :internal? (:internal? route)}))
 
         (set? (:entrypoints route))
         (into (keep (fn [entrypoint-id]
@@ -474,6 +481,8 @@
   - `:route-ids` - the route ids in route index order.
   - `:route-headers` - the static header commands of each route, in route
     index order, see [[ol.busker.route-headers/commands]].
+  - `:route-internal?` - true for each route with `:internal? true`, in route
+    index order.
   - `:challenge-index` - the route index of the HTTP-01 challenge handler,
     after the routes, or nil when no hostconf has a challenge path. This
     index has no route id, headers or counters.
@@ -497,6 +506,7 @@
         by-entrypoint (group-by :entrypoint placements)]
     {:route-ids route-ids
      :route-headers (mapv #(route-headers/commands (get-in dispatch [% :headers])) route-ids)
+     :route-internal? (mapv #(boolean (get-in dispatch [% :internal?])) route-ids)
      :challenge-index challenge-index
      :hostconfs (mapv (fn [[{:keys [name port kind]} table]]
                         {:host name

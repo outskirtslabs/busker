@@ -430,7 +430,14 @@
                 (snapshot {:app {:handler ok-handler :on-log ok-handler}}))))
     (testing "a changed route match gives a new snapshot"
       (is (not= (snapshot {:app {:handler ok-handler}})
-                (snapshot {:app {:match {:path "/app"} :handler ok-handler}}))))))
+                (snapshot {:app {:match {:path "/app"} :handler ok-handler}}))))
+    (testing "omitted :internal? matches :internal? false, and toggling to true gives a new snapshot"
+      (is (= (snapshot {:app {:handler ok-handler}})
+             (snapshot {:app {:handler ok-handler :internal? false}})))
+      (is (not= (snapshot {:app {:handler ok-handler :internal? false}})
+                (snapshot {:app {:handler ok-handler :internal? true}})))
+      (is (not= (snapshot {:app {:handler ok-handler}})
+                (snapshot {:app {:handler ok-handler :internal? true}}))))))
 
 (deftest dispatch-shape-errors-test
   (testing "rejects a vector :dispatch"
@@ -460,7 +467,20 @@
     (is (contains? (error-ids {:app {:entrypoints #{:missing} :handler ok-handler}})
                    ::routes/route-entrypoint-missing))
     (is (contains? (error-ids {:app {:entrypoints #{} :handler ok-handler}})
-                   ::routes/route-entrypoints-invalid))))
+                   ::routes/route-entrypoints-invalid)))
+
+  (testing "accepts boolean :internal? and rejects non-boolean values"
+    (is (= [false true]
+           (:route-internal? (table {:a {:match {:path "/a"} :handler ok-handler :internal? false}
+                                     :b {:match {:path "/b"} :handler ok-handler :internal? true}}))))
+    (is (= [false]
+           (:route-internal? (table {:a {:handler ok-handler}}))))
+    (are [v] (contains? (error-ids {:app {:handler ok-handler :internal? v}})
+                        ::routes/route-internal-invalid)
+      "yes"
+      1
+      nil
+      :true)))
 
 (deftest host-and-path-errors-test
   (testing "rejects invalid hosts, including a catch-all with a port"

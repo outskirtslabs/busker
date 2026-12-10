@@ -1430,6 +1430,27 @@ int clj_h2o_cancel_request(clj_req_ctx_t *ctx) {
   return 1;
 }
 
+static bool path_has_ring_handler(const h2o_pathconf_t *pathconf) {
+  if (pathconf == NULL)
+    return false;
+  for (size_t i = 0; i < pathconf->handlers.size; ++i) {
+    if (pathconf->handlers.entries[i]->on_req == request_handler)
+      return true;
+  }
+  return false;
+}
+
+static bool path_handles_expect(const h2o_pathconf_t *pathconf) {
+  if (pathconf == NULL)
+    return false;
+  size_t start = clj_h2o_is_internal_only_path(pathconf) ? 1 : 0;
+  for (size_t i = start; i < pathconf->handlers.size; ++i) {
+    if (pathconf->handlers.entries[i]->handles_expect)
+      return true;
+  }
+  return false;
+}
+
 /* The JVM closed the response emitter before it sent the forward, so only the
    shim can answer a request that cannot be forwarded. Busker never installed
    write_req.cb on an unread upload, and cleanup_request does not change
@@ -1474,9 +1495,7 @@ int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
   }
   /* A static :proxy destination runs h2o_reprocess_request again inside
      lib/handler/proxy.c, so it needs two reprocess slots rather than one. */
-  bool dest_is_ring_handler =
-      route_path != NULL && route_path->handlers.size != 0 &&
-      route_path->handlers.entries[0]->on_req == request_handler;
+  bool dest_is_ring_handler = path_has_ring_handler(route_path);
   size_t required_reprocesses =
       (route_path != NULL && !dest_is_ring_handler) ? 2 : 1;
   if (req->remaining_reprocesses < required_reprocesses) {
@@ -1485,13 +1504,12 @@ int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
     return CLJ_FORWARD_LOOP;
   }
   /* The protocol saw a Busker handler first, which handles Expect, so it kept
-     the expect header and sent no 100 Continue. A route whose first handler
-     does not handle Expect, such as a :proxy route, gets the request as the
-     protocol gives it a request to that route: after 100 Continue and
-     without the header. */
+     the expect header and sent no 100 Continue. A route whose handlers do not
+     handle Expect, such as a :proxy route, gets the request as the protocol
+     gives it a request to that route: after 100 Continue and without the
+     header. */
   if (route_path != NULL && expects_continue(req) &&
-      !(route_path->handlers.size != 0 &&
-        route_path->handlers.entries[0]->handles_expect)) {
+      !path_handles_expect(route_path)) {
     if (!ctx->continue_sent) {
       ctx->continue_sent = 1;
       send_informational_response(ctx, 100, NULL, 0);

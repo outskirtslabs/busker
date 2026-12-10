@@ -279,12 +279,14 @@ A request that came in on another port, such as `localhost:8080`, needs a `:host
                                                           :unset ["authorization"]}})
                                 {:status 401 :body "Unauthorized"}))}
             :api {:match {:host "api.internal"}
+                  :internal? true
                   :proxy {:targets ["http://127.0.0.1:9000" "http://127.0.0.1:9001"]
                           :preserve-host? true}}}}
 ----
 
 The route gets the request with the header edits, the new method, path and authority, and the scheme of the client request.
-Note that forwarding to `api.internal` does not make that route private, because any client on the same entrypoint can still send requests directly to that host and path.
+Set `:internal? true` on a target route so direct external requests receive `404`, while internal `proxy/forward` requests reach it.
+Without `:internal? true`, any client on the same entrypoint can send requests directly to that host and path.
 A `:proxy` route forwards it with its targets, balancer and options and streams the upload in libh2o, and a `:handler` route can read `:body`.
 The `:headers` and `:on-log` of that route apply, and only that route counts the request in `route-metrics`.
 Its `:on-log` event has the client URI as `:original-uri` and the final route URI as `:uri` (for a `:proxy` destination, that is the final upstream path rather than necessarily the supplied `:path`), and its Ring request has the accepting entrypoint as `:ol.busker/entrypoint`.
