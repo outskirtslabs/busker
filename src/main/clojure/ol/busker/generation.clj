@@ -206,12 +206,10 @@
 (defn- release-node
   "Releases the node of `kind` with `x`, see [[effects/table]]. Returns
   `:not-yet` while the node is in use, else `:ok`."
-  [x kind timeout-ns]
-  (if (= :thread kind)
-    :ok
-    (if (identical? :not-yet ((:release (effects/table kind)) x timeout-ns))
-      :not-yet
-      :ok)))
+  [effects x kind timeout-ns]
+  (if (identical? :not-yet ((:release (effects kind)) x timeout-ns))
+    :not-yet
+    :ok))
 
 (defn- published-statuses
   [^AtomicReferenceArray statuses]
@@ -236,7 +234,8 @@
         (if-let [kind (gen/worker-release published worker-idx)]
           (let [_ (publish-status! state (assoc-in status [:nodes kind] :unfinished))
                 outcome (try
-                          (release-node handles kind 0)
+                          (release-node (or (:node-effects state) effects/table)
+                                        handles kind 0)
                           (catch Throwable t {:error t}))
                 status (assoc-in status [:nodes kind] (gen/release-state outcome))]
             (publish-status! state status)
@@ -380,7 +379,8 @@
                       :accepting-workers accepting-workers
                       :limit-waiting limit-waiting
                       :statuses worker-statuses
-                      :stopped-accepting_ stopped-accepting_})
+                      :stopped-accepting_ stopped-accepting_
+                      :node-effects (::node-effects g)})
         worker (start-worker-thread!
                 worker-statuses i
                 #(evloop/start-worker!
@@ -546,7 +546,10 @@
   "Performs each action of [[gen/step]]: `(fn [g arg timeout-ns])` returns
   `[g outcome]`, with the new handles after an acquire."
   {:acquire (fn [g id _]
-              [((:acquire (node-effects (gen/kind-of id))) g (gen/worker-of id)) :ok])
+              [((:acquire (node-effects (gen/kind-of id)))
+                (assoc g ::node-effects node-effects)
+                (gen/worker-of id))
+               :ok])
    :signal-stop (fn [g _ _] (effects/signal-stop! g) [g :ok])
    :await-handlers (fn [{::keys [^ExecutorService executor] :as g} _ ^long timeout-ns]
                      [g (if (.awaitTermination executor timeout-ns TimeUnit/NANOSECONDS)
@@ -561,7 +564,8 @@
                              (p/wake worker))
                            [g :ok]))
    :release (fn [g id timeout-ns]
-              [g (release-node (if-let [i (gen/worker-of id)] (effects/worker-handles g i) g)
+              [g (release-node node-effects
+                               (if-let [i (gen/worker-of id)] (effects/worker-handles g i) g)
                                (gen/kind-of id) timeout-ns)])
    :close-kept-udp (fn [g id _] (effects/close-kept-udp! g (gen/worker-of id)) [g :ok])})
 
