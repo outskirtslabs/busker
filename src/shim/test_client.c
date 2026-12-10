@@ -1307,6 +1307,166 @@ static int32_t shortcut(worker_t *w, clj_client_req_t *c, int32_t status,
                              H2O_COMPRESS_HINT_AUTO, suppress_body);
 }
 
+typedef struct {
+  size_t sent;
+  size_t length;
+  size_t credits;
+  int paused;
+  int discarded;
+  char chunk[65536];
+} parent_upload_t;
+
+static parent_upload_t parent_upload;
+
+static void provide_parent_chunk(h2o_req_t *req) {
+  parent_upload_t *upload = &parent_upload;
+  size_t len = upload->length - upload->sent;
+  if (len > sizeof(upload->chunk))
+    len = sizeof(upload->chunk);
+  for (size_t i = 0; i < len; ++i)
+    upload->chunk[i] = body_byte(upload->sent + i);
+  upload->sent += len;
+  req->entity = h2o_iovec_init(upload->chunk, len);
+  int end = upload->sent == upload->length;
+  if (end)
+    req->proceed_req = NULL;
+  CHECK(req->write_req.cb(req->write_req.ctx, end) == 0);
+}
+
+static void parent_proceed(h2o_req_t *req, const char *error) {
+  if (error != NULL) {
+    CHECK(error == h2o_httpclient_error_is_eos);
+    req->proceed_req = NULL;
+    parent_upload.discarded = 1;
+    return;
+  }
+  ++parent_upload.credits;
+  if (!parent_upload.paused)
+    provide_parent_chunk(req);
+}
+
+static clj_client_req_t *start_parent_upload(worker_t *w, uint64_t id,
+                                              const upstream_t *up,
+                                              uint64_t length,
+                                              uint64_t timeout_ms) {
+  call_opts_t opts = stream_opts(length, timeout_ms);
+  opts.body_kind = CLJ_CLIENT_REQ_BODY_PARENT;
+  return start_call(w, id, url_of(up, "/parent-upload"), opts);
+}
+
+static void check_parent_uploads(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_CLOSE,
+                 "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", 0);
+  for (int mode = 0; mode < 4; ++mode) {
+    uint64_t id = fresh_id();
+    open_parent(w, "POST");
+    w->req.version = 0x200;
+    w->req.content_length = SIZE_MAX;
+    w->req.entity = h2o_iovec_init("abc", 3);
+    parent_upload = (parent_upload_t){
+        .sent = 3, .length = sizeof(parent_upload.chunk) * 16 + 7, .paused = 1};
+    if (mode != 0)
+      w->req.proceed_req = parent_proceed;
+    if (mode == 3)
+      w->req.content_length = parent_upload.length;
+    clj_client_req_t *c = start_parent_upload(w, id, &up, UINT64_MAX, 5000);
+    if (mode == 1)
+      w->req.proceed_req = NULL; /* HTTP/2 received EOF before on_connect */
+    if (mode >= 2) {
+      run_for(w, 50);
+      CHECK(parent_upload.credits == 1);
+      CHECK(parent_upload.sent == 3);
+      CHECK(w->parent.upload_client == c);
+      parent_upload.paused = 0;
+      provide_parent_chunk(&w->req);
+    }
+    run_until(w, &events[id].heads);
+    wait_detached(w, c);
+    CHECK(events[id].status == 204);
+    CHECK(events[id].credits == 0);
+    CHECK(w->parent.body_state == CLJ_BODY_CLIENT_DONE);
+    CHECK(w->parent.upload_client == NULL && w->req.write_req.ctx == NULL);
+    pthread_mutex_lock(&up.mutex);
+    CHECK(up.last_body_len == (mode >= 2 ? parent_upload.length : 3));
+    CHECK(up.last_body_matches);
+    CHECK((strstr(up.last_request, "transfer-encoding: chunked\r\n") !=
+           NULL) == (mode == 1 || mode == 2));
+    pthread_mutex_unlock(&up.mutex);
+    clj_client_release(c);
+    close_parent(w);
+  }
+
+  open_parent(w, "POST");
+  w->req.entity = h2o_iovec_init("abc", 3);
+  uint64_t id = fresh_id();
+  clj_client_req_t *c = start_parent_upload(w, id, &up, 2, 5000);
+  run_until(w, &events[id].errors);
+  CHECK(w->parent.body_state == CLJ_BODY_CLIENT_ABORTED);
+  clj_client_release(c);
+  close_parent(w);
+  stop_upstream(&up);
+}
+
+static void check_parent_upload_stops(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_EARLY,
+                 "HTTP/1.1 413 Content Too Large\r\nContent-Length: 3\r\n\r\n", 3);
+  uint64_t id = fresh_id();
+  open_parent(w, "POST");
+  w->req.version = 0x200;
+  w->req.proceed_req = parent_proceed;
+  w->req.content_length = SIZE_MAX;
+  w->req.entity = h2o_iovec_init("a", 1);
+  parent_upload = (parent_upload_t){.paused = 1};
+  clj_client_req_t *c = start_parent_upload(w, id, &up, UINT64_MAX, 5000);
+  run_until(w, &events[id].heads);
+  CHECK(events[id].status == 413);
+  for (int i = 0; !c->res_done; ++i) {
+    CHECK(i < 1000);
+    clj_h2o_evloop_run(w->loop, 10);
+  }
+  CHECK(parent_upload.credits == 1);
+  c->client->write_req = refuse_write;
+  CHECK(w->req.write_req.cb(w->req.write_req.ctx, 0) == 0);
+  wait_detached(w, c);
+  CHECK(w->parent.body_state == CLJ_BODY_CLIENT_ABORTED);
+  CHECK(w->req.write_req.ctx == NULL);
+  CHECK(shortcut(w, c, 413, 3, 0) == 1);
+  pump(w);
+  CHECK(downstream.end_state == H2O_SEND_STATE_FINAL);
+  CHECK(downstream.bytes == 3 && downstream.body_matches);
+  CHECK(parent_upload.discarded);
+  close_parent(w);
+  clj_client_release(c);
+  stop_upstream(&up);
+
+  start_upstream(&up, UPSTREAM_SILENT, NULL, 0);
+  for (int cancel = 0; cancel < 2; ++cancel) {
+    id = fresh_id();
+    open_parent(w, "POST");
+    w->req.proceed_req = parent_proceed;
+    w->req.content_length = SIZE_MAX;
+    w->req.entity = h2o_iovec_init("a", 1);
+    parent_upload = (parent_upload_t){.paused = 1};
+    c = start_parent_upload(w, id, &up, UINT64_MAX, cancel ? 0 : 200);
+    for (int i = 0; parent_upload.credits == 0; ++i) {
+      CHECK(i < 1000);
+      clj_h2o_evloop_run(w->loop, 10);
+    }
+    if (cancel)
+      dispose_parent(w);
+    else
+      run_until(w, &events[id].errors);
+    CHECK(w->parent.upload_client == NULL && w->req.write_req.ctx == NULL);
+    CHECK(w->req.write_req.cb(w->req.write_req.ctx, 0) == 0);
+    CHECK(c->client == NULL);
+    clj_client_release(c);
+    close_parent(w);
+  }
+  stop_upstream(&up);
+}
+
 /* Starts a call and waits for its head */
 static clj_client_req_t *call_head(worker_t *w, uint64_t id, const char *url,
                                    uint64_t timeout_ms) {
@@ -1926,6 +2086,8 @@ int main(void) {
   check_write_failure(&w);
   check_stream_early_response(&w);
   check_stream_cancels(&w);
+  check_parent_uploads(&w);
+  check_parent_upload_stops(&w);
   check_shortcut_stream(&w);
   check_shortcut_failures(&w);
   check_shortcut_ends(&w);

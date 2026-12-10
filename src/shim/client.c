@@ -10,6 +10,8 @@
 static const char client_timed_out[] = "client request timed out";
 static const char client_request_ended[] = "the request of the client call ended";
 static const char client_write_failed[] = "a request body write failed";
+static const char client_body_length_mismatch[] =
+    "request body does not match its content length";
 static const char client_body_too_long[] =
     "the upstream body is longer than the response content length";
 
@@ -74,6 +76,7 @@ struct clj_client_req_t {
      would let the next turn free the socket while the list still holds it. */
   h2o_buffer_t *upload_buf;
   h2o_timer_t write_timer;
+  const char *upload_error;
   /* Set when the shim sends the response body to the client */
   clj_shortcut_generator_t *shortcut;
   /* http1client asserts that no request write is in flight. A write credit
@@ -95,9 +98,37 @@ size_t clj_client_callbacks_size(void) {
   return sizeof(clj_client_callbacks_t);
 }
 
+/* A read already scheduled by the transport can still deliver one chunk.
+   Do not grant another credit or let the transport abort the response. */
+static int ignore_upload_chunk(void *self, int is_end_stream) {
+  (void)self;
+  (void)is_end_stream;
+  return 0;
+}
+
+static void detach_parent_upload(clj_client_req_t *c, clj_body_state_t state) {
+  clj_req_ctx_t *parent = c->parent;
+  if (parent == NULL || parent->upload_client != c)
+    return;
+  h2o_req_t *req = parent->req;
+  if (req->write_req.ctx == c) {
+    req->write_req.cb =
+        state == CLJ_BODY_CLIENT_ABORTED ? ignore_upload_chunk : NULL;
+    req->write_req.ctx = NULL;
+  }
+  parent->upload_client = NULL;
+  parent->body_state = state;
+  h2o_timer_unlink(&parent->decision_timer);
+}
+
+void clj_client_detach_parent_upload(clj_client_req_t *c) {
+  detach_parent_upload(c, CLJ_BODY_CLIENT_ABORTED);
+}
+
 /* Forgets the native client. Call it only when H2O calls back for the client
    no more: H2O frees it after the current callback, or it was cancelled. */
 static void detach_client(clj_client_req_t *c) {
+  clj_client_detach_parent_upload(c);
   if (c->client != NULL)
     c->client->data = NULL;
   c->client = NULL;
@@ -368,6 +399,63 @@ static h2o_httpclient_body_cb on_head(h2o_httpclient_t *client,
   return c->res_done ? NULL : on_body;
 }
 
+static void fail_call(clj_client_req_t *c, const char *errstr);
+
+static void stop_parent_upload(clj_client_req_t *c, const char *errstr) {
+  if (c->res_done && !c->had_body_error) {
+    cancel_client(c);
+    c->req_done = 1;
+    h2o_timer_unlink(&c->deadline);
+  } else {
+    fail_call(c, errstr);
+  }
+}
+
+static void on_parent_upload_failure(h2o_timer_t *timer) {
+  clj_client_req_t *c =
+      H2O_STRUCT_FROM_MEMBER(clj_client_req_t, write_timer, timer);
+  stop_parent_upload(c, c->upload_error);
+}
+
+/* Failing a shortcut can end the parent response. Wait until H2O has
+   finished processing the input chunk before ending that response. */
+static void fail_parent_upload(clj_client_req_t *c, const char *errstr) {
+  clj_client_detach_parent_upload(c);
+  c->upload_error = errstr;
+  h2o_timer_link(c->ctx->loop, 0, &c->write_timer);
+}
+
+static int parent_write_req(void *self, int is_end_stream) {
+  clj_client_req_t *c = self;
+  clj_req_ctx_t *parent = c->parent;
+  h2o_req_t *req = parent->req;
+  h2o_timer_unlink(&parent->decision_timer);
+  h2o_iovec_t chunk = req->entity;
+  if (chunk.len == 0 && !is_end_stream) {
+    clj_h2o_resume_body(parent);
+    return 0;
+  }
+  if (c->upload_left != UINT64_MAX) {
+    if (chunk.len > c->upload_left ||
+        (is_end_stream && chunk.len != c->upload_left)) {
+      fail_parent_upload(c, client_body_length_mismatch);
+      return 0;
+    }
+    c->upload_left -= chunk.len;
+  }
+  c->end_sent = is_end_stream != 0;
+  if (c->client->write_req(c->client, chunk, is_end_stream) != 0) {
+    fail_parent_upload(c, client_write_failed);
+  } else if (is_end_stream) {
+    detach_parent_upload(c, CLJ_BODY_CLIENT_DONE);
+    /* HTTP/1.1 and HTTP/2 clear proceed_req at EOF. HTTP/3 needs an
+       acknowledgment of the final chunk even after it passes EOF. */
+    if (req->version >= 0x300)
+      clj_h2o_resume_body(parent);
+  }
+  return 0;
+}
+
 /* lib/common/http1client.c calls this after each request write, the head
    included, also after the last one, and with an error when a write fails
    after the response ended. The head that H2O wrote from `c->pool` stays in
@@ -381,9 +469,59 @@ static void on_proceed(h2o_httpclient_t *client, const char *errstr) {
       c->callbacks->on_proceed(c->id, CLJ_CLIENT_UPLOAD_READY);
       return;
     }
+    if (c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT) {
+      clj_req_ctx_t *parent = c->parent;
+      if (parent != NULL && parent->upload_client == c) {
+        h2o_req_t *req = parent->req;
+        rearm_deadline(c);
+        if (req->write_req.ctx != c) {
+          if (req->proceed_req == NULL) {
+            if (c->upload_left != UINT64_MAX &&
+                req->entity.len != c->upload_left) {
+              fail_parent_upload(c, client_body_length_mismatch);
+              return;
+            }
+            if (c->upload_left != UINT64_MAX)
+              c->upload_left = 0;
+            c->end_sent = 1;
+            h2o_iovec_t chunk = req->entity;
+            detach_parent_upload(c, CLJ_BODY_CLIENT_DONE);
+            if (client->write_req(client, chunk, 1) != 0)
+              fail_parent_upload(c, client_write_failed);
+            return;
+          }
+          req->write_req.cb = parent_write_req;
+          req->write_req.ctx = c;
+          clj_h2o_send_continue_if_needed(parent);
+          if (req->entity.len != 0) {
+            if (c->upload_left != UINT64_MAX) {
+              if (req->entity.len > c->upload_left) {
+                fail_parent_upload(c, client_body_length_mismatch);
+                return;
+              }
+              c->upload_left -= req->entity.len;
+            }
+            if (client->write_req(client, req->entity, 0) != 0)
+              fail_parent_upload(c, client_write_failed);
+            return;
+          }
+        }
+        clj_h2o_resume_body(parent);
+        return;
+      }
+      if (parent == NULL || parent->body_state != CLJ_BODY_CLIENT_DONE) {
+        if (parent != NULL && parent->body_state == CLJ_BODY_DISCARDED)
+          stop_parent_upload(c, client_request_ended);
+        return;
+      }
+    }
     c->end_sent = 1;
     if (client->write_req(client, h2o_iovec_init(NULL, 0), 1) == 0)
       return;
+    if (c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT) {
+      fail_parent_upload(c, client_write_failed);
+      return;
+    }
   }
   c->req_done = 1;
   c->write_credit = 0;
@@ -392,7 +530,7 @@ static void on_proceed(h2o_httpclient_t *client, const char *errstr) {
   if (c->res_done || c->had_body_error) {
     detach_client(c);
     h2o_timer_unlink(&c->deadline);
-  } else if (errstr == NULL && c->body_kind == CLJ_CLIENT_REQ_BODY_STREAM &&
+  } else if (errstr == NULL && c->body_kind >= CLJ_CLIENT_REQ_BODY_STREAM &&
              !c->head_done) {
     /* Restart the head-wait deadline once the final streamed chunk finishes. */
     rearm_deadline(c);
@@ -416,18 +554,51 @@ on_connect(h2o_httpclient_t *client, const char *errstr, h2o_iovec_t *method,
   *url = c->url;
   *headers = c->headers.entries;
   *num_headers = c->headers.size;
-  /* With a proceed callback the client copies the body and reports when the
-     whole request is written. A streamed body starts empty: http1client
-     writes the head, then calls on_proceed for the first chunk. */
+  /* http1client copies this first slice before starting the write. The
+     framing was fixed at client start, even if HTTP/2 buffered EOF since. */
   *body = c->body;
   *proceed_req_cb = on_proceed;
-  *props->chunked = c->body_kind == CLJ_CLIENT_REQ_BODY_STREAM &&
+  *props->chunked = c->body_kind >= CLJ_CLIENT_REQ_BODY_STREAM &&
                     c->upload_left == UINT64_MAX;
+  if (c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT) {
+    clj_req_ctx_t *parent = c->parent;
+    h2o_req_t *req = parent->req;
+    if (parent->upload_client != c) {
+      detach_client(c);
+      fail_head(c, client_request_ended);
+      return NULL;
+    }
+    bool buffered = req->proceed_req == NULL;
+    if (c->upload_left != UINT64_MAX) {
+      if (req->entity.len > c->upload_left ||
+          (buffered && req->entity.len != c->upload_left)) {
+        detach_client(c);
+        fail_head(c, client_body_length_mismatch);
+        return NULL;
+      }
+      c->upload_left -= req->entity.len;
+    }
+    if (buffered) {
+      *body = req->entity;
+      detach_parent_upload(c, CLJ_BODY_CLIENT_DONE);
+    } else if (req->entity.len != 0) {
+      *body = req->entity;
+      req->write_req.cb = parent_write_req;
+      req->write_req.ctx = c;
+      clj_h2o_send_continue_if_needed(parent);
+    } else {
+      /* Defer write_req and 100 Continue until on_proceed so an HTTP/2 client
+         cannot queue EOF while entity.len is still 0, which triggers
+         assert(written != 0) in lib/http2/connection.c:proceed_request. */
+      *body = h2o_iovec_init(NULL, 0);
+    }
+  }
   return on_head;
 }
 
 /* Cancels the native client and fails the call with `errstr`. */
 static void fail_call(clj_client_req_t *c, const char *errstr) {
+  h2o_timer_unlink(&c->deadline);
   clj_shortcut_generator_t *gen = c->shortcut;
   if (gen != NULL) {
     end_call(c, errstr);
@@ -460,8 +631,11 @@ static void fail_call(clj_client_req_t *c, const char *errstr) {
 }
 
 static void on_deadline(h2o_timer_t *timer) {
-  fail_call(H2O_STRUCT_FROM_MEMBER(clj_client_req_t, deadline, timer),
-            client_timed_out);
+  clj_client_req_t *c = H2O_STRUCT_FROM_MEMBER(clj_client_req_t, deadline, timer);
+  if (c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT && !c->req_done)
+    stop_parent_upload(c, client_timed_out);
+  else
+    fail_call(c, client_timed_out);
 }
 
 /* Runs inside h2o_evloop_run, which then drains the pending list. */
@@ -517,7 +691,7 @@ static int params_valid(const clj_client_params_t *params) {
       (params->headers == NULL && params->headers_len != 0) ||
       (params->body == NULL && params->body_len != 0) ||
       params->body_kind < CLJ_CLIENT_REQ_BODY_NONE ||
-      params->body_kind > CLJ_CLIENT_REQ_BODY_STREAM)
+      params->body_kind > CLJ_CLIENT_REQ_BODY_PARENT)
     return 0;
   for (size_t i = 0; i < params->headers_len; ++i) {
     const clj_header_t *h = &params->headers[i];
@@ -539,14 +713,13 @@ static void copy_request(clj_client_req_t *c,
                           value.base, value.len);
   }
   c->body = h2o_iovec_init(NULL, 0);
-  c->body_kind = params->body_kind;
-  c->upload_left = params->stream_length;
   uint64_t length;
   switch (c->body_kind) {
   case CLJ_CLIENT_REQ_BODY_BYTES:
     c->body = h2o_strdup(&c->pool, params->body, params->body_len);
     length = params->body_len;
     break;
+  case CLJ_CLIENT_REQ_BODY_PARENT:
   case CLJ_CLIENT_REQ_BODY_STREAM:
     /* http1client frames a chunked body but writes no header for it, as
        lib/core/proxy.c shows */
@@ -579,10 +752,18 @@ clj_client_req_t *clj_client_start(clj_req_ctx_t *parent,
     *status = CLJ_CLIENT_ARGUMENT_INVALID;
     return NULL;
   }
+  if (params->body_kind == CLJ_CLIENT_REQ_BODY_PARENT &&
+      parent->body_state != CLJ_BODY_UNREAD) {
+    *status = CLJ_CLIENT_UPLOAD_REFUSED;
+    return NULL;
+  }
   clj_client_req_t *c = h2o_mem_alloc(sizeof(*c));
   *c = (clj_client_req_t){.id = params->id,
                           .callbacks = callbacks,
                           .ctx = parent->req->conn->ctx,
+                          .parent = parent,
+                          .body_kind = params->body_kind,
+                          .upload_left = params->stream_length,
                           .timeout_ms = params->timeout_ms};
   h2o_mem_init_pool(&c->pool);
   *status = url_status(&c->pool, params, &c->url);
@@ -595,14 +776,26 @@ clj_client_req_t *clj_client_start(clj_req_ctx_t *parent,
     free(c);
     return NULL;
   }
+  if (c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT) {
+    h2o_req_t *req = parent->req;
+    if (c->upload_left == UINT64_MAX)
+      c->upload_left = req->proceed_req == NULL
+                           ? req->entity.len
+                           : (req->content_length == SIZE_MAX ? UINT64_MAX
+                                                              : req->content_length);
+    h2o_timer_unlink(&parent->decision_timer);
+    parent->body_state = CLJ_BODY_CLIENT_STREAM;
+    parent->upload_client = c;
+  }
   copy_request(c, params);
   h2o_buffer_init(&c->after_closed, &h2o_socket_buffer_prototype);
   h2o_buffer_init(&c->upload_buf, &h2o_socket_buffer_prototype);
   h2o_timer_init(&c->deadline, on_deadline);
-  h2o_timer_init(&c->write_timer, on_write_timer);
+  h2o_timer_init(&c->write_timer, c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT
+                                      ? on_parent_upload_failure
+                                      : on_write_timer);
   if (parent->clients.next == NULL)
     h2o_linklist_init_anchor(&parent->clients);
-  c->parent = parent;
   h2o_linklist_insert(&parent->clients, &c->parent_link);
   h2o_httpclient_connect(&c->client, &c->pool, c, &c->ctx->proxy.client_ctx,
                          &c->ctx->proxy.connpool, &c->origin, NULL,
@@ -642,6 +835,7 @@ int32_t clj_client_write(clj_client_req_t *c, const char *bytes, size_t len,
 }
 
 static void detach_parent(clj_client_req_t *c) {
+  clj_client_detach_parent_upload(c);
   if (c->parent == NULL)
     return;
   h2o_linklist_unlink(&c->parent_link);

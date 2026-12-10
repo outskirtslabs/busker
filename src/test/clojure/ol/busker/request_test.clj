@@ -15,10 +15,11 @@
    [ol.busker.worker-context :as worker-context]
    [taoensso.trove :as trove])
   (:import
+   [java.io InputStream]
    [java.net Socket]
    [java.nio.charset StandardCharsets]
    [java.util.concurrent AbstractExecutorService]
-   [java.util.concurrent.atomic AtomicBoolean AtomicReference]))
+   [java.util.concurrent.atomic AtomicReference]))
 
 (deftest request-construction-preserves-context-and-worker-services
   (doseq [method [:post nil]]
@@ -150,15 +151,14 @@
 
 (deftest body-read-starts-once-on-the-first-read-test
   (let [starts_ (atom 0)
-        {:keys [input-stream write-chunk ^AtomicBoolean started]}
+        {:keys [^InputStream input-stream write-chunk]}
         (request/create-write-req-channel #(swap! starts_ inc) (fn [] nil))]
-    (is (false? (.get started)))
-    (is (zero? @starts_) "Creating the body does not start delivery.")
     (write-chunk (.getBytes "ab" StandardCharsets/UTF_8) true)
+    (is (zero? @starts_) "Queuing the body does not start delivery.")
     (is (= (int \a) (.read input-stream)))
+    (is (= 1 @starts_) "The first read starts delivery.")
     (is (= (int \b) (.read input-stream)))
     (is (= -1 (.read input-stream)))
-    (is (true? (.get started)))
     (is (= 1 @starts_))))
 
 (deftest write-request-channel-final-chunk-test

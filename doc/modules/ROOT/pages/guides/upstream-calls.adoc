@@ -80,7 +80,7 @@ Without one, the body goes chunked.
 ----
 
 To forward the body of the handler's request, pass `(:body req)`.
-Busker's Ring request has no `content-length` header, so the body goes chunked unless the handler adds one.
+When the handler has not read `(:body req)`, libh2o streams it directly to the upstream without JVM reads or an upload thread, preserving the incoming `content-length` when known and using chunked framing otherwise.
 
 [source,clojure]
 ----

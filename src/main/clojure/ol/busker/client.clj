@@ -146,17 +146,23 @@
     :else (invalid ":timeout-ms must be a non-negative integer" {:timeout-ms timeout})))
 
 (defn- encode-request
-  [{:keys [url method headers body] :as opts} parent-config]
+  [{:keys [url method headers body] :as opts} {:keys [config write-req]}]
   (when-not (and (string? url) (not (str/blank? url)))
     (invalid ":url must be an http or https URL" {:url url}))
   (let [method (method-name method)
-        entries (header-entries headers)]
-    (cond-> {:url url
-             :method method
-             :headers (header-pairs entries)
-             :timeout-ms (timeout-ms (:timeout-ms opts) parent-config)}
-      (instance? InputStream body) (assoc :upload {:stream body :length (declared-length entries)})
-      (not (instance? InputStream body)) (assoc :body (body-bytes body method)))))
+        entries (header-entries headers)
+        encoded {:url url
+                 :method method
+                 :headers (header-pairs entries)
+                 :timeout-ms (timeout-ms (:timeout-ms opts) config)}]
+    (if (instance? InputStream body)
+      (let [length (declared-length entries)]
+        (if (and (identical? body (:input-stream write-req))
+                 ((:claim-native! write-req)))
+          (assoc encoded :parent-upload {:length length
+                                         :release-native! (:release-native! write-req)})
+          (assoc encoded :upload {:stream body :length length})))
+      (assoc encoded :body (body-bytes body method)))))
 
 (defn- parent-request
   [req]
@@ -191,9 +197,9 @@
     of its size. A `POST`, `PUT` or `PATCH` without a body sends
     `content-length: 0`.
 
-    An input stream streams to the upstream as the upstream takes it, 64 KiB
-    at most at a time, from a virtual thread of the call. With a
-    `content-length` header of one non-negative integer, the body goes with
+    An input stream read by the JVM streams to the upstream as the upstream
+    takes it, 64 KiB at most at a time, from a virtual thread of the call. With
+    a `content-length` header of one non-negative integer, the body goes with
     that length, and the call fails with a `java.io.IOException` when the
     stream ends before that length or has more bytes, before the last byte
     goes. Without one, the body goes chunked. An invalid or repeated
@@ -201,9 +207,14 @@
     the upload ends, fails or stops. A stream that throws fails the call
     with its exception. Every end of the call stops the upload: a failure,
     the deadline, closing or reading to EOF the response body, and the end
-    of the handler's request. Pass `(:body req)` with `(:headers req)` to
-    forward the body of the handler's request. The Ring request of a Busker
-    handler has no `content-length` header, so that body goes chunked.
+    of the handler's request.
+
+    Pass the current request's unread `(:body req)` to stream it directly
+    in libh2o without a JVM read or upload thread. Without an explicit
+    `content-length`, Busker uses the incoming body's length if known and
+    chunked framing otherwise. If the handler has already read some of the
+    body, the call instead streams the rest from the input stream. A closed
+    body or one already passed to libh2o cannot be read or sent again.
   - `:timeout-ms`: the longest wait for the connection and the response
     head together, and then for each pause of the response body, whether
     the upstream or the reader of the body pauses. While an input stream
@@ -243,11 +254,11 @@
   holds 32 calls or its event loop 512. A call counts until its body ends,
   fails or closes, or its request ends."
   [req opts]
-  (let [{:keys [worker config dispatch-module-id dispatch-request-seq]} (parent-request req)]
+  (let [{:keys [worker dispatch-module-id dispatch-request-seq] :as parent} (parent-request req)]
     (when (identical? (worker-context/get-current-worker) worker)
       (throw (IllegalStateException.
               "ol.busker.client/request cannot run on the event loop of its request")))
     (client-call/await-head!
      (client-call/new-call worker (:client-calls (:callback-dispatch worker))
                            dispatch-module-id dispatch-request-seq
-                           (encode-request opts config)))))
+                           (encode-request opts parent)))))

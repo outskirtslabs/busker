@@ -41,7 +41,7 @@
 #define explicit_bzero(s, n) OPENSSL_cleanse(s, n)
 #endif
 
-_Static_assert(sizeof(clj_req_ctx_t) == 304, "FFM request context size");
+_Static_assert(sizeof(clj_req_ctx_t) == 312, "FFM request context size");
 _Static_assert(offsetof(clj_req_meta_t, entrypoint) == 104,
                "FFM request entrypoint offset");
 _Static_assert(offsetof(clj_req_meta_t, route_index) == 108,
@@ -687,7 +687,8 @@ static void send_informational_response(clj_req_ctx_t *ctx, int status,
       ctx->informational_sent = 1;
     h2o_send_informational(req);
   }
-  if (ctx->body_state == CLJ_BODY_AWAITING_CHUNK)
+  if (ctx->body_state == CLJ_BODY_AWAITING_CHUNK ||
+      ctx->body_state == CLJ_BODY_CLIENT_STREAM)
     arm_body_io_timeout(ctx);
 }
 
@@ -708,6 +709,11 @@ void clj_h2o_send_informational(clj_req_ctx_t *ctx, int status,
   send_informational_response(ctx, status, headers, headers_len);
 }
 
+static bool body_may_be_left_unread(clj_body_state_t state) {
+  return state == CLJ_BODY_UNREAD || state == CLJ_BODY_CLIENT_STREAM ||
+         state == CLJ_BODY_CLIENT_ABORTED;
+}
+
 static void start_streaming_response(clj_req_ctx_t *ctx,
                                      h2o_generator_t *generator, int status,
                                      const clj_header_t *headers,
@@ -721,11 +727,12 @@ static void start_streaming_response(clj_req_ctx_t *ctx,
   add_date_unless_set(req);
   req->compress_hint = compress_hint;
   ctx->response_started = 1;
-  if (ctx->body_state != CLJ_BODY_AWAITING_CHUNK)
+  if (ctx->body_state != CLJ_BODY_AWAITING_CHUNK &&
+      ctx->body_state != CLJ_BODY_CLIENT_STREAM)
     h2o_timer_unlink(&ctx->decision_timer);
-  /* The handler can still read the upload after a streaming head. HTTP/1.1
-     cannot reuse a connection whose upload the response may leave unread. */
-  if (ctx->body_state == CLJ_BODY_UNREAD && req->proceed_req != NULL &&
+  /* HTTP/1.1 cannot reuse a connection whose response may end before the
+     upload does. */
+  if (body_may_be_left_unread(ctx->body_state) && req->proceed_req != NULL &&
       req->version < 0x200)
     req->http1_is_persistent = 0;
   h2o_start_response(req, generator);
@@ -1126,8 +1133,10 @@ static void arm_write_io_timeout(clj_req_ctx_t *ctx) {
 static void end_unread_body(clj_req_ctx_t *ctx) {
   h2o_req_t *req = ctx->req;
   h2o_timer_unlink(&ctx->decision_timer);
-  if (ctx->body_state != CLJ_BODY_UNREAD || req->proceed_req == NULL)
+  if (!body_may_be_left_unread(ctx->body_state) || req->proceed_req == NULL)
     return;
+  if (ctx->upload_client != NULL)
+    clj_client_detach_parent_upload(ctx->upload_client);
   ctx->body_state = CLJ_BODY_DISCARDED;
   if (req->version < 0x200) {
     req->http1_is_persistent = 0;
@@ -1232,6 +1241,11 @@ static bool expects_continue(h2o_req_t *req) {
                      H2O_STRLIT("100-continue"));
 }
 
+void clj_h2o_send_continue_if_needed(clj_req_ctx_t *ctx) {
+  if (expects_continue(ctx->req))
+    clj_h2o_send_informational(ctx, 100, NULL, 0);
+}
+
 int clj_h2o_start_body_read(clj_req_ctx_t *ctx) {
   if (ctx == NULL || ctx->cleanup || ctx->on_request_body_chunk == NULL ||
       ctx->body_state != CLJ_BODY_UNREAD)
@@ -1240,11 +1254,7 @@ int clj_h2o_start_body_read(clj_req_ctx_t *ctx) {
   h2o_req_t *req = ctx->req;
   ctx->body_state = CLJ_BODY_READING;
   h2o_timer_unlink(&ctx->decision_timer);
-  if (!ctx->continue_sent && !ctx->response_started &&
-      req->_generator == NULL && expects_continue(req)) {
-    ctx->continue_sent = 1;
-    send_informational_response(ctx, 100, NULL, 0);
-  }
+  clj_h2o_send_continue_if_needed(ctx);
 
   /* HTTP/2 can receive the rest of the body while the handler decides. It
      then clears proceed_req and keeps the whole body in req->entity. */
@@ -1253,8 +1263,7 @@ int clj_h2o_start_body_read(clj_req_ctx_t *ctx) {
     req->write_req.ctx = ctx;
     if (req->entity.len == 0) {
       ctx->body_state = CLJ_BODY_AWAITING_CHUNK;
-      req->proceed_req(req, NULL);
-      arm_body_io_timeout(ctx);
+      clj_h2o_resume_body(ctx);
     } else if (deliver_body_chunk(ctx, 0) != 0) {
       detach_after_body_failure(ctx);
       fail_body_after_handler(req);
@@ -1368,13 +1377,17 @@ int clj_h2o_install_request_dispatch(
   return 1;
 }
 
+void clj_h2o_resume_body(clj_req_ctx_t *ctx) {
+  arm_body_io_timeout(ctx);
+  ctx->req->proceed_req(ctx->req, NULL);
+}
+
 void clj_h2o_proceed_req(clj_req_ctx_t *ctx) {
   if (ctx == NULL || ctx->cleanup || ctx->req == NULL ||
       ctx->req->proceed_req == NULL)
     return;
   ctx->body_state = CLJ_BODY_AWAITING_CHUNK;
-  ctx->req->proceed_req(ctx->req, NULL);
-  arm_body_io_timeout(ctx);
+  clj_h2o_resume_body(ctx);
 }
 
 /* The request stream of an HTTP/3 request whose send side is open, or NULL.

@@ -23,7 +23,7 @@
    [java.nio ByteBuffer]
    [java.nio.channels Channels ReadableByteChannel]
    [java.util.concurrent ExecutorService LinkedBlockingQueue RejectedExecutionException]
-   [java.util.concurrent.atomic AtomicBoolean AtomicReference]
+   [java.util.concurrent.atomic AtomicReference]
    [ol.busker.internal.protocols Request]))
 
 (set! *warn-on-reflection* true)
@@ -32,19 +32,18 @@
   "Creates a ReadableByteChannel + RequestBody for streaming request body.
    The first read calls `start-callback` once, before it waits for a chunk.
    `proceed-callback` is called after each chunk is fully consumed.
-   `:started` is an AtomicBoolean that the first read sets.
+   `:claim-native!` succeeds only before a read, close or previous claim.
 
    `:write-chunk` runs on the event-loop worker and never blocks. H2O delivers
    the next chunk only after proceed, so the queue holds at most one chunk and
-   the EOF marker; `:write-chunk`, `:fail!` and `close` take `admission` only
+   the EOF marker. `:write-chunk`, `:fail!` and `close` take `admission` only
    to check closure and enqueue, so close cannot slip in between and fill the
    queue. After `:fail!` every read throws an IOException with its cause."
   [start-callback proceed-callback]
   (let [queue (LinkedBlockingQueue. 2)
         eof-marker ::eof
         admission (Object.)
-        started (AtomicBoolean. false)
-        closed? (volatile! false)
+        state_ (AtomicReference. :unclaimed)
         failure (volatile! nil)
         failed! #(throw (IOException. "Request body delivery failed" ^Throwable @failure))
         current-buf (volatile! nil)
@@ -53,54 +52,51 @@
           ReadableByteChannel
           (read [_ dst]
             (when @failure (failed!))
-            (when @closed?
-              (throw (java.nio.channels.ClosedChannelException.)))
-            (when (.compareAndSet started false true)
-              (start-callback))
+            (if (.compareAndSet state_ :unclaimed :jvm-stream)
+              (start-callback)
+              (case (.get state_)
+                :native-shortcut (throw (IOException. "Request body already consumed"))
+                :closed (throw (java.nio.channels.ClosedChannelException.))
+                nil))
 
-            ;; Load next chunk if current is exhausted
-            (when (or (nil? @current-buf)
-                      (not (.hasRemaining ^ByteBuffer @current-buf)))
-              (let [chunk (.take queue)]
-                (if (identical? chunk eof-marker)
-                  (if @failure (failed!) (vreset! closed? true))
-                  (vreset! current-buf (ByteBuffer/wrap chunk)))))
+            (let [^ByteBuffer buf @current-buf]
+              (when-not (and buf (.hasRemaining buf))
+                (let [chunk (.take queue)]
+                  (if (identical? chunk eof-marker)
+                    (if @failure (failed!) (.set state_ :closed))
+                    (vreset! current-buf (ByteBuffer/wrap chunk))))))
 
-            (if @closed?
-              -1
-              ;; Copy from current buffer to destination
-              (let [buf ^ByteBuffer @current-buf
-                    initial-pos (.position dst)
-                    to-copy (min (.remaining dst) (.remaining buf))]
-                (when (pos? to-copy)
-                  ;; Transfer bytes
-                  (let [old-limit (.limit buf)]
-                    (.limit buf (+ (.position buf) to-copy))
-                    (.put dst buf)
-                    (.limit buf old-limit))
-
-                  ;; Request next chunk when this one is consumed
-                  (when-not (.hasRemaining buf)
-                    (proceed-callback)))
-
-                ;; Return bytes read
-                (- (.position dst) initial-pos))))
+            (let [^ByteBuffer buf @current-buf]
+              (if (identical? :closed (.get state_))
+                (do (vreset! current-buf nil) -1)
+                (let [initial-pos (.position dst)
+                      to-copy (min (.remaining dst) (.remaining buf))]
+                  (when (pos? to-copy)
+                    (let [old-limit (.limit buf)]
+                      (.limit buf (+ (.position buf) to-copy))
+                      (.put dst buf)
+                      (.limit buf old-limit))
+                    (when-not (.hasRemaining buf)
+                      (proceed-callback)))
+                  (- (.position dst) initial-pos)))))
 
           (isOpen [_]
-            (not @closed?))
+            (not (identical? :closed (.get state_))))
 
           (close [_]
             (locking admission
-              (vreset! closed? true)
+              (.set state_ :closed)
               (.clear queue)
               (.offer queue eof-marker))
             (vreset! current-buf nil)))]
 
     {:channel body-channel
-     :started started
+     :claim-native! #(.compareAndSet state_ :unclaimed :native-shortcut)
+     :release-native! #(.compareAndSet state_ :native-shortcut :unclaimed)
+     :unclaimed? #(identical? :unclaimed (.get state_))
      :write-chunk (fn [chunk is-last]
                     (locking admission
-                      (when-not (or @closed? @failure)
+                      (when-not (or (identical? :closed (.get state_)) @failure)
                         (when (and chunk
                                    (pos? (alength ^bytes chunk))
                                    (not (.offer queue chunk)))
@@ -111,7 +107,7 @@
                                   "Request body end delivered before the previous chunk was read"))))))
      :fail! (fn [^Throwable cause]
               (locking admission
-                (when-not (or @closed? @failure)
+                (when-not (or (identical? :closed (.get state_)) @failure)
                   (vreset! failure cause)
                   (.clear queue)
                   (.offer queue eof-marker))))

@@ -315,7 +315,8 @@
                                      :expire-at 0
                                      :cb        (pointer)}
      :clients                       {:next (pointer)
-                                     :prev (pointer)}}))
+                                     :prev (pointer)}
+     :upload-client                 (pointer)}))
 
 (def ^:private request-context-reader-offsets
   {:req                          0
@@ -339,7 +340,8 @@
    :continue-sent                 248
    :informational-sent            252
    :decision-timer                256
-   :clients                       288})
+   :clients                       288
+   :upload-client                 304})
 
 (def ^:private request-metadata-reader-offsets
   {:authority       0
@@ -406,7 +408,7 @@
             :value-length (ffi-byte-offset native/ffi-clj-header-t :value_len 1)}))))
 
 (deftest request-context-layout-test
-  (is (= 304 (ffi/sizeof native/ffi-clj-req-ctx-t)))
+  (is (= 312 (ffi/sizeof native/ffi-clj-req-ctx-t)))
   (doseq [[field expected-offset] request-context-reader-offsets]
     (let [path (case field
                  :meta [:meta :authority]

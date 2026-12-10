@@ -11,9 +11,10 @@
    [ol.busker.client :as client]
    [ol.busker.client-call :as client-call]
    [ol.busker.client-fixtures :refer [edn-response failure fetch fetch-edn pattern-byte
-                                      raw-port start-raw-upstream! start-server!
+                                      raw-port read-head start-raw-upstream! start-server!
                                       start-upstream! url with-servers write-ascii]]
    [ol.busker.internal.protocols :as pi]
+   [ol.busker.proxy-fixtures :refer [start-proxy!]]
    [ol.busker.test-utils :as util]
    [ol.busker.worker-context :as worker-context])
   (:import
@@ -187,19 +188,170 @@
         ^File file (pattern-file n)
         expected (pattern-digest n)]
     (with-servers [up (start-upstream! digest-handler)
+                   px (start-proxy!
+                       {:dispatch {:app {:handler
+                                         (fn [req]
+                                           (client/request req {:url (url (:port up))
+                                                                :method (:request-method req)
+                                                                :headers (:headers req)
+                                                                :body (:body req)}))}}})]
+      (try
+        (doseq [[scheme protocol] [[:http :h1] [:https :h2] [:https :h3]]
+                known-length? [true false]]
+          (testing (str protocol (if known-length? " with" " without") " a content-length")
+            (let [args (cond-> ["--data-binary" (str "@" (.getAbsolutePath file))]
+                         (not known-length?) (into ["-H" "Content-Length:"])
+                         (and (not known-length?) (= :h1 protocol))
+                         (into ["-H" "Transfer-Encoding: chunked"]))
+                  {:keys [exit out err]} (util/curl scheme protocol (get-in px [:ports scheme])
+                                                    "/" :max-time 60 :args args)]
+              (is (= [0 (pr-str {:length n :sha256 expected})] [exit out]) err))))
+        (finally
+          (.delete file))))))
+
+(deftest native-upload-claims-only-the-unread-current-body
+  (with-servers [up (start-upstream! (fn [req] {:status 200 :body (some-> (:body req) slurp)}))
+                 px (start-server!
+                     (fn [{:keys [uri ^InputStream body] :as req}]
+                       (let [opts {:url (url (:port up)) :method :post :body body}
+                             send! #(with-open [^InputStream in (:body (client/request req %))]
+                                      (slurp in))
+                             attempt #(try (send! %) (catch IOException _ :io-error))]
+                         (edn-response
+                          (case uri
+                            "/partial" (do (.read body) (send! opts))
+                            "/closed" (do (.close body) (attempt opts))
+                            "/mismatch" (attempt (assoc opts :headers {"content-length" "10"}))
+                            "/reuse" {:first (send! opts)
+                                      :second (attempt opts)}
+                            "/forward" (send! opts))))))]
+    (doseq [[path expected] [["/forward" "abcdef"]
+                             ["/partial" "bcdef"]
+                             ["/closed" :io-error]
+                             ["/mismatch" :io-error]
+                             ["/reuse" {:first "abcdef" :second :io-error}]]]
+      (testing path
+        (is (= expected (fetch-edn px path :args ["-d" "abcdef"])))))))
+
+(deftest a-stream-from-another-request-uses-the-jvm
+  (let [body (promise)
+        sent (promise)]
+    (with-servers [up (start-upstream! (fn [req] {:status 200 :body (some-> (:body req) slurp)}))
                    px (start-server!
                        (fn [req]
-                         (client/request req {:url (url (:port up))
-                                              :method (:request-method req)
-                                              :headers (:headers req)
-                                              :body (:body req)})))]
-      (doseq [[label args] [["with a content-length" []]
-                            ["chunked" ["-H" "Transfer-Encoding: chunked"]]]]
-        (testing (str "a handler forwards the body of its request " label)
-          (is (= {:length n :sha256 expected}
-                 (fetch-edn px "/" :max-time 60
-                            :args (into ["-X" "POST" "--data-binary" (str "@" (.getAbsolutePath file))]
-                                        args)))))))))
+                         (if (= "/source" (:uri req))
+                           (do
+                             (deliver body (:body req))
+                             (deref sent 5000 nil)
+                             {:status 204})
+                           (let [resp (client/request req {:url (url (:port up)) :method :post
+                                                           :body (deref body 5000 nil)})]
+                             (try
+                               (assoc resp :body (slurp (:body resp)))
+                               (finally (deliver sent true)))))))]
+      (let [source (future (fetch px "/source" :args ["-d" "from another request"]))]
+        (is (= {:exit 0 :status 200 :body "from another request"}
+               (select-keys (fetch px "/sink") [:exit :status :body])))
+        (is (= 204 (:status (deref source 5000 nil))))))))
+
+(deftest native-upload-expect-continue-and-disconnect
+  (let [started (promise)
+        upstream-closed (promise)
+        failure (promise)]
+    (with-servers [up (start-raw-upstream!
+                       (fn [_ _ ^Socket socket]
+                         (let [in (.getInputStream socket)]
+                           (deliver started (.read in))
+                           (deliver upstream-closed (.read in))))
+                       :drain-body? false)
+                   px (start-server!
+                       (fn [req]
+                         (try
+                           (client/request req {:url (url (raw-port up))
+                                                :method :post :body (:body req)
+                                                :timeout-ms 0})
+                           (catch IOException e
+                             (deliver failure (.getMessage e))
+                             {:status 502}))))]
+      (with-open [socket (Socket. "127.0.0.1" (int (:port px)))]
+        (.setSoTimeout socket 5000)
+        (let [in (.getInputStream socket)
+              out (.getOutputStream socket)]
+          (write-ascii out (str "POST / HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Length: 100000\r\nExpect: 100-continue\r\n\r\n"))
+          (is (str/starts-with? (read-head in false) "HTTP/1.1 100"))
+          (write-ascii out "a")
+          (is (= (int \a) (deref started 5000 :not-forwarded)))))
+      (is (= -1 (deref upstream-closed 5000 :not-closed)))
+      (is (str/includes? (deref failure 5000 "no error") "request ended")))))
+
+(deftest native-upload-http2-expect-continue-and-refusal-retry
+  (testing "HTTP/2 Expect: 100-continue forwards unread body without assertion failure"
+    (with-servers [up (start-upstream! (fn [req] {:status 200 :body (some-> (:body req) slurp)}))
+                   px (start-server!
+                       (fn [req]
+                         (let [resp (client/request req {:url (url (:port up))
+                                                         :method :post
+                                                         :body (:body req)})]
+                           (assoc resp :body (slurp (:body resp))))))]
+      (doseq [payload ["hello-h2-expect" (apply str (repeat 4096 "x"))]]
+        (is (= {:exit 0 :status 200 :body payload}
+               (select-keys
+                (fetch px "/" :args ["--http2-prior-knowledge"
+                                     "-H" "Expect: 100-continue"
+                                     "--data-binary" payload])
+                [:exit :status :body]))))))
+
+  (testing "a refused client/request releases the native claim so the handler can retry"
+    (with-servers [up (start-upstream! (fn [req] {:status 200 :body (some-> (:body req) slurp)}))
+                   px (start-server!
+                       (fn [req]
+                         (let [refused (try
+                                         (client/request req {:url "ftp://127.0.0.1:1/bad"
+                                                              :method :post
+                                                              :body (:body req)})
+                                         nil
+                                         (catch clojure.lang.ExceptionInfo e
+                                           (:ol.busker.client/error (ex-data e))))
+                               resp (client/request req {:url (url (:port up))
+                                                         :method :post
+                                                         :body (:body req)})]
+                           (edn-response {:refused refused
+                                          :body (slurp (:body resp))}))))]
+      (is (= {:refused :url-invalid :body "retried-body"}
+             (fetch-edn px "/" :args ["-d" "retried-body"]))))))
+
+(deftest upstream-413-can-end-an-unfinished-native-upload
+  (with-servers [up (start-raw-upstream!
+                     (fn [_ out ^Socket socket]
+                       (.read (.getInputStream socket))
+                       (write-ascii out
+                                    (str "HTTP/1.1 413 Content Too Large\r\n"
+                                         "Content-Length: 2\r\nConnection: close\r\n\r\nno"))
+                       (.close socket))
+                     :drain-body? false)
+                 px (start-server!
+                     (fn [req]
+                       (let [resp (client/request req {:url (url (raw-port up))
+                                                       :method :post :body (:body req)})]
+                         (assoc resp :body (str "upstream said " (slurp (:body resp)))))))]
+    (with-open [socket (Socket. "127.0.0.1" (int (:port px)))]
+      (.setSoTimeout socket 5000)
+      (let [in (.getInputStream socket)]
+        (write-ascii (.getOutputStream socket)
+                     "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\na")
+        (is (= [true "upstream said no"]
+               [(str/starts-with? (read-head in false) "HTTP/1.1 413")
+                (slurp in)]))))
+    (let [^File file (pattern-file mib)]
+      (try
+        (is (= {:exit 0 :status 413 :body "upstream said no"}
+               (select-keys
+                (fetch px "/" :args ["--http2-prior-knowledge" "--limit-rate" "64K"
+                                     "--data-binary" (str "@" (.getAbsolutePath file))])
+                [:exit :status :body])))
+        (finally
+          (.delete file))))))
 
 (deftest upload-backpressure-test
   (testing "the upload reads the stream only as fast as the upstream takes it"

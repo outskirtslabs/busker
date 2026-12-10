@@ -38,7 +38,7 @@
    [java.nio ByteBuffer CharBuffer]
    [java.nio.charset Charset CharsetEncoder CodingErrorAction StandardCharsets]
    [java.util Arrays Iterator Map]
-   [java.util.concurrent.atomic AtomicBoolean AtomicLongArray]
+   [java.util.concurrent.atomic AtomicLongArray]
    [java.util.concurrent.locks LockSupport]
    [clojure.lang MapEntry RT]
    [ol.busker.client_call UpstreamBody]
@@ -885,19 +885,17 @@
   handler read the body, crossed HEAD framing, or used the emitter."
   [^H2OResponseEmitter emitter ^Forward forward]
   (let [req (.req emitter)
-        ^AtomicBoolean body-started (:started (:write-req req))
-        claim-body! #(when (and body-started (not (.compareAndSet body-started false true)))
-                       (throw (invalid-response "proxy/forward needs the request body unread" {})))]
+        {:keys [unclaimed? claim-native!]} (:write-req req)
+        unread-required! #(throw (invalid-response "proxy/forward needs the request body unread" {}))]
     (check-forward-method! req forward)
-    (when (and body-started (.get body-started))
-      (throw (invalid-response "proxy/forward needs the request body unread" {})))
-    ;; Setting the flag before closing the emitter stops a later read from
-    ;; starting body delivery after the forward is claimed.
+    (when (and unclaimed? (not (unclaimed?)))
+      (unread-required!))
     (post-whole-response! emitter
                           [:h2o/proxy-forward (:dispatch-module-id req) (:dispatch-request-seq req) forward]
                           ::forwarded
                           "proxy/forward must be the whole response, but the response emitter was used"
-                          claim-body!)))
+                          #(when (and claim-native! (not (claim-native!)))
+                             (unread-required!)))))
 
 (defn- unused?
   "Returns true when `emitter` is open with no output, producer or committed

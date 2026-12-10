@@ -60,7 +60,8 @@ typedef struct {
 typedef enum {
   CLJ_CLIENT_REQ_BODY_NONE = 0,
   CLJ_CLIENT_REQ_BODY_BYTES = 1,
-  CLJ_CLIENT_REQ_BODY_STREAM = 2
+  CLJ_CLIENT_REQ_BODY_STREAM = 2,
+  CLJ_CLIENT_REQ_BODY_PARENT = 3
 } clj_client_req_body_t;
 
 /* The request of one call. The function copies every string.
@@ -68,7 +69,9 @@ typedef enum {
  * `body_kind` CLJ_CLIENT_REQ_BODY_BYTES sends the `body_len` bytes of `body`
  * with a Content-Length. CLJ_CLIENT_REQ_BODY_STREAM sends the body with
  * clj_client_write: with a Content-Length of `stream_length`, or chunked when
- * `stream_length` is UINT64_MAX. `timeout_ms` of 0 sets no deadline. */
+ * `stream_length` is UINT64_MAX. CLJ_CLIENT_REQ_BODY_PARENT streams the
+ * unread body of the parent request. UINT64_MAX then uses the parent's
+ * known length, or chunked framing. `timeout_ms` of 0 sets no deadline. */
 typedef struct {
   uint64_t id;
   uint64_t timeout_ms;
@@ -159,6 +162,9 @@ void clj_client_release(clj_client_req_t *c);
  * cleanup calls it. Their callbacks do not run again, and the JVM still
  * releases each call. */
 void clj_client_cancel_all(clj_req_ctx_t *parent);
+
+/* Stops taking parent body chunks when the downstream response ends. */
+void clj_client_detach_parent_upload(clj_client_req_t *c);
 
 size_t clj_client_params_size(void);
 size_t clj_client_callbacks_size(void);

@@ -63,6 +63,7 @@
 (def ^:private req-body-none 0)
 (def ^:private req-body-bytes 1)
 (def ^:private req-body-stream 2)
+(def ^:private req-body-parent 3)
 
 (def ^:private status-keyword
   {0 :ok
@@ -121,11 +122,11 @@
 (defn start!
   "Starts client call `id` of the request whose native context is
   `req-ctx-ptr`. `request` has the `:url` and `:method` strings, the
-  `:headers` as `[name value]` pairs, the `:body` bytes or nil, an `:upload`
-  with the declared `:length` or nil for a streamed body, and the
-  `:timeout-ms`. Returns `[pointer :ok]`, or `[nil status]` when the shim
+  `:headers` as `[name value]` pairs and the `:timeout-ms`. The body is
+  `:body` bytes or nil, `:upload` for a JVM stream, or `:parent-upload` for
+  the unread request body. Both upload modes take an optional `:length`. Returns `[pointer :ok]`, or `[nil status]` when the shim
   refused the call. The shim copies every value."
-  [req-ctx-ptr callbacks-ptr id {:keys [url method headers ^bytes body upload timeout-ms]}]
+  [req-ctx-ptr callbacks-ptr id {:keys [url method headers ^bytes body upload parent-upload timeout-ms]}]
   (with-open [arena (ffi/confined-arena)]
     (let [url (string-bytes url)
           method (string-bytes method)
@@ -142,8 +143,9 @@
                   :headers_len (count headers)
                   :body (if body (bytes->segment arena body) ffi/null)
                   :body_len (if body (alength body) 0)
-                  :stream_length (or (:length upload) -1)
-                  :body_kind (cond upload req-body-stream
+                  :stream_length (or (:length (or parent-upload upload)) -1)
+                  :body_kind (cond parent-upload req-body-parent
+                                   upload req-body-stream
                                    body req-body-bytes
                                    :else req-body-none)})
       (let [ptr (start* req-ctx-ptr callbacks-ptr params status)]

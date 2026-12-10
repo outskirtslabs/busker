@@ -425,6 +425,7 @@
   [call status]
   (case status
     :request-ended (call-failure call "failed: its request ended")
+    :upload-refused (call-failure call "failed: request body is not available")
     (ex-info (str "Client call refused: " (name status))
              {:ol.busker.client/error status
               :url (get-in call [:request :url])})))
@@ -447,6 +448,11 @@
                                            calls))]
     (.add calls call)))
 
+(defn- release-parent-upload!
+  [call]
+  (when-let [release! (get-in call [:request :parent-upload :release-native!])]
+    (release!)))
+
 (defn start!
   "Starts `call` for the request whose native context is `req-ctx-ptr`, or
   fails it when the call was closed, the request ended (nil), or a limit is
@@ -456,7 +462,8 @@
   (let [^ConcurrentLinkedQueue siblings (.get ^ConcurrentHashMap (:by-request registry) (:request-seq call))]
     (cond
       (.get ^AtomicBoolean (:closed?_ call))
-      (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
+      (do (release-parent-upload! call)
+          (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
                             (call-failure call "closed")))
           (.set ^AtomicReference (:phase_ call) :released))
 
@@ -464,10 +471,12 @@
       (settle! call (refusal call :request-ended))
 
       (and siblings (>= (.size siblings) (long max-calls-per-request)))
-      (settle! call (limit-error :request max-calls-per-request))
+      (do (release-parent-upload! call)
+          (settle! call (limit-error :request max-calls-per-request)))
 
       (>= (.size ^HashMap (:calls registry)) (long max-calls-per-worker))
-      (settle! call (limit-error :worker max-calls-per-worker))
+      (do (release-parent-upload! call)
+          (settle! call (limit-error :worker max-calls-per-worker)))
 
       :else
       (do
@@ -479,12 +488,15 @@
                              (native-client/start! req-ctx-ptr (:callbacks-ptr registry)
                                                    (:id call) (:request call))
                              (catch Throwable t
+                               (release-parent-upload! call)
                                (release! registry call)
                                (settle! call t)
                                [nil nil]))]
           (cond
             ptr (.set ^AtomicReference (:native_ call) ptr)
-            status (do (release! registry call)
+            status (do (when-not (contains? #{:upload-refused :request-ended} status)
+                         (release-parent-upload! call))
+                       (release! registry call)
                        (settle! call (refusal call status)))))
         (release-finished! registry)))))
 

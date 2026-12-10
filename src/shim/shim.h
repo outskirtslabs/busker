@@ -133,7 +133,10 @@ typedef enum {
   /* Busker called proceed_req(NULL) and waits for the next upload chunk. */
   CLJ_BODY_AWAITING_CHUNK = 2,
   /* The response ended before the handler read, and Busker ended the upload. */
-  CLJ_BODY_DISCARDED = 3
+  CLJ_BODY_DISCARDED = 3,
+  CLJ_BODY_CLIENT_STREAM,
+  CLJ_BODY_CLIENT_DONE,
+  CLJ_BODY_CLIENT_ABORTED
 } clj_body_state_t;
 
 struct clj_req_ctx_t {
@@ -164,6 +167,7 @@ struct clj_req_ctx_t {
      request cleanup cancels. The first call links the anchor, so a zeroed
      list holds no call. */
   h2o_linklist_t clients;
+  struct clj_client_req_t *upload_client;
 };
 
 typedef struct {
@@ -387,6 +391,8 @@ int clj_h2o_install_request_dispatch(
     clj_request_body_chunk_cb on_request_body_chunk);
 
 void clj_h2o_proceed_req(clj_req_ctx_t *ctx);
+void clj_h2o_resume_body(clj_req_ctx_t *ctx);
+void clj_h2o_send_continue_if_needed(clj_req_ctx_t *ctx);
 
 /* Starts delivery of the request body after the handler's first read. Sends
    `100 Continue` first when the request expects it. Returns 0 when delivery

@@ -166,7 +166,8 @@
                                        [:expire-at :long]
                                        [:cb :pointer]]]]
             [:clients [:struct [[:next :pointer]
-                                [:prev :pointer]]]]]])
+                                [:prev :pointer]]]]
+            [:upload-client :pointer]]])
 
 (def ffi-clj-h2o-flat-globalconf-t
   [:struct [[:has_server_name :int]

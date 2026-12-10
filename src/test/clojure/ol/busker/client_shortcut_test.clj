@@ -20,7 +20,7 @@
    [java.net Socket]
    [java.nio.file Files]
    [java.nio.file.attribute FileAttribute]
-   [java.util.concurrent.atomic AtomicLong AtomicReference]))
+   [java.util.concurrent.atomic AtomicInteger AtomicLong AtomicReference]))
 
 (set! *warn-on-reflection* true)
 
@@ -170,6 +170,8 @@
          :status (parse-long out)
          :headers (read-headers head-file)
          :head-length (.length head-file)
+         :continues (when (.exists head-file)
+                      (count (re-seq #"(?m)^HTTP/\S+ 100(?:\s|$)" (slurp head-file))))
          :length (alength body)
          :sha256 (sha256 body)})
       (finally
@@ -242,6 +244,59 @@
                  (select-keys (fetch [:http :h1] (:ports px) (str "/read-first/cl/" body-size))
                               [:exit :status :length])))
           (is (pos? (.get jvm-bytes))))))))
+
+(deftest streams-both-bodies-in-c-while-rewriting-the-head
+  (let [n (* 4 body-size)
+        handoff (atom nil)]
+    (with-jvm-body-bytes [jvm-bytes]
+      (with-servers [up (start-raw-upstream!
+                         (fn [_ ^OutputStream out ^Socket socket]
+                           (let [in (.getInputStream socket)
+                                 first-byte (.read in)]
+                             (write-ascii out (str "HTTP/1.1 200 OK\r\nContent-Length: " n
+                                                   "\r\nX-Up: discard\r\nConnection: close\r\n\r\n"))
+                             (.write out first-byte)
+                             (when (deref @handoff 5000 nil)
+                               (let [buf (byte-array 65536)]
+                                 (loop [left (dec n)]
+                                   (when (pos? left)
+                                     (let [len (.readNBytes in buf 0 (int (min left (alength buf))))]
+                                       (when (pos? len)
+                                         (.write out buf 0 len)
+                                         (recur (- left len))))))))
+                             (.close socket)))
+                         :drain-body? false)
+                     px (start-server!
+                         (fn [req]
+                           (let [resp (client/request req {:url (str "http://127.0.0.1:" (raw-port up))
+                                                           :method :post
+                                                           :body (:body req)})
+                                 call (call-of resp)]
+                             (deliver @handoff {:upload (:upload call)
+                                                :active (.get ^AtomicInteger (:active-uploads (:registry call)))})
+                             (-> resp
+                                 (assoc :status 203)
+                                 (update :headers dissoc "x-up")
+                                 (assoc-in [:headers "x-served-by"] "busker")))))]
+        (let [^File file (.toFile (Files/createTempFile "native-upload" ".bin" (make-array FileAttribute 0)))
+              expected-sha (pattern-sha256 n)]
+          (try
+            (with-open [out (io/output-stream file)]
+              (write-pattern! out n (AtomicLong.)))
+            (doseq [protocol protocols]
+              (testing (str protocol)
+                (reset! handoff (promise))
+                (let [{:keys [headers] :as resp}
+                      (fetch protocol (:ports px) "/" :args ["-X" "POST" "--data-binary" (str "@" file)
+                                                             "-H" "Expect: 100-continue"])]
+                  (is (= {:exit 0 :status 203 :length n :sha256 expected-sha
+                          :served-by "busker" :x-up nil :continues 1}
+                         (assoc (select-keys resp [:exit :status :length :sha256 :continues])
+                                :served-by (get headers "x-served-by") :x-up (get headers "x-up"))))
+                  (is (= {:upload nil :active 0} (deref @handoff 1000 :no-head))))))
+            (finally
+              (.delete file))))
+        (is (zero? (.get jvm-bytes)) "no response body byte entered the JVM")))))
 
 (deftest checks-framing-before-the-head
   (with-servers [up (start-pattern-upstream!)
