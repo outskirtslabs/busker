@@ -47,9 +47,9 @@ A Busker server may have several draining generations at once.
 Avoid: Old server, dead generation
 
 `Reload`:
-A serialized attempt to replace the active generation from a new config.
-A reload activates a prepared candidate, reports an unchanged config, or fails while preserving the active generation.
-Avoid: Restart, in-place mutation
+A serialized attempt to apply a new config to a running Busker server.
+A reload reports an unchanged config, updates the active generation in place when every change fits the differential allowlist (such as `:handler` or replacing an existing `:on-log`), activates a prepared candidate generation for structural changes, or fails while preserving the active generation.
+Avoid: Restart
 
 ### Network ingress
 

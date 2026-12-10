@@ -321,18 +321,19 @@
         server (runtime/start! (server-config port "old"))]
     (try
       (is (zero? (:exit (util/wait-for-curl-ready! :http :h1 port "/" :max-time 2))))
-      (let [old (active-instance server)]
+      (let [old (active-instance server)
+            next-config (server-config port "new" :server-name "new")]
         (fail-idle-worker! old 0)
         (is (= "old" (body port)))
         (let [logged_ (atom [])]
           (with-redefs [trove/*log-fn* (fn [_ns _coords _level id _lazy] (swap! logged_ conj id))]
-            (is (= :activated (runtime/reload! server (server-config port "new" :server-name "new")))))
+            (is (= :activated (runtime/reload! server next-config))))
           (is (not-any? #{::runtime/stop-accepting-failed} @logged_)
               "the reload does not wait for the failed worker to stop accepting"))
         (is (= ["new" "new" "new" "new"] (vec (repeatedly 4 #(body port)))))
         (is (eventually #(empty? (:draining @(:busker/state server)))))
         (is (= :stopped (generation/phase old)))
-        (is (= :unchanged (runtime/reload! server (server-config port "new" :server-name "new")))))
+        (is (= :unchanged (runtime/reload! server next-config))))
       (finally
         (is (nil? (runtime/stop! server)))))
     (is (= :stopped (:phase (runtime/state server))))
@@ -340,14 +341,15 @@
 
 (deftest reload-with-the-same-configuration-replaces-a-generation-with-a-failed-worker-test
   (let [port (util/free-port)
-        server (runtime/start! (server-config port "same"))]
+        same-config (server-config port "same")
+        server (runtime/start! same-config)]
     (try
       (is (zero? (:exit (util/wait-for-curl-ready! :http :h1 port "/" :max-time 2))))
       (let [old (active-instance server)]
         (fail-idle-worker! old 0)
-        (is (= :activated (runtime/reload! server (server-config port "same"))))
+        (is (= :activated (runtime/reload! server same-config)))
         (is (not (identical? old (active-instance server))))
-        (is (= :unchanged (runtime/reload! server (server-config port "same"))))
+        (is (= :unchanged (runtime/reload! server same-config)))
         (is (= "same" (body port)))
         (is (eventually #(= :stopped (generation/phase old)))))
       (finally
@@ -360,19 +362,20 @@
                   clave-adapter/stop! (fn [cert-runtime]
                                         (swap! stopped-runtimes_ conj (:runtime-id cert-runtime)))]
       (let [server (runtime/start! (server-config port "old"))
-            old (active-instance server)]
+            old (active-instance server)
+            next-config (managed-config port "new")]
         (try
           (is (zero? (:exit (util/wait-for-curl-ready! :http :h1 port "/" :max-time 2))))
           (with-redefs [generation/await-stop-accepting!
                         (fn [_] (throw (ex-info "simulated drain failure" {})))]
-            (is (= :activated (runtime/reload! server (managed-config port "new")))))
+            (is (= :activated (runtime/reload! server next-config))))
           (let [{:keys [active]} @(:busker/state server)]
             (is (= 2 (:generation-id active)))
             (is (= :running (generation/phase (:instance active)))))
           (is (= "new" (body port)))
           (is (eventually #(empty? (:draining @(:busker/state server)))))
           (is (= :stopped (generation/phase old)))
-          (is (= :unchanged (runtime/reload! server (managed-config port "new"))))
+          (is (= :unchanged (runtime/reload! server next-config)))
           (finally
             (is (nil? (runtime/stop! server)))))
         (is (= 1 (count @stopped-runtimes_)))

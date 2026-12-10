@@ -115,8 +115,13 @@
            snapshot (config/normalized-snapshot user-config)]
        {:compiled-config compiled-config
         :snapshot snapshot
+        :comparison-snapshot (config/comparison-snapshot user-config)
         :cert-plan (clave-adapter/build-managed-plan snapshot)
         :ticket-policy (memory-ticket-policy compiled-config)}))
+
+   :apply-in-place
+   (fn [_ {:keys [instance]} compiled-config plan]
+     (generation/apply-in-place! instance compiled-config plan))
 
    :start-cert-runtime
    (fn [_ plan]
@@ -252,7 +257,8 @@
   [{:keys [busker/state]} user-config opts]
   (let [{:keys [active] :as observed} @state
         snapshot (try
-                   {:snapshot (config/normalized-snapshot user-config)}
+                   {:snapshot (config/normalized-snapshot user-config)
+                    :comparison-snapshot (config/comparison-snapshot user-config)}
                    (catch Throwable t
                      {:snapshot-error t}))]
     (result!

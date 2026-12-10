@@ -12,14 +12,16 @@
 (defn- generation
   "A fake generation entry. Keywords are interned, so services compare by identity."
   [id & {:as more}]
-  (merge {:generation-id id
-          :config {:version id}
-          :cert-plan [:plan id]
-          :ticket-policy [:policy id]
-          :instance (keyword (str "instance-" id))
-          :cert-automation (keyword (str "cert-" id))
-          :memory-ticket-service (keyword (str "tickets-" id))}
-         more))
+  (let [cfg (get more :config {:version id})]
+    (merge {:generation-id id
+            :config cfg
+            :comparison-snapshot (get more :comparison-snapshot cfg)
+            :cert-plan [:plan id]
+            :ticket-policy [:policy id]
+            :instance (keyword (str "instance-" id))
+            :cert-automation (keyword (str "cert-" id))
+            :memory-ticket-service (keyword (str "tickets-" id))}
+           more)))
 
 (defn- parts
   "Returns the instance and the services of `generation`."
@@ -134,12 +136,16 @@
           (case type
             :swap (let [state (apply a (:state w) more)] [(set-state w state) {:value state}])
             :compile-config [w {:value (assoc (select-keys c [:cert-plan :ticket-policy])
-                                              :snapshot (:config c) :compiled-config :compiled)}]
+                                              :snapshot (:config c)
+                                              :comparison-snapshot (:comparison-snapshot c)
+                                              :compiled-config :compiled)}]
             :start-cert-runtime (start w (:cert-automation c))
             :start-ticket-service (start w (:memory-ticket-service c))
             :start-generation (start w (:instance c))
             :retire [(assoc-in w [:drains (:generation-id a)] (rt/begin-drain a))
                      {:value [:drain (:generation-id a)]}]
+            :apply-in-place [(update w :in-place-applies (fnil conj []) [a (first more) (second more)])
+                             {:value nil}]
             [w {:value nil}]))))))
 
 (defn- advance
@@ -183,8 +189,12 @@
           {[kind result] :action :as progress}
           (case op
             :start (rt/begin-start)
-            :reload (rt/begin-reload (merge {:state state :snapshot (:config (:active state))}
-                                            observation))
+            :reload (let [snap (get observation :snapshot (:config (:active state)))
+                          comp-snap (get observation :comparison-snapshot snap)]
+                      (rt/begin-reload (merge {:state state
+                                               :snapshot snap
+                                               :comparison-snapshot comp-snap}
+                                              observation)))
             :stop (rt/begin-stop state))]
       (end-op (assoc w :ops more :op op) progress (when (= :done kind) result)))))
 
@@ -541,3 +551,64 @@
     (is (= {:error cause :suppressed []} (:result w)))
     (is (= [:instance-1] (:generation-stops w)))
     (is (= {:cert-1 1 :tickets-1 1} (frequencies (:stops w))))))
+
+;; In-place reload rows
+
+(defn- in-place-running
+  [config]
+  (rt/initial-state (generation 1 :config config) :pool))
+
+(deftest in-place-reload-updates-config-and-bumps-revision-without-new-generation-test
+  (let [cfg-1 {:dispatch {:app {:handler 'ns/a :on-log 'ns/log-a}}}
+        cfg-2 {:dispatch {:app {:handler 'ns/b :on-log 'ns/log-b}}}
+        cfg-3 {:dispatch {:app {:handler 'ns/c :on-log 'ns/log-b}}}
+        w1 (run-op (world (in-place-running cfg-1)
+                          :candidate (generation 2 :config cfg-2))
+                   :reload :snapshot cfg-2)
+        w2 (run-op (assoc w1 :candidate (generation 2 :config cfg-3))
+                   :reload :snapshot cfg-3)]
+    (is (= {:value :activated} (:result w1)))
+    (is (= 1 (get-in w1 [:state :active :generation-id])))
+    (is (= 1 (get-in w1 [:state :active :revision])))
+    (is (= cfg-2 (get-in w1 [:state :config])))
+    (is (= cfg-2 (get-in w1 [:state :active :config])))
+    (is (= [] (get-in w1 [:state :draining])))
+    (is (= [] (:starts w1)))
+    (is (= 1 (count (:in-place-applies w1))))
+    (is (= {:mode :in-place :changes {:handlers #{:app} :on-logs #{:app}}}
+           (nth (first (:in-place-applies w1)) 2)))
+    (is (= {:value :activated} (:result w2)))
+    (is (= 1 (get-in w2 [:state :active :generation-id])))
+    (is (= 2 (get-in w2 [:state :active :revision])))
+    (is (= cfg-3 (get-in w2 [:state :config])))))
+
+(deftest in-place-reload-validation-failure-skips-apply-and-keeps-state-test
+  (let [cfg-1 {:dispatch {:app {:handler 'ns/a}}}
+        cfg-2 {:dispatch {:app {:handler 'ns/b}}}
+        cause (err {:errors [{:error :invalid}]})
+        initial (in-place-running cfg-1)
+        w (run-op (world initial :script {:compile-config {:error cause}})
+                  :reload :snapshot cfg-2)
+        e (:error (:result w))]
+    (is (= "Reload failed" (ex-message e)))
+    (is (= :reload-failed (:reason (ex-data e))))
+    (is (= :validation (:stage (ex-data e))))
+    (is (= "Failed to compile generation config" (ex-message (ex-cause e))))
+    (is (identical? cause (ex-cause (ex-cause e))))
+    (is (nil? (:in-place-applies w)))
+    (is (= initial (:state w)))))
+
+(deftest in-place-reload-apply-failure-keeps-active-state-untouched-test
+  (let [cfg-1 {:dispatch {:app {:handler 'ns/a}}}
+        cfg-2 {:dispatch {:app {:handler 'ns/b}}}
+        cause (err)
+        initial (in-place-running cfg-1)
+        w (run-op (world initial
+                         :candidate (generation 2 :config cfg-2)
+                         :script {:apply-in-place {:error cause}})
+                  :reload :snapshot cfg-2)
+        e (:error (:result w))]
+    (is (= "Reload failed" (ex-message e)))
+    (is (= {:reason :reload-failed :stage :activation} (ex-data e)))
+    (is (identical? cause (ex-cause e)))
+    (is (= initial (:state w)))))

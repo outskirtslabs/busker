@@ -195,12 +195,13 @@
 
 (defn on-request
   "Starts the Ring handler of the request whose native context is
-  `req-ctx-ptr`. `route-handlers` has the Ring handler of each route index."
-  [^ExecutorService executor close-callback-dispatch config route-handlers req-ctx-ptr]
+  `req-ctx-ptr`. `route-dispatch_` is an AtomicReference holding
+  `{:handlers [...] :on-logs {...}}`."
+  [^ExecutorService executor close-callback-dispatch config ^AtomicReference route-dispatch_ req-ctx-ptr]
   (try
     (let [req-ctx (h2o/copy-request-context req-ctx-ptr)
           entrypoint (request-entrypoint config (:entrypoint req-ctx))
-          ring-handler (get route-handlers (:route-index req-ctx))]
+          ring-handler (get (:handlers (.get route-dispatch_)) (:route-index req-ctx))]
       (cond
         (not (pi/running? (worker-context/get-current-worker)))
         h2o/CLJ_HANDLER_SHUTTING_DOWN

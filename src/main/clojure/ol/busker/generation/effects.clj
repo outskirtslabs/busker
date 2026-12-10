@@ -274,13 +274,11 @@
   the client `SSL_CTX` of its trust policy in `ssl-ctxs`. Returns the handler
   pointers of the Ring paths, the route counters and the hosts array of each
   entrypoint."
-  [arena config-ptr flat-config-ptr request-callbacks close-callback-dispatch ssl-ctxs config]
+  [arena config-ptr flat-config-ptr request-callbacks close-callback-dispatch ssl-ctxs route-dispatch_ config]
   (let [{:keys [route-ids route-headers route-internal? challenge-index hostconfs entrypoints]} (config/route-table config)
         route-proxies (config/route-proxies config)
-        on-logs (into {}
-                      (keep-indexed (fn [i on-log] (when on-log [(nth route-ids i) on-log])))
-                      (config/route-on-logs config))
-        log-callback (route-log/create-callback arena route-ids on-logs close-callback-dispatch)
+        on-logs (:on-logs (.get ^AtomicReference route-dispatch_))
+        log-callback (route-log/create-callback arena route-ids route-dispatch_ close-callback-dispatch)
         header-commands (mapv #(route-path/create-header-commands arena %) route-headers)
         route-metrics (route-path/create-route-metrics arena (count route-ids))
         hostconf-ptrs (mapv #(register-hostconf config-ptr %) hostconfs)
@@ -318,7 +316,7 @@
                              entrypoints)}))
 
 (defn- acquire-config
-  [{::g/keys [arena executor close-callback-executor route-handlers config max-connections] :as g} _]
+  [{::g/keys [arena executor close-callback-executor route-dispatch_ config max-connections] :as g} _]
   (h2o/conn-limit-set-max max-connections)
   (let [config-ptr (mem/alloc arena (h2o/globalconf-size))
         flat-config-ptr (mem/alloc arena h2o/ffi-clj-h2o-flat-globalconf-t)
@@ -332,7 +330,7 @@
             on-request-cb (fn [req-ctx-ptr]
                             (try
                               (request/on-request executor close-callback-dispatch config
-                                                  route-handlers req-ctx-ptr)
+                                                  route-dispatch_ req-ctx-ptr)
                               (catch Throwable t
                                 (request/request-callback-failed! ::request/request-callback-failed t)
                                 h2o/CLJ_HANDLER_OVERLOADED)))
@@ -345,7 +343,7 @@
                (native-proxy/configure-global! config-ptr proxy-defaults
                                                (ssl-ctxs (:tls proxy-defaults)))
                (register-routes arena config-ptr flat-config-ptr request-callbacks
-                                close-callback-dispatch ssl-ctxs config)))]
+                                close-callback-dispatch ssl-ctxs route-dispatch_ config)))]
         (assoc g
                ::g/config-ptr config-ptr
                ::g/entrypoint-hosts entrypoint-hosts

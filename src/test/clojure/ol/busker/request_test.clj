@@ -50,7 +50,8 @@
                         (reset! installed_ [module-id request-seq])
                         1)]
           (is (= h2o/CLJ_HANDLER_OK
-                 (request/on-request executor identity config [identity] ffi/null)))
+                 (request/on-request executor identity config
+                                     (AtomicReference. {:handlers [identity] :on-logs {}}) ffi/null)))
           (let [[module-id request-seq] @installed_
                 [req _] (callback-dispatch/entry dispatch module-id request-seq)]
             (is (= {:worker worker
@@ -82,7 +83,8 @@
                     (doto (ffi/alloc arena h2o/ffi-clj-req-ctx-t)
                       (ffi/write (ffi/place h2o/ffi-clj-req-ctx-t [:meta :connection_id]) id)))
           on-request (fn [ctx-ptr]
-                       (request/on-request executor identity config [identity] ctx-ptr))]
+                       (request/on-request executor identity config
+                                           (AtomicReference. {:handlers [identity] :on-logs {}}) ctx-ptr))]
       (with-redefs [pi/running? (constantly true)
                     worker-context/get-current-worker (constantly worker)
                     h2o/copy-request-context (constantly {:has-body 0 :entrypoint 0 :route-index 0})
@@ -111,7 +113,7 @@
                                           (swap! logged_ conj [level id (:data (force lazy_))]))]
                  (request/on-request executor identity
                                      {:entrypoints {:http {} :admin {}}}
-                                     [identity] ffi/null)))
+                                     (AtomicReference. {:handlers [identity] :on-logs {}}) ffi/null)))
             (str "index " index))
         (is (= [[:error ::request/unknown-entrypoint {:index index}]] @logged_))
         (is (= [0 0] [@executed_ @installed_]))))))
@@ -130,7 +132,7 @@
              (binding [trove/*log-fn* (fn [_ns _coords level id lazy_]
                                         (swap! logged_ conj [level id (:data (force lazy_))]))]
                (request/on-request executor identity {:entrypoints {:http {}}}
-                                   [identity] ffi/null))))
+                                   (AtomicReference. {:handlers [identity] :on-logs {}}) ffi/null))))
       (is (= [[:error ::request/unknown-route {:index 1}]] @logged_))
       (is (= [0 0] [@executed_ @installed_])))))
 

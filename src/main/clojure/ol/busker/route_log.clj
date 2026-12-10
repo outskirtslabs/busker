@@ -15,7 +15,9 @@
    [babashka.ffi :as ffi]
    [ol.busker.native.route-path :as route-path]
    [ol.busker.request :as request]
-   [taoensso.trove :as trove]))
+   [taoensso.trove :as trove])
+  (:import
+   [java.util.concurrent.atomic AtomicReference]))
 
 (set! *warn-on-reflection* true)
 
@@ -29,24 +31,26 @@
 
 (defn on-log-event!
   "The log upcall: copies the event at `event-ptr` and gives the call of the
-  `:on-log` of its route, from `on-logs` keyed by route id, to `dispatch`.
-  Never throws, since it returns to native code."
-  [route-ids on-logs dispatch event-ptr]
+  `:on-log` of its route, from `route-dispatch_` (an AtomicReference holding
+  `{:handlers [...] :on-logs {...}}`), to `dispatch`. Never throws, since it
+  returns to native code."
+  [route-ids ^AtomicReference route-dispatch_ dispatch event-ptr]
   (try
     (let [event (route-path/read-log-event event-ptr route-ids)]
-      (when-let [on-log (get on-logs (:route-id event))]
+      (when-let [on-log (get (:on-logs (.get route-dispatch_)) (:route-id event))]
         (dispatch #(run-on-log! on-log event))))
     (catch Throwable t
       (request/request-callback-failed! ::log-callback-failed t))))
 
 (defn create-callback
   "Returns the log upcall stub in `arena` for the routes of `route-ids` with
-  an `:on-log` in `on-logs`, keyed by route id, or NULL when `on-logs` is
-  empty. `dispatch` runs a task on a virtual thread."
-  [arena route-ids on-logs dispatch]
-  (if (empty? on-logs)
+  an `:on-log` in `route-dispatch_` (an AtomicReference holding
+  `{:handlers [...] :on-logs {...}}`), or NULL when `:on-logs` is empty.
+  `dispatch` runs a task on a virtual thread."
+  [arena route-ids ^AtomicReference route-dispatch_ dispatch]
+  (if (empty? (:on-logs (.get route-dispatch_)))
     ffi/null
     (route-path/create-log-callback
      arena
      (fn route-log-callback [event-ptr]
-       (on-log-event! route-ids on-logs dispatch event-ptr)))))
+       (on-log-event! route-ids route-dispatch_ dispatch event-ptr)))))

@@ -13,7 +13,9 @@
   values. The core compares entries by `:generation-id` and services by
   identity. A new entry reuses a service of the old one when it has the same
   `:cert-plan` or `:ticket-policy`. `[:swap f & args]` asks the shell to
-  `swap!` the state atom with `f`. Its outcome value is the new state.")
+  `swap!` the state atom with `f`. Its outcome value is the new state."
+  (:require
+   [ol.busker.lifecycle.diff :as diff]))
 
 (set! *warn-on-reflection* true)
 
@@ -35,6 +37,19 @@
       (assoc :config (:config candidate) :active candidate)
       (update :next-generation-id inc)
       (update :draining conj active)))
+
+(defn publish-in-place
+  "Updates the active generation's `:config`, `:comparison-snapshot`, and
+  monotonic `:revision` while keeping its `:generation-id`."
+  [state snapshot comparison-snapshot]
+  (-> state
+      (assoc :config snapshot)
+      (update :active
+              (fn [active]
+                (-> active
+                    (assoc :config snapshot
+                           :comparison-snapshot comparison-snapshot)
+                    (update :revision (fnil inc 0)))))))
 
 (defn begin-stopping
   "Sets the phase to `:stopping` and puts the active generation on the draining list."
@@ -174,12 +189,13 @@
   (build {:op :start} 1))
 
 (defn begin-reload
-  "Returns the progress of a reload from the observation `{:state s :snapshot c
-  :snapshot-error t :force? b :failed-worker? b}`. `:snapshot` is the
-  normalized next configuration, or `:snapshot-error` is the error that its
-  normalization threw. `:failed-worker?` tells if a worker of the active
-  generation has failed."
-  [{:keys [state snapshot snapshot-error force? failed-worker?]}]
+  "Returns the progress of a reload from the observation `{:state s
+  :comparison-snapshot m :snapshot-error t :force? b :failed-worker? b}`.
+  `:comparison-snapshot` is the normalized comparison snapshot of the next
+  configuration, or `:snapshot-error` is the error that its normalization
+  threw. `:failed-worker?` tells if a worker of the active generation has
+  failed."
+  [{:keys [state comparison-snapshot snapshot-error force? failed-worker?]}]
   (let [{:keys [phase active next-generation-id]} state
         progress {:op :reload :old active}]
     (cond
@@ -189,11 +205,15 @@
       snapshot-error
       (done progress (reload-failure snapshot-error :validation))
 
-      (and (not force?) (not failed-worker?) (= snapshot (:config active)))
-      (done progress {:value :unchanged})
-
       :else
-      (build progress next-generation-id))))
+      (let [plan (diff/classify {:old-comparison (:comparison-snapshot active)
+                                 :new-comparison comparison-snapshot
+                                 :force? force?
+                                 :failed-worker? failed-worker?})]
+        (case (:mode plan)
+          :unchanged (done progress {:value :unchanged})
+          :in-place (go (assoc progress :plan plan) :compile-in-place [:compile-config])
+          :full-generation (build progress next-generation-id))))))
 
 (defn begin-stop
   "Returns the progress of a server stop of `state`."
@@ -299,10 +319,36 @@
       (discard progress (wrap-error "Failed to compile generation config" {} :validation error))
       (start-cert-runtime (-> progress
                               (assoc :compiled-config (:compiled-config value))
-                              (update :candidate assoc
-                                      :config (:snapshot value)
-                                      :cert-plan (:cert-plan value)
-                                      :ticket-policy (:ticket-policy value)))))
+                              (update :candidate
+                                      (fn [candidate]
+                                        (assoc candidate
+                                               :config (:snapshot value)
+                                               :comparison-snapshot (:comparison-snapshot value)
+                                               :cert-plan (:cert-plan value)
+                                               :ticket-policy (:ticket-policy value)))))))
+
+    :compile-in-place
+    (if error
+      (done progress (reload-failure (wrap-error "Failed to compile generation config"
+                                                 {} :validation error)
+                                     :validation))
+      (go (assoc progress
+                 :compiled-config (:compiled-config value)
+                 :next-snapshot (:snapshot value)
+                 :next-comparison-snapshot (:comparison-snapshot value))
+          :apply-in-place
+          [:apply-in-place old (:compiled-config value) (:plan progress)]))
+
+    :apply-in-place
+    (if error
+      (done progress (reload-failure error))
+      (go progress :publish-in-place
+          [:swap publish-in-place (:next-snapshot progress) (:next-comparison-snapshot progress)]))
+
+    :publish-in-place
+    (if error
+      (done progress (reload-failure error))
+      (done progress {:value :activated}))
 
     :start-cert
     (if error

@@ -256,14 +256,21 @@
       (finally
         (busker/stop! server)))))
 
-(deftest unchanged-reload-keeps-anonymous-on-log-test
-  (let [events_ (atom [])
+(deftest reload-replaces-anonymous-on-log-in-place-and-keeps-same-fn-unchanged-test
+  (let [events-a_ (atom [])
+        events-b_ (atom [])
+        log-a (collector events-a_)
+        log-b (collector events-b_)
         dispatch #(hash-map :app {:handler hello :on-log %})
-        [server ports] (start! (dispatch (collector events_)))]
+        [server ports] (start! (dispatch log-a))]
     (try
       (is (= :unchanged
-             (busker/reload! server (server-config ports (dispatch (fn [_] (throw (ex-info "unused" {}))))))))
+             (busker/reload! server (server-config ports (dispatch log-a)))))
       (curl-ok :http :h1 (:http ports) "/")
-      (is (= [:app] (mapv :route-id (await-events events_ 1))))
+      (is (= [:app] (mapv :route-id (await-events events-a_ 1))))
+      (is (= :activated
+             (busker/reload! server (server-config ports (dispatch log-b)))))
+      (curl-ok :http :h1 (:http ports) "/")
+      (is (= [:app] (mapv :route-id (await-events events-b_ 1))))
       (finally
         (busker/stop! server)))))

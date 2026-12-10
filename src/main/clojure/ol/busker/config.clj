@@ -574,30 +574,67 @@
                (mapcat entrypoint->listeners)
                (:entrypoints config))))
 
+(defn- normalized-base-config
+  [user-config]
+  (-> (base-config-with-defaults user-config)
+      config->listeners
+      (dissoc :buffer-pool)))
+
 (defn normalized-snapshot
   "Return the normalized pure-data config snapshot for `user-config`.
 
   The snapshot applies Busker defaults, expands listeners, and strips
   runtime objects such as storage instances and direct callable values."
   [user-config]
-  (let [config (-> (base-config-with-defaults user-config)
-                   config->listeners
-                   (dissoc :buffer-pool))]
-    (walk/postwalk
-     (fn [value]
-       (cond
-         (var? value)
-         (symbol value)
+  (walk/postwalk
+   (fn [value]
+     (cond
+       (var? value)
+       (symbol value)
 
-         (callable-value? value)
-         callable-placeholder
+       (callable-value? value)
+       callable-placeholder
 
-         (satisfies? storage/Storage value)
-         storage-placeholder
+       (satisfies? storage/Storage value)
+       storage-placeholder
 
-         :else
-         value))
-     config)))
+       :else
+       value))
+   (normalized-base-config user-config)))
+
+(deftype ^:private IdentityRef [value]
+  Object
+  (equals [_ other]
+    (and (instance? IdentityRef other)
+         (identical? value (.-value ^IdentityRef other))))
+  (hashCode [_]
+    (System/identityHashCode value)))
+
+(defn- comparison-walk
+  [value]
+  (cond
+    (var? value) (symbol value)
+    (satisfies? storage/Storage value) (->IdentityRef value)
+    (callable-value? value) (->IdentityRef value)
+    :else (walk/walk comparison-walk identity value)))
+
+(defn comparison-snapshot
+  "Return the normalized comparison snapshot for `user-config`.
+
+  Like [[normalized-snapshot]], applies defaults and converts vars to
+  qualified symbols, while wrapping direct callable values and storage
+  instances in identity comparators before traversing them so reload
+  classification detects distinct callable and storage objects even when
+  records share equal fields."
+  [user-config]
+  (comparison-walk (normalized-base-config user-config)))
+
+(defn without-dispatch-callables
+  "Returns compiled `config` without the initial dispatch handler and logger
+  references, so replacing them on an in-place reload allows old closures to
+  be collected."
+  [config]
+  (dissoc config :dispatch ::route-handlers ::route-on-logs))
 
 (def ^:private entrypoint-ids-key
   ::entrypoint-ids)

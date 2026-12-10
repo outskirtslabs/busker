@@ -426,14 +426,29 @@
 
 ;;; Generation
 
+(defn- build-route-handlers
+  [compiled-config cert-runtime]
+  (cond-> (config/route-handlers compiled-config)
+    (:challenge-index (config/route-table compiled-config))
+    (conj (clave-adapter/challenge-handler cert-runtime))))
+
+(defn- build-on-logs
+  [compiled-config]
+  (let [route-ids (:route-ids (config/route-table compiled-config))]
+    (into {}
+          (keep-indexed (fn [i on-log]
+                          (when on-log
+                            [(nth route-ids i) on-log])))
+          (config/route-on-logs compiled-config))))
+
 (defn- prepare-generation-state
   [compiled-config cert-runtime listener-pool generation-id memory-ticket-service]
-  (let [{:keys [n-workers max-connections]} compiled-config]
-    {::route-handlers (cond-> (config/route-handlers compiled-config)
-                        (:challenge-index (config/route-table compiled-config))
-                        (conj (clave-adapter/challenge-handler cert-runtime)))
+  (let [{:keys [n-workers max-connections]} compiled-config
+        initial-dispatch {:handlers (build-route-handlers compiled-config cert-runtime)
+                          :on-logs (build-on-logs compiled-config)}]
+    {::route-dispatch_ (AtomicReference. initial-dispatch)
      ::generation-id generation-id
-     ::config compiled-config
+     ::config (config/without-dispatch-callables compiled-config)
      ::cert-runtime cert-runtime
      ::memory-ticket-service memory-ticket-service
      ::listener-pool listener-pool
@@ -639,6 +654,46 @@
   its memory."
   [{::keys [config route-metrics]}]
   (route-metrics/snapshot (:route-ids (config/route-table config)) route-metrics))
+
+(defn apply-in-place!
+  "Applies the in-place `plan` from `compiled-config` to the running
+  `generation` without replacing workers or listeners. Validates route-id
+  order, challenge index, handler count, and on-log route keys before
+  publishing the new `{:handlers ... :on-logs ...}` revision in one atomic
+  reference update."
+  [{::keys [config cert-runtime route-dispatch_] :as generation}
+   compiled-config
+   {:keys [changes]}]
+  (let [old-table (config/route-table config)
+        new-table (config/route-table compiled-config)]
+    (when (not= (:route-ids old-table) (:route-ids new-table))
+      (throw (ex-info "In-place reload route order mismatch"
+                      {:old-route-ids (:route-ids old-table)
+                       :new-route-ids (:route-ids new-table)})))
+    (when (not= (:challenge-index old-table) (:challenge-index new-table))
+      (throw (ex-info "In-place reload challenge index mismatch"
+                      {:old-challenge-index (:challenge-index old-table)
+                       :new-challenge-index (:challenge-index new-table)})))
+    (let [{old-handlers :handlers old-on-logs :on-logs} (.get ^AtomicReference route-dispatch_)
+          new-handlers (if (seq (:handlers changes))
+                         (let [hs (build-route-handlers compiled-config cert-runtime)]
+                           (when (not= (count old-handlers) (count hs))
+                             (throw (ex-info "In-place reload handler count mismatch"
+                                             {:old-count (count old-handlers)
+                                              :new-count (count hs)})))
+                           hs)
+                         old-handlers)
+          new-on-logs (if (seq (:on-logs changes))
+                        (let [logs (build-on-logs compiled-config)]
+                          (when (not= (set (keys old-on-logs)) (set (keys logs)))
+                            (throw (ex-info "In-place reload on-log route set mismatch"
+                                            {:old-routes (set (keys old-on-logs))
+                                             :new-routes (set (keys logs))})))
+                          logs)
+                        old-on-logs)]
+      (.set ^AtomicReference route-dispatch_ {:handlers new-handlers
+                                              :on-logs new-on-logs})
+      generation)))
 
 (defn begin-stop!
   "Stops `generation` accepting new work, once. Returns `generation`."
