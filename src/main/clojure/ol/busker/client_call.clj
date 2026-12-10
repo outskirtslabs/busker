@@ -188,7 +188,147 @@
 (defn- call-of ^ClientCall [^Registry registry id]
   (.get ^HashMap (:calls registry) id))
 
-(declare upstream-body)
+(defn- send!
+  [^ClientCall call msg]
+  (when (= :closed (p/send-required-msg (:worker call) msg))
+    (throw (call-failure call "failed: its worker stopped"))))
+
+(defn- unwrap ^Throwable [^ExecutionException e]
+  (or (.getCause e) e))
+
+(defn- close-call!
+  "Stops `call` from the handler side without blocking on mailbox capacity.
+  Marks the call closed, stops any upload, queues it for the worker's next
+  safe point, and wakes the worker."
+  [^ClientCall call]
+  (.set ^AtomicBoolean (:closed?_ call) true)
+  (stop-upload! call)
+  (if (identical? (worker-context/get-current-worker) (:worker call))
+    (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
+                          (call-failure call "closed")))
+        (finish! (:registry call) call))
+    (when-not (identical? :released (.get ^AtomicReference (:phase_ call)))
+      (.add ^ConcurrentLinkedQueue (:pending-closes (:registry call)) call)
+      (try (p/wake (:worker call)) (catch Throwable _ nil)))))
+
+(defn- next-answer
+  "Asks the worker for the next body answer of `call` and parks for it:
+  bytes or `::eof`."
+  [^ClientCall call]
+  (when-let [^IOException err (.get ^AtomicReference (:terminal-error_ call))]
+    (throw err))
+  (let [answer (CompletableFuture.)]
+    (try
+      (send! call [:h2o/client-read call answer])
+      (.get answer)
+      (catch ExecutionException e
+        (let [cause (unwrap e)]
+          (throw (if (instance? IOException cause)
+                   cause
+                   (IOException. "Client call body failed" cause)))))
+      (catch InterruptedException _
+        (close-call! call)
+        (.interrupt (Thread/currentThread))
+        (throw (InterruptedIOException. "Client call body read interrupted"))))))
+
+(defn- claim-for-read!
+  [^AtomicReference consumption]
+  (loop []
+    (let [state (.get consumption)]
+      (case state
+        :jvm-stream nil
+        :unclaimed (when-not (.compareAndSet consumption :unclaimed :jvm-stream)
+                     (recur))
+        :closed (throw (IOException. "Stream closed"))
+        (throw (IOException. (str "The response body is " (name state))))))))
+
+(defn- upstream-body
+  "Returns the lazy body of `call`. Serializes concurrent readers with a lock
+  so at most one read is in flight on the worker at a time."
+  ^InputStream [^ClientCall call content-length]
+  (let [^AtomicReference consumption (:consumption_ call)
+        read-lock (ReentrantLock.)
+        chunk (volatile! nil)
+        offset (volatile! 0)
+        ;; nil, ::eof or the IOException that every later read throws
+        end (volatile! nil)
+        read-into
+        (fn [^bytes dst ^long off ^long len]
+          (Objects/requireNonNull dst "dst")
+          (Objects/checkFromIndexSize (int off) (int len) (alength dst))
+          (if (zero? len)
+            0
+            (do
+              (try
+                (.lockInterruptibly read-lock)
+                (catch InterruptedException _
+                  (.interrupt (Thread/currentThread))
+                  (throw (InterruptedIOException. "Client call body read interrupted"))))
+              (try
+                (claim-for-read! consumption)
+                (loop []
+                  (let [^bytes current @chunk
+                        at (long @offset)
+                        end-state @end]
+                    (cond
+                      (and current (< at (alength current)))
+                      (let [n (min len (- (alength current) at))]
+                        (System/arraycopy current at dst off n)
+                        (vreset! offset (+ at n))
+                        n)
+
+                      (identical? ::eof end-state) -1
+                      (some? end-state) (throw ^IOException end-state)
+
+                      :else
+                      (let [answer (try
+                                     (next-answer call)
+                                     (catch IOException e
+                                       (vreset! end e)
+                                       (throw e)))]
+                        (if (identical? ::eof answer)
+                          (vreset! end ::eof)
+                          (do (vreset! chunk answer)
+                              (vreset! offset 0)))
+                        (recur)))))
+                (finally
+                  (.unlock read-lock))))))]
+    (proxy [InputStream UpstreamBody] []
+      (read
+        ([]
+         (let [b (byte-array 1)]
+           (if (neg? (long (read-into b 0 1)))
+             -1
+             (bit-and 0xff (aget b 0)))))
+        ([b]
+         (Objects/requireNonNull b "b")
+         (read-into b 0 (alength ^bytes b)))
+        ([b off len]
+         (read-into b off len)))
+      (available []
+        (if (.tryLock read-lock)
+          (try
+            (let [^bytes current @chunk]
+              (if (and current (#{:unclaimed :jvm-stream} (.get consumption)))
+                (- (alength current) (long @offset))
+                0))
+            (finally
+              (.unlock read-lock)))
+          0))
+      (close []
+        (loop []
+          (let [state (.get consumption)]
+            (when (#{:unclaimed :jvm-stream} state)
+              (if (.compareAndSet consumption state :closed)
+                (do (close-call! call)
+                    (when (.tryLock read-lock)
+                      (try
+                        (vreset! chunk nil)
+                        (finally
+                          (.unlock read-lock)))))
+                (recur))))))
+      (call [] call)
+      (contentLength [] content-length))))
 
 (defn- header-map
   "Returns the Ring headers of `pairs`. A repeated name gets a vector of its
@@ -446,14 +586,6 @@
 
 ;;; Handler side
 
-(defn- send!
-  [^ClientCall call msg]
-  (when (= :closed (p/send-required-msg (:worker call) msg))
-    (throw (call-failure call "failed: its worker stopped"))))
-
-(defn- unwrap ^Throwable [^ExecutionException e]
-  (or (.getCause e) e))
-
 (defn new-call
   "Returns a client call of request `request-seq` of the dispatch module
   `module-id` on `worker`, with the encoded `request`."
@@ -467,21 +599,6 @@
                             (AtomicBoolean. false) (AtomicBoolean. false)
                             (AtomicReference.)))
                 (AtomicReference. :unclaimed)))
-
-(defn- close-call!
-  "Stops `call` from the handler side without blocking on mailbox capacity.
-  Marks the call closed, stops any upload, queues it for the worker's next
-  safe point, and wakes the worker."
-  [^ClientCall call]
-  (.set ^AtomicBoolean (:closed?_ call) true)
-  (stop-upload! call)
-  (if (identical? (worker-context/get-current-worker) (:worker call))
-    (do (settle! call (or (.get ^AtomicReference (:terminal-error_ call))
-                          (call-failure call "closed")))
-        (finish! (:registry call) call))
-    (when-not (identical? :released (.get ^AtomicReference (:phase_ call)))
-      (.add ^ConcurrentLinkedQueue (:pending-closes (:registry call)) call)
-      (try (p/wake (:worker call)) (catch Throwable _ nil)))))
 
 (def ^:private upload-chunk-max 65536)
 
@@ -584,37 +701,6 @@
       (stop-upload! call)
       (throw e))))
 
-(defn- next-answer
-  "Asks the worker for the next body answer of `call` and parks for it:
-  bytes or `::eof`."
-  [^ClientCall call]
-  (when-let [^IOException err (.get ^AtomicReference (:terminal-error_ call))]
-    (throw err))
-  (let [answer (CompletableFuture.)]
-    (try
-      (send! call [:h2o/client-read call answer])
-      (.get answer)
-      (catch ExecutionException e
-        (let [cause (unwrap e)]
-          (throw (if (instance? IOException cause)
-                   cause
-                   (IOException. "Client call body failed" cause)))))
-      (catch InterruptedException _
-        (close-call! call)
-        (.interrupt (Thread/currentThread))
-        (throw (InterruptedIOException. "Client call body read interrupted"))))))
-
-(defn- claim-for-read!
-  [^AtomicReference consumption]
-  (loop []
-    (let [state (.get consumption)]
-      (case state
-        :jvm-stream nil
-        :unclaimed (when-not (.compareAndSet consumption :unclaimed :jvm-stream)
-                     (recur))
-        :closed (throw (IOException. "Stream closed"))
-        (throw (IOException. (str "The response body is " (name state))))))))
-
 (defn shortcut-call
   "Returns the call whose response body is `body` when it is a call of
   request `request-seq` of the dispatch module `module-id` on `worker`, else
@@ -654,94 +740,6 @@
     (doseq [call calls]
       (when (.compareAndSet ^AtomicReference (:consumption_ call) :unclaimed :closed)
         (close-call! call)))))
-
-(defn- upstream-body
-  "Returns the lazy body of `call`. Serializes concurrent readers with a lock
-  so at most one read is in flight on the worker at a time."
-  ^InputStream [^ClientCall call content-length]
-  (let [^AtomicReference consumption (:consumption_ call)
-        read-lock (ReentrantLock.)
-        chunk (volatile! nil)
-        offset (volatile! 0)
-        ;; nil, ::eof or the IOException that every later read throws
-        end (volatile! nil)
-        read-into
-        (fn [^bytes dst ^long off ^long len]
-          (Objects/requireNonNull dst "dst")
-          (Objects/checkFromIndexSize (int off) (int len) (alength dst))
-          (if (zero? len)
-            0
-            (do
-              (try
-                (.lockInterruptibly read-lock)
-                (catch InterruptedException _
-                  (.interrupt (Thread/currentThread))
-                  (throw (InterruptedIOException. "Client call body read interrupted"))))
-              (try
-                (claim-for-read! consumption)
-                (loop []
-                  (let [^bytes current @chunk
-                        at (long @offset)
-                        end-state @end]
-                    (cond
-                      (and current (< at (alength current)))
-                      (let [n (min len (- (alength current) at))]
-                        (System/arraycopy current at dst off n)
-                        (vreset! offset (+ at n))
-                        n)
-
-                      (identical? ::eof end-state) -1
-                      (some? end-state) (throw ^IOException end-state)
-
-                      :else
-                      (let [answer (try
-                                     (next-answer call)
-                                     (catch IOException e
-                                       (vreset! end e)
-                                       (throw e)))]
-                        (if (identical? ::eof answer)
-                          (vreset! end ::eof)
-                          (do (vreset! chunk answer)
-                              (vreset! offset 0)))
-                        (recur)))))
-                (finally
-                  (.unlock read-lock))))))]
-    (proxy [InputStream UpstreamBody] []
-      (read
-        ([]
-         (let [b (byte-array 1)]
-           (if (neg? (long (read-into b 0 1)))
-             -1
-             (bit-and 0xff (aget b 0)))))
-        ([b]
-         (Objects/requireNonNull b "b")
-         (read-into b 0 (alength ^bytes b)))
-        ([b off len]
-         (read-into b off len)))
-      (available []
-        (if (.tryLock read-lock)
-          (try
-            (let [^bytes current @chunk]
-              (if (and current (#{:unclaimed :jvm-stream} (.get consumption)))
-                (- (alength current) (long @offset))
-                0))
-            (finally
-              (.unlock read-lock)))
-          0))
-      (close []
-        (loop []
-          (let [state (.get consumption)]
-            (when (#{:unclaimed :jvm-stream} state)
-              (if (.compareAndSet consumption state :closed)
-                (do (close-call! call)
-                    (when (.tryLock read-lock)
-                      (try
-                        (vreset! chunk nil)
-                        (finally
-                          (.unlock read-lock)))))
-                (recur))))))
-      (call [] call)
-      (contentLength [] content-length))))
 
 (defn content-length
   "Returns the decoded Content-Length of the response whose body is `body`,

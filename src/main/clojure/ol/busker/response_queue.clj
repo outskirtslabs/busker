@@ -39,11 +39,27 @@
 
 (set! *warn-on-reflection* true)
 
-(declare flush! close! fail! send-vecs on-stop emit-incremental! pending-work?)
-
 (defn open? [st] (:open? @(:state_ st)))
 (defn committed-head [st] (:head @(:state_ st)))
 (defn committed? [st] (some? (committed-head st)))
+
+(defn- ready-prefix [s]
+  (min (:consumed s) (:flush-prefix s)))
+
+(defn runnable?
+  "Returns true only for work that can run without a native proceed callback."
+  [st]
+  (let [s @(:state_ st)]
+    (boolean
+     (and (not (:cleaned? s)) (not (:native-stopped? s))
+          (not (:final-sent? s)) (nil? (:in-flight s))
+          (or (:aborted? s)
+              (some #(<= (:seq %) (ready-prefix s)) (:queued s))
+              (and (some? (:end-prefix s))
+                   (>= (:consumed s) (:end-prefix s))))))))
+
+(defn pending-work? [st]
+  (or (some? (:in-flight @(:state_ st))) (runnable? st)))
 
 (defn- work-map ^ConcurrentHashMap [st]
   (-> st :req :worker :callback-dispatch :streaming-work))
@@ -206,6 +222,52 @@
     (bbq/release! (:budget st) (:bytes record))
     (bp/release! (:buffer-pool st) (:block record))
     (notify-capacity! st)))
+
+(defn- release-native! [st flight result]
+  (doseq [record (:records flight)]
+    (when (compare-and-set! (:resource_ record) :native :released)
+      (bp/release! (:buffer-pool st) (:block record))))
+  (when-let [^Arena arena (:arena flight)] (.close arena))
+  (locking (:lock st)
+    (doseq [record (:records flight)
+            :when (:marker? record)]
+      (settle-locked! st (:receipt record) result)))
+  (notify-capacity! st))
+
+(defn- detach-pending! [st]
+  (locking (:lock st)
+    (let [s @(:state_ st)
+          records (into (vec (:queued s)) (vals (:unconsumed s)))]
+      (swap! (:state_ st) assoc :queued [] :unconsumed {})
+      records)))
+
+(defn fail!
+  "Stops admission and settles pending receipts after failure.
+  Discards queued records; an installed native send stays retained until a safe
+  non-final proceed or request cleanup. Private producers release on return.
+
+  | Option | Default | Meaning |
+  |--------|---------|---------|
+  | `:if-open?` | `false` | Apply an application failure only if admission is still open. |
+
+  Transport failures use the default even after graceful closure."
+  ([st cause] (fail! st cause {}))
+  ([st cause {:keys [if-open?]}]
+   (let [result (if cause {:status :failed :cause cause} {:status :closed})]
+     (when-some [changed? (locking (:lock st)
+                            (when (or (not if-open?) (open? st))
+                              (let [changed? (boolean (close-locked! st result))]
+                                (swap! (:state_ st) assoc :aborted? true :failure cause)
+                                changed?)))]
+       (doseq [record (detach-pending! st)] (release-record! st record))
+       (bp/untrack-pressure! (:buffer-pool st) (:drain-state_ st))
+       (notify-capacity! st)
+       (signal! st)
+       (when changed? (terminal-callback! st))))))
+
+(defn on-stop [st reason]
+  (fail! st (when (instance? Throwable reason) reason))
+  (locking (:lock st) (swap! (:state_ st) assoc :native-stopped? true)))
 
 (defn- accept-record!
   [st record receipt? end? flush?]
@@ -447,52 +509,6 @@
                 {:status :accepted :progress receipt})))
           (finally (release-producer! st)))))))
 
-(defn- release-native! [st flight result]
-  (doseq [record (:records flight)]
-    (when (compare-and-set! (:resource_ record) :native :released)
-      (bp/release! (:buffer-pool st) (:block record))))
-  (when-let [^Arena arena (:arena flight)] (.close arena))
-  (locking (:lock st)
-    (doseq [record (:records flight)
-            :when (:marker? record)]
-      (settle-locked! st (:receipt record) result)))
-  (notify-capacity! st))
-
-(defn- detach-pending! [st]
-  (locking (:lock st)
-    (let [s @(:state_ st)
-          records (into (vec (:queued s)) (vals (:unconsumed s)))]
-      (swap! (:state_ st) assoc :queued [] :unconsumed {})
-      records)))
-
-(defn fail!
-  "Stops admission and settles pending receipts after failure.
-  Discards queued records; an installed native send stays retained until a safe
-  non-final proceed or request cleanup. Private producers release on return.
-
-  | Option | Default | Meaning |
-  |--------|---------|---------|
-  | `:if-open?` | `false` | Apply an application failure only if admission is still open. |
-
-  Transport failures use the default even after graceful closure."
-  ([st cause] (fail! st cause {}))
-  ([st cause {:keys [if-open?]}]
-   (let [result (if cause {:status :failed :cause cause} {:status :closed})]
-     (when-some [changed? (locking (:lock st)
-                            (when (or (not if-open?) (open? st))
-                              (let [changed? (boolean (close-locked! st result))]
-                                (swap! (:state_ st) assoc :aborted? true :failure cause)
-                                changed?)))]
-       (doseq [record (detach-pending! st)] (release-record! st record))
-       (bp/untrack-pressure! (:buffer-pool st) (:drain-state_ st))
-       (notify-capacity! st)
-       (signal! st)
-       (when changed? (terminal-callback! st))))))
-
-(defn on-stop [st reason]
-  (fail! st (when (instance? Throwable reason) reason))
-  (locking (:lock st) (swap! (:state_ st) assoc :native-stopped? true)))
-
 (defn on-cleanup
   "Releases the final native send only after request-pool cleanup."
   [st]
@@ -541,24 +557,6 @@
           (fail! st t)
           (let [worker (-> st :req :worker)]
             (when-let [f (:on-native-failure! worker)] (f worker t))))))))
-
-(defn- ready-prefix [s]
-  (min (:consumed s) (:flush-prefix s)))
-
-(defn runnable?
-  "Returns true only for work that can run without a native proceed callback."
-  [st]
-  (let [s @(:state_ st)]
-    (boolean
-     (and (not (:cleaned? s)) (not (:native-stopped? s))
-          (not (:final-sent? s)) (nil? (:in-flight s))
-          (or (:aborted? s)
-              (some #(<= (:seq %) (ready-prefix s)) (:queued s))
-              (and (some? (:end-prefix s))
-                   (>= (:consumed s) (:end-prefix s))))))))
-
-(defn pending-work? [st]
-  (or (some? (:in-flight @(:state_ st))) (runnable? st)))
 
 (defn- refresh-tracking! [st]
   ;; Removal and producer registration share the response monitor.

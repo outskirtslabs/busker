@@ -34,8 +34,6 @@
 
 (defonce ^:private next-id_ (atom 0))
 
-(declare signal-mailbox!)
-
 (defn reserve-command! [worker wait? cancelled?]
   (mailbox/reserve! (:mailbox worker) wait? cancelled?))
 
@@ -45,16 +43,6 @@
 
 (defn wake-command-waiters! [worker]
   (mailbox/wake-waiters! (:mailbox worker)))
-
-(defn publish-command! [worker permit command]
-  (let [{:keys [lock] :as m} (:mailbox worker)
-        published? (locking lock
-                     (if (.get ^AtomicBoolean (:running?_ worker))
-                       (do (mailbox/publish! m permit command) true)
-                       (do (mailbox/release! m permit) false)))]
-    (when-not published?
-      (when-let [discard (:discard-command! worker)] (discard command))))
-  (try (signal-mailbox! worker command) (catch Throwable _ nil)))
 
 (defn- log-mailbox-wakeup-failure!
   [worker msg first-error second-error reset?]
@@ -90,6 +78,16 @@
                     (let [reset? (.compareAndSet signal_ (+ token 3) (+ token 4))]
                       (log-mailbox-wakeup-failure! worker msg first-error
                                                    second-error reset?))))))))))))
+
+(defn publish-command! [worker permit command]
+  (let [{:keys [lock] :as m} (:mailbox worker)
+        published? (locking lock
+                     (if (.get ^AtomicBoolean (:running?_ worker))
+                       (do (mailbox/publish! m permit command) true)
+                       (do (mailbox/release! m permit) false)))]
+    (when-not published?
+      (when-let [discard (:discard-command! worker)] (discard command))))
+  (try (signal-mailbox! worker command) (catch Throwable _ nil)))
 
 (defn- submit-message! [worker msg wait?]
   (let [permit (reserve-command! worker wait? (constantly false))]

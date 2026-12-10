@@ -3,6 +3,7 @@
   upstream as the upstream takes it."
   {:clj-kondo/config '{:lint-as {ol.busker.client-fixtures/with-servers clojure.core/let}}}
   (:require
+   [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
@@ -170,7 +171,7 @@
                                                          :method :put
                                                          :headers headers
                                                          :body stream})]
-                           (edn-response (assoc (read-string (slurp (:body resp)))
+                           (edn-response (assoc (edn/read-string (slurp (:body resp)))
                                                 :largest-read (.get ^AtomicLong (:largest stats))
                                                 :closed (deref (:closed stats) 5000 false))))))]
       (doseq [path ["/chunked" "/known"]]
@@ -222,7 +223,7 @@
                            (let [[stream stats] (tracked-stream n)]
                              (reset! stats_ stats)
                              (edn-response
-                              (read-string
+                              (edn/read-string
                                (slurp (:body (client/request req {:url (url (raw-port raw))
                                                                   :method :post
                                                                   :headers {"content-length" (str n)}
@@ -437,7 +438,7 @@
             (let [{:keys [status body]} (.get in-flight)]
               (is (= 200 status))
               (is (= {:length n :sha256 (pattern-digest n)}
-                     (read-string body))))))))))
+                     (edn/read-string body))))))))))
 
 (deftest interrupt-ignoring-stream-and-drain-test
   (testing "stopping a call closes an interrupt-ignoring stream off-loop and unblocks its producer"

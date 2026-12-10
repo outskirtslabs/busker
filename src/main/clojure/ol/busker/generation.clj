@@ -203,7 +203,15 @@
   (when (contains? #{nil :acquired} (get-in status [:nodes :h3]))
     (run! h2o/http3-withdraw-worker http3-ctxs)))
 
-(declare release-node)
+(defn- release-node
+  "Releases the node of `kind` with `x`, see [[effects/table]]. Returns
+  `:not-yet` while the node is in use, else `:ok`."
+  [x kind timeout-ns]
+  (if (= :thread kind)
+    :ok
+    (if (identical? :not-yet ((:release (effects/table kind)) x timeout-ns))
+      :not-yet
+      :ok)))
 
 (defn- published-statuses
   [^AtomicReferenceArray statuses]
@@ -415,14 +423,6 @@
   namespace. Its release does nothing: the join ends the thread."
   (assoc effects/table :thread {:acquire acquire-thread
                                 :release (fn [_ _])}))
-
-(defn- release-node
-  "Releases the node of `kind` with `x`, see [[effects/table]]. Returns
-  `:not-yet` while the node is in use, else `:ok`."
-  [x kind timeout-ns]
-  (if (identical? :not-yet ((:release (node-effects kind)) x timeout-ns))
-    :not-yet
-    :ok))
 
 ;;; Generation
 

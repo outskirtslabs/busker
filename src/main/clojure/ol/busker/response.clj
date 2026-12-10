@@ -464,30 +464,7 @@
     (swap! state_ assoc :producer nil)
     (.notifyAll ^Object lock)))
 
-(declare emit-value! close-emitter!)
-
-(deftype H2OResponseEmitter [^Request req writer_ lifecycle-lock lifecycle_ callback-dispatch callback-tail_]
-  p/ResponseEmitter
-  (open? [_]
-    (and (= :open (:phase @lifecycle_))
-         (if-let [writer @writer_] (response-queue/open? writer) true)))
-  (committed? [_]
-    (if-let [writer @writer_]
-      (response-queue/committed? writer)
-      (some? (:committed @lifecycle_))))
-  (emit! [this data] (p/emit! this data {}))
-  (emit! [this data opts] (emit-value! this data opts))
-  (flush! [_]
-    (if-let [writer @writer_]
-      (response-queue/flush! writer)
-      (:last-receipt @lifecycle_)))
-  (close! [this] (close-emitter! this))
-  (on-close! [_ callback]
-    (let [task (locking lifecycle-lock
-                 (if (= :closed (:phase @lifecycle_))
-                   (reserve-close-callbacks! callback-tail_ [callback])
-                   (do (swap! lifecycle_ update :callbacks conj callback) nil)))]
-      (dispatch-close-callback! callback-dispatch task))))
+(deftype H2OResponseEmitter [^Request req writer_ lifecycle-lock lifecycle_ callback-dispatch callback-tail_])
 
 (defn writer-if-created [value]
   (if (instance? H2OResponseEmitter value)
@@ -663,6 +640,32 @@
                    opts))
                 {:status :closed})))
           (finally (release-producer! (.lifecycle-lock emitter) (.lifecycle_ emitter))))))))
+
+(extend-type H2OResponseEmitter
+  p/ResponseEmitter
+  (open? [this]
+    (and (= :open (:phase @(.lifecycle_ this)))
+         (if-let [writer @(.writer_ this)] (response-queue/open? writer) true)))
+  (committed? [this]
+    (if-let [writer @(.writer_ this)]
+      (response-queue/committed? writer)
+      (some? (:committed @(.lifecycle_ this)))))
+  (emit!
+    ([this data] (p/emit! this data {}))
+    ([this data opts] (emit-value! this data opts)))
+  (flush! [this]
+    (if-let [writer @(.writer_ this)]
+      (response-queue/flush! writer)
+      (:last-receipt @(.lifecycle_ this))))
+  (close! [this] (close-emitter! this))
+  (on-close! [this callback]
+    (let [lock (.lifecycle-lock this)
+          lifecycle_ (.lifecycle_ this)
+          task (locking lock
+                 (if (= :closed (:phase @lifecycle_))
+                   (reserve-close-callbacks! (.callback-tail_ this) [callback])
+                   (do (swap! lifecycle_ update :callbacks conj callback) nil)))]
+      (dispatch-close-callback! (.callback-dispatch this) task))))
 
 (defn- fixed-body
   "Returns `body` in a form a fixed slot takes, or `::ineligible`. A string in a

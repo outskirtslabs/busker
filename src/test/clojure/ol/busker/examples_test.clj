@@ -147,7 +147,7 @@
   (let [[documented-config]
         (clojure-source-blocks
          (io/file "doc" "modules" "ROOT" "pages" "guides" "https-http3.adoc"))
-        user-config (-> (read-string documented-config)
+        user-config (-> (edn/read-string (str/replace documented-config "'" ""))
                         (assoc-in [:tls :storage :factory]
                                   'ol.clave.storage.file/file-storage)
                         (assoc-in [:tls :storage :root]

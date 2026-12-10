@@ -143,7 +143,84 @@
   (^boolean queuedListed [])
   (^void setQueuedListed [^boolean listed]))
 
-(declare run-drainer!)
+(defn- report!
+  [^Throwable t]
+  (let [thread (Thread/currentThread)]
+    (try
+      (.uncaughtException (.getUncaughtExceptionHandler thread) thread t)
+      (catch Throwable _ nil))))
+
+(defn- run-task!
+  [^RequestDispatch dispatch ^AtomicLong drain-start timed? ^Runnable task]
+  (when (.get ^AtomicBoolean (.-interrupt-tasks? dispatch))
+    (.interrupt (Thread/currentThread)))
+  (when (and timed? (zero? (.get drain-start)))
+    (let [now (System/nanoTime)]
+      (.set drain-start (if (zero? now) 1 now))))
+  (try
+    (.run task)
+    (catch Throwable t
+      (report! t)))
+  (Thread/interrupted))
+
+(defn- final-poll
+  "Polls once more after the drainer cleared `active?`. A task the worker took
+  out of the queue to move it can come back when the executor rejects it, so an
+  empty poll that overlapped a move waits for the move to end and polls again.
+  The wait spins briefly, then yields the carrier on each check, so a worker
+  preempted in the middle of a move does not keep a carrier busy."
+  [^ConcurrentLinkedQueue tasks ^AtomicLong move-seq]
+  (loop []
+    (let [before (.get move-seq)]
+      (or (.poll tasks)
+          (when-not (and (even? before) (= before (.get move-seq)))
+            (loop [spins 0]
+              (when (odd? (.get move-seq))
+                (if (< spins 100)
+                  (Thread/onSpinWait)
+                  (Thread/yield))
+                (recur (inc spins))))
+            (recur))))))
+
+(defn- drain!
+  "Runs queued tasks until the queue is empty. Only the drainer that holds
+  `active?` records its start time. One that loses `active?` to a newer drainer
+  keeps running tasks untimed so none are left queued."
+  [^RequestDispatch dispatch ^ConcurrentLinkedQueue tasks ^AtomicBoolean active?
+   ^AtomicLong drain-start ^AtomicLong move-seq]
+  (loop [timed? true]
+    (if-let [task (.poll tasks)]
+      (do (run-task! dispatch drain-start timed? task)
+          (recur timed?))
+      (when timed?
+        (.set drain-start 0)
+        (.set active? false)
+        (when-let [task (final-poll tasks move-seq)]
+          (let [timed? (.compareAndSet active? false true)]
+            (run-task! dispatch drain-start timed? task)
+            (recur timed?)))))))
+
+(defn- push-ended!
+  [^Drain state ^RequestDispatch dispatch ^AtomicBoolean ended?]
+  (when (.compareAndSet ended? false true)
+    (let [^AtomicReference head (.-ended dispatch)]
+      (loop []
+        (let [top (.get head)]
+          (.setNextEnded state top)
+          (when-not (.compareAndSet head top state)
+            (recur)))))))
+
+(defn- run-drainer!
+  [^Drain state ^RequestDispatch dispatch ^ConcurrentLinkedQueue tasks
+   ^AtomicBoolean active? ^AtomicLong drain-start ^AtomicLong move-seq
+   ^AtomicInteger drainers ^AtomicBoolean ended?]
+  (try
+    (when-let [task (.takeFirstTask state)]
+      (run-task! dispatch drain-start true task))
+    (drain! dispatch tasks active? drain-start move-seq)
+    (finally
+      (when (zero? (.decrementAndGet drainers))
+        (push-ended! state dispatch ended?)))))
 
 (deftype DrainState [^RequestDispatch dispatch
                      ^ConcurrentLinkedQueue tasks
@@ -175,7 +252,7 @@
   (setQueuedListed [_ listed] (set! queued-listed? listed))
 
   Runnable
-  (run [this] (run-drainer! this)))
+  (run [this] (run-drainer! this dispatch tasks active? drain-start move-seq drainers ended?)))
 
 (defn create
   "Returns the dispatch state of one worker. Drainers and handler threads start
@@ -191,87 +268,6 @@
   (let [start (.get ^AtomicLong (.-drain-start state))]
     (and (not (zero? start))
          (> (- (System/nanoTime) start) slow-nanos))))
-
-(defn- report!
-  [^Throwable t]
-  (let [thread (Thread/currentThread)]
-    (try
-      (.uncaughtException (.getUncaughtExceptionHandler thread) thread t)
-      (catch Throwable _ nil))))
-
-(defn- run-task!
-  [^DrainState state timed? ^Runnable task]
-  (let [^AtomicLong drain-start (.-drain-start state)]
-    (when (.get ^AtomicBoolean (.-interrupt-tasks? ^RequestDispatch (.-dispatch state)))
-      (.interrupt (Thread/currentThread)))
-    (when (and timed? (zero? (.get drain-start)))
-      (let [now (System/nanoTime)]
-        (.set drain-start (if (zero? now) 1 now))))
-    (try
-      (.run task)
-      (catch Throwable t
-        (report! t)))
-    (Thread/interrupted)))
-
-(defn- final-poll
-  "Polls once more after the drainer cleared `active?`. A task the worker took
-  out of the queue to move it can come back when the executor rejects it, so an
-  empty poll that overlapped a move waits for the move to end and polls again.
-  The wait spins briefly, then yields the carrier on each check, so a worker
-  preempted in the middle of a move does not keep a carrier busy."
-  [^DrainState state]
-  (let [^ConcurrentLinkedQueue tasks (.-tasks state)
-        ^AtomicLong move-seq (.-move-seq state)]
-    (loop []
-      (let [before (.get move-seq)]
-        (or (.poll tasks)
-            (when-not (and (even? before) (= before (.get move-seq)))
-              (loop [spins 0]
-                (when (odd? (.get move-seq))
-                  (if (< spins 100)
-                    (Thread/onSpinWait)
-                    (Thread/yield))
-                  (recur (inc spins))))
-              (recur)))))))
-
-(defn- drain!
-  "Runs queued tasks until the queue is empty. Only the drainer that holds
-  `active?` records its start time; one that loses `active?` to a newer drainer
-  keeps running tasks untimed so none are left queued."
-  [^DrainState state]
-  (let [^ConcurrentLinkedQueue tasks (.-tasks state)
-        ^AtomicBoolean active? (.-active? state)]
-    (loop [timed? true]
-      (if-let [task (.poll tasks)]
-        (do (run-task! state timed? task)
-            (recur timed?))
-        (when timed?
-          (.set ^AtomicLong (.-drain-start state) 0)
-          (.set active? false)
-          (when-let [task (final-poll state)]
-            (let [timed? (.compareAndSet active? false true)]
-              (run-task! state timed? task)
-              (recur timed?))))))))
-
-(defn- push-ended!
-  [^DrainState state]
-  (when (.compareAndSet ^AtomicBoolean (.-ended? state) false true)
-    (let [^AtomicReference head (.-ended ^RequestDispatch (.-dispatch state))]
-      (loop []
-        (let [top (.get head)]
-          (.setNextEnded state top)
-          (when-not (.compareAndSet head top state)
-            (recur)))))))
-
-(defn- run-drainer!
-  [^DrainState state]
-  (try
-    (when-let [task (.takeFirstTask state)]
-      (run-task! state true task))
-    (drain! state)
-    (finally
-      (when (zero? (.decrementAndGet ^AtomicInteger (.-drainers state)))
-        (push-ended! state)))))
 
 ;; No lost task: a state leaves the table only here, on the worker, when no
 ;; drainer of it runs or is starting and its queue is empty. Only the worker

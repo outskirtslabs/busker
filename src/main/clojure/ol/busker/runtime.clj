@@ -104,10 +104,6 @@
     (throw error))
   value)
 
-;; The :retire effect starts a thread that drains the generation through the
-;; same runner.
-(declare drive!)
-
 (def ^:private effects
   "Maps each action kind of the core to the function that performs it. Each
   function takes the context `{:state state-atom :user-config c
@@ -171,10 +167,6 @@
    (fn [_ id {:keys [generation-id]} t]
      (trove/log! {:level :error :id id :error t :data {:generation-id generation-id}}))
 
-   :retire
-   (fn [ctx generation]
-     (future (drive! ctx (rt/begin-drain generation))))
-
    :await-drain
    (fn [_ {:keys [drain]}]
      (result! (try
@@ -211,7 +203,9 @@
         (first args))
       (let [cleared? (Thread/interrupted)
             outcome (try
-                      {:value (apply (effects kind) ctx args)}
+                      {:value (if (= :retire kind)
+                                (future (drive! ctx (rt/begin-drain (first args))))
+                                (apply (effects kind) ctx args))}
                       (catch Throwable t
                         {:error t}))]
         (recur (rt/step progress outcome)
