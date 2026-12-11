@@ -364,3 +364,56 @@
         (is (some #(= ::cfg/config-spec-invalid (:error %))
                   (load-errors (assoc base k value)))
             (pr-str k value))))))
+
+(deftest trusted-proxies-test
+  (let [base {:entrypoints {:http {:bind ":8080" :tls false}}
+              :dispatch {:app {:handler ok-handler}}}]
+    (testing "defaults to an empty vector on each entrypoint"
+      (let [loaded (cfg/load! base)]
+        (is (= [] (get-in loaded [:entrypoints :http :trusted-proxies])))
+        (is (= {:http {:ipv4 [] :ipv6 [] :unix? false}}
+               (cfg/entrypoint-trusted-proxies loaded)))))
+    (testing "accepts IPv4, IPv6, CIDR strings, and :unix"
+      (let [loaded (cfg/load! (assoc-in base [:entrypoints :http :trusted-proxies]
+                                        ["127.0.0.1" "10.0.0.0/8" "0.0.0.0/0"
+                                         "::1" "fd00::/8" "2001:db8:abcd:12::/53" "::/0"
+                                         :unix]))
+            compiled (get (cfg/entrypoint-trusted-proxies loaded) :http)]
+        (is (= 3 (count (:ipv4 compiled))))
+        (is (= 4 (count (:ipv6 compiled))))
+        (is (true? (:unix? compiled)))))
+    (testing "rejects IPv4-mapped IPv6 addresses and CIDRs with guidance"
+      (doseq [entry ["::ffff:127.0.0.1"
+                     "::ffff:10.0.0.0/104"
+                     "::ffff:0:0/96"
+                     "0:0:0:0:0:ffff:192.0.2.1/128"
+                     "::FFFF:192.0.2.1"]]
+        (let [errs (load-errors (assoc-in base [:entrypoints :http :trusted-proxies] [entry]))]
+          (is (some #(= ::cfg/entrypoint-trusted-proxy-ipv4-mapped-ipv6 (:error %)) errs)
+              (pr-str entry)))))
+    (testing "rejects non-vector values, invalid CIDRs, zone IDs, whitespace, NUL, and unknown keywords"
+      (doseq [bad ["127.0.0.1" #{"127.0.0.1"} nil 42]]
+        (is (some #(= ::cfg/entrypoint-trusted-proxies-type (:error %))
+                  (load-errors (assoc-in base [:entrypoints :http :trusted-proxies] bad)))
+            (pr-str bad)))
+      (doseq [entry ["" " " " 127.0.0.1" "127.0.0.1 " "127.0.0.1\u0000"
+                     "10.0.0.0/33" "10.0.0.0/-1" "10.0.0.0/+8" "10.0.0.0/08"
+                     "10.0.0.0/" "10.0.0.0/abc" "10.0.0.0/8/8" "256.0.0.1"
+                     "010.0.0.1" "10.0.0" "example.com"
+                     "fe80::1%eth0" "[::1]" "::1/129" "1:2:3:4:5:6:7::8" ":::1"
+                     :tcp :all 123 nil]]
+        (is (some #(= ::cfg/entrypoint-trusted-proxy-invalid (:error %))
+                  (load-errors (assoc-in base [:entrypoints :http :trusted-proxies] [entry])))
+            (pr-str entry))))
+    (testing "rejects top-level :trusted-proxies and :trusted-proxies nested under :tls"
+      (let [errs (load-errors (assoc base :trusted-proxies ["127.0.0.1/32"]))
+            tls-errs (load-errors (-> base
+                                      (assoc :tls {:certificates {:load [{:cert "a" :key "b"}]}
+                                                   :trusted-proxies ["127.0.0.1/32"]})))
+            ep-tls-errs (load-errors (-> base
+                                         (assoc :tls {:certificates {:load [{:cert "a" :key "b"}]}})
+                                         (assoc-in [:entrypoints :http :tls]
+                                                   {:trusted-proxies ["127.0.0.1/32"]})))]
+        (is (some #(= ::cfg/trusted-proxies-top-level-unsupported (:error %)) errs))
+        (is (some #(= ::cfg/tls-trusted-proxies-unsupported (:error %)) tls-errs))
+        (is (some #(= ::cfg/entrypoint-tls-trusted-proxies-unsupported (:error %)) ep-tls-errs))))))

@@ -305,16 +305,25 @@
    :default nil})
 (s/def ::http3? boolean?)
 
+(def trusted-proxies
+  {:key ::trusted-proxies
+   :doc "Peer IPv4/IPv6 CIDR strings or `:unix` whose incoming `X-Forwarded-*` headers Busker trusts on this entrypoint."
+   :default []})
+(s/def ::trusted-proxies
+  (s/and vector?
+         (s/coll-of (s/or :cidr string? :unix #{:unix}) :kind vector?)))
+
 (def entrypoint
   {:key ::entrypoint
-   :doc "Entrypoint definition including bind, protocol toggles, and entrypoint-local TLS settings."
+   :doc "Entrypoint definition including bind, protocol toggles, trusted proxies, and entrypoint-local TLS settings."
    :default {:http1? true
              :http2? true
              :http3? true
+             :trusted-proxies []
              :tls {:tls-compatibility-mode (:default tls-compatibility-mode)}}})
 (s/def ::entrypoint
   (s/keys :req-un [::bind]
-          :opt-un [::http1? ::http2? ::http3? ::tls]))
+          :opt-un [::http1? ::http2? ::http3? ::trusted-proxies ::tls]))
 
 (def entrypoints
   {:key ::entrypoints
@@ -751,6 +760,7 @@
    http1?
    http2?
    http3?
+   trusted-proxies
    entrypoint
    entrypoints
    route-id

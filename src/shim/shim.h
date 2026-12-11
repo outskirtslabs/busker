@@ -103,8 +103,24 @@ typedef struct clj_entrypoint_hosts_t {
   const struct clj_entrypoint_hosts_t *self;
   uint32_t entrypoint;
   uint32_t host_count;
+  uint8_t tls_enabled;
+  clj_trusted_proxies_t trusted_proxies;
   h2o_hostconf_t *hosts[]; /* host_count entries + trailing NULL */
 } clj_entrypoint_hosts_t;
+
+static inline const clj_entrypoint_hosts_t *
+clj_h2o_request_entrypoint_hosts(h2o_req_t *req) {
+  if (req == NULL || req->conn == NULL)
+    return NULL;
+  h2o_hostconf_t **hosts = req->conn->hosts;
+  if (hosts == NULL ||
+      (req->conn->ctx != NULL && req->conn->ctx->globalconf != NULL &&
+       hosts == req->conn->ctx->globalconf->hosts))
+    return NULL;
+  const clj_entrypoint_hosts_t *record =
+      H2O_STRUCT_FROM_MEMBER(clj_entrypoint_hosts_t, hosts, hosts);
+  return record->self == record ? record : NULL;
+}
 
 typedef struct clj_req_ctx_t clj_req_ctx_t;
 typedef struct clj_mt_receiver_t clj_mt_receiver_t;
@@ -306,16 +322,18 @@ size_t clj_h2o_accept_ctx_size(void);
 size_t clj_h2o_entrypoint_hosts_size(uint32_t host_count);
 
 /* Fill `record` for entrypoint index `entrypoint` with the `host_count`
- * hostconfs of `hosts`, in order. Returns the hosts array to put in the accept
- * contexts of the entrypoint's listeners, or NULL if `host_count` is 0, an
- * entry of `hosts` is NULL or `entrypoint` is CLJ_ENTRYPOINT_UNKNOWN. `record`
- * must have clj_h2o_entrypoint_hosts_size(host_count) bytes and stay
- * allocated as long as the global configuration. */
+ * hostconfs of `hosts`, in order, plus its TLS flag and optional trusted
+ * proxy policy. Returns the hosts array to put in the accept contexts of the
+ * entrypoint's listeners, or NULL on invalid input. `record` and any arrays
+ * referenced by `trusted_proxies` must stay allocated as long as the global
+ * configuration. */
 h2o_hostconf_t **
 clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
                               uint32_t entrypoint,
                               h2o_hostconf_t *const *hosts,
-                              uint32_t host_count);
+                              uint32_t host_count,
+                              int tls_enabled,
+                              const clj_trusted_proxies_t *trusted_proxies);
 
 /* Return the hostconf that H2O uses when no host of a connection matches. It
  * answers every request with 404. It is not in globalconf->hosts. */

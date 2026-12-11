@@ -303,10 +303,215 @@
     (or (seq (get-in tls [:certificates :load]))
         (seq (get-in tls [:certificates :manage])))))
 
+(defn- non-negative-decimal-str?
+  [s]
+  (and (string? s) (some? (re-matches #"(?:0|[1-9][0-9]*)" s))))
+
+(defn- parse-ipv4-octets
+  [s]
+  (let [parts (str/split s #"\." -1)]
+    (when (== 4 (count parts))
+      (loop [i 0
+             acc (transient [])]
+        (if (== i 4)
+          (persistent! acc)
+          (let [part (nth parts i)]
+            (when (and (non-negative-decimal-str? part)
+                       (<= (count part) 3))
+              (let [n (Long/parseLong part)]
+                (when (<= 0 n 255)
+                  (recur (inc i) (conj! acc n)))))))))))
+
+(defn- parse-v6-groups
+  [s allow-v4-tail?]
+  (if (empty? s)
+    []
+    (let [parts (str/split s #":" -1)
+          n (count parts)]
+      (loop [i 0
+             acc (transient [])]
+        (if (== i n)
+          (persistent! acc)
+          (let [part (nth parts i)]
+            (cond
+              (empty? part)
+              nil
+
+              (and allow-v4-tail?
+                   (== i (dec n))
+                   (str/includes? part "."))
+              (when-let [[b0 b1 b2 b3] (parse-ipv4-octets part)]
+                (-> acc
+                    (conj! (bit-or (bit-shift-left b0 8) b1))
+                    (conj! (bit-or (bit-shift-left b2 8) b3))
+                    persistent!))
+
+              (re-matches #"[0-9a-fA-F]{1,4}" part)
+              (recur (inc i) (conj! acc (Long/parseLong part 16)))
+
+              :else
+              nil)))))))
+
+(defn- parse-ipv6-bytes
+  [^String s]
+  (when (and (not (str/includes? s "["))
+             (not (str/includes? s "]"))
+             (not (str/includes? s ":::")))
+    (let [idx (.indexOf s "::")
+          groups
+          (if (neg? idx)
+            (let [gs (parse-v6-groups s true)]
+              (when (and gs (== 8 (count gs)))
+                gs))
+            (when (neg? (.indexOf s "::" (+ idx 2)))
+              (let [left (parse-v6-groups (subs s 0 idx) false)
+                    right (parse-v6-groups (subs s (+ idx 2)) true)]
+                (when (and left right (< (+ (count left) (count right)) 8))
+                  (let [zeros (- 8 (count left) (count right))]
+                    (into (into left (repeat zeros 0)) right))))))]
+      (when groups
+        (let [bs (byte-array 16)]
+          (dotimes [i 8]
+            (let [g (long (nth groups i))]
+              (aset-byte bs (* 2 i) (unchecked-byte (bit-shift-right g 8)))
+              (aset-byte bs (inc (* 2 i)) (unchecked-byte (bit-and g 0xff)))))
+          bs)))))
+
+(defn- ipv4-mapped-ipv6?
+  [^bytes bs]
+  (and (every? #(zero? (aget bs (int %))) (range 10))
+       (== 0xff (bit-and 0xff (aget bs 10)))
+       (== 0xff (bit-and 0xff (aget bs 11)))))
+
+(defn- mask-ipv6-bytes
+  [^bytes bs ^long prefix-len]
+  (let [out (byte-array 16)
+        full-bytes (quot prefix-len 8)
+        rem-bits (rem prefix-len 8)]
+    (when (pos? full-bytes)
+      (System/arraycopy bs 0 out 0 full-bytes))
+    (when (pos? rem-bits)
+      (let [mask (bit-and 0xff (bit-shift-left 0xff (- 8 rem-bits)))]
+        (aset-byte out full-bytes
+                   (unchecked-byte (bit-and (aget bs full-bytes) mask)))))
+    out))
+
+(defn parse-trusted-proxy-entry
+  "Parses one `:trusted-proxies` entry into `{:ok parsed}` or
+  `{:error error-key :msg message}`.
+
+  Valid entries are `:unix`, IPv4 addresses or CIDRs (`0..32`), and IPv6
+  addresses or CIDRs (`0..128`). IPv4-mapped IPv6 addresses and CIDRs are
+  rejected."
+  [entry]
+  (cond
+    (= :unix entry)
+    {:ok {:type :unix}}
+
+    (not (string? entry))
+    {:error ::entrypoint-trusted-proxy-invalid
+     :msg "Trusted proxy entries must be IPv4/IPv6 CIDR strings or :unix."}
+
+    (or (empty? entry)
+        (not (every? (fn [^Character ch]
+                       (let [c (int ch)]
+                         (and (>= c 0x21) (<= c 0x7e) (not= ch \%))))
+                     entry)))
+    {:error ::entrypoint-trusted-proxy-invalid
+     :msg "Trusted proxy CIDR must be a non-empty ASCII IPv4 or IPv6 address or CIDR without whitespace or zone IDs."}
+
+    :else
+    (let [slash-idx (.indexOf ^String entry "/")]
+      (if (and (>= slash-idx 0)
+               (>= (.indexOf ^String entry "/" (inc slash-idx)) 0))
+        {:error ::entrypoint-trusted-proxy-invalid
+         :msg "Trusted proxy CIDR must contain at most one '/'."}
+        (let [addr-str (if (neg? slash-idx) entry (subs entry 0 slash-idx))
+              prefix-str (when (>= slash-idx 0) (subs entry (inc slash-idx)))
+              prefix (when (some? prefix-str)
+                       (when (and (non-negative-decimal-str? prefix-str)
+                                  (<= (count prefix-str) 3))
+                         (Long/parseLong prefix-str)))]
+          (cond
+            (and (some? prefix-str) (nil? prefix))
+            {:error ::entrypoint-trusted-proxy-invalid
+             :msg "Trusted proxy CIDR prefix length must be a decimal integer."}
+
+            (str/includes? addr-str ":")
+            (if-let [bs (parse-ipv6-bytes addr-str)]
+              (let [p (long (if (some? prefix) prefix 128))]
+                (cond
+                  (> p 128)
+                  {:error ::entrypoint-trusted-proxy-invalid
+                   :msg "IPv6 CIDR prefix length must be between 0 and 128."}
+
+                  (ipv4-mapped-ipv6? bs)
+                  {:error ::entrypoint-trusted-proxy-ipv4-mapped-ipv6
+                   :msg "IPv4-mapped IPv6 entries are not allowed in :trusted-proxies. Use ordinary IPv4 CIDRs instead."}
+
+                  :else
+                  {:ok {:type :ipv6
+                        :addr (mask-ipv6-bytes bs p)
+                        :prefix-len p}}))
+              {:error ::entrypoint-trusted-proxy-invalid
+               :msg "Trusted proxy entry is not a valid IPv6 address or CIDR."})
+
+            :else
+            (if-let [[b0 b1 b2 b3] (parse-ipv4-octets addr-str)]
+              (let [p (long (if (some? prefix) prefix 32))]
+                (if (> p 32)
+                  {:error ::entrypoint-trusted-proxy-invalid
+                   :msg "IPv4 CIDR prefix length must be between 0 and 32."}
+                  (let [ip (bit-or (bit-shift-left (long b0) 24)
+                                   (bit-shift-left (long b1) 16)
+                                   (bit-shift-left (long b2) 8)
+                                   (long b3))
+                        mask (if (zero? p)
+                               0
+                               (bit-and 0xffffffff
+                                        (bit-shift-left 0xffffffff (- 32 p))))]
+                    {:ok {:type :ipv4
+                          :addr (unchecked-int (bit-and ip mask))
+                          :mask (unchecked-int mask)}})))
+              {:error ::entrypoint-trusted-proxy-invalid
+               :msg "Trusted proxy entry is not a valid IPv4 address or CIDR."})))))))
+
+(defn- validate-trusted-proxies
+  [errors entrypoint-id entrypoint]
+  (let [entries (:trusted-proxies entrypoint)]
+    (if-not (vector? entries)
+      (conj errors (entrypoint-error entrypoint-id
+                                     ::entrypoint-trusted-proxies-type
+                                     ":trusted-proxies must be a vector of IPv4/IPv6 CIDR strings or :unix."
+                                     {:trusted-proxies entries}))
+      (reduce-kv (fn [errs idx entry]
+                   (let [parsed (parse-trusted-proxy-entry entry)]
+                     (if (:ok parsed)
+                       errs
+                       (conj errs (entrypoint-error entrypoint-id
+                                                    (:error parsed)
+                                                    (:msg parsed)
+                                                    {:index idx
+                                                     :entry entry})))))
+                 errors
+                 entries))))
+
+(defn- compile-trusted-proxies
+  [entries]
+  (reduce (fn [acc entry]
+            (let [{:keys [type] :as parsed} (:ok (parse-trusted-proxy-entry entry))]
+              (case type
+                :unix (assoc acc :unix? true)
+                :ipv4 (update acc :ipv4 conj (dissoc parsed :type))
+                :ipv6 (update acc :ipv6 conj (dissoc parsed :type)))))
+          {:ipv4 [] :ipv6 [] :unix? false}
+          (or entries [])))
+
 (defn validate-entrypoint
   [errors entrypoint-id entrypoint config]
   (let [errors (or errors [])
         errors (validate-bind errors entrypoint-id entrypoint)
+        errors (validate-trusted-proxies errors entrypoint-id entrypoint)
         binds (bind-values (:bind entrypoint))
         http1? (:http1? entrypoint)
         http2? (:http2? entrypoint)
@@ -334,6 +539,13 @@
                             {:http1? http1?
                              :http2? http2?
                              :http3? http3?}))
+        (maybe-add-error
+         (and tls-enabled?
+              (contains? (:tls entrypoint) :trusted-proxies))
+         #(entrypoint-error entrypoint-id
+                            ::entrypoint-tls-trusted-proxies-unsupported
+                            "Entrypoint :tls does not accept :trusted-proxies. Configure :trusted-proxies directly on the entrypoint map."
+                            {}))
         (maybe-add-error
          (and tls-enabled?
               (not (global-certificates-present? config)))
@@ -456,6 +668,18 @@
                "Managed certificates require top-level :tls :issuers."
                {:manage (vec (get-in tls [:certificates :manage]))})))]
     (cond-> (vec spec-errors)
+      (contains? config :trusted-proxies)
+      (conj (config-error
+             ::trusted-proxies-top-level-unsupported
+             "Top-level :trusted-proxies is not supported. Configure :trusted-proxies per entrypoint under :entrypoints."
+             {}))
+
+      (and (map? tls) (contains? tls :trusted-proxies))
+      (conj (config-error
+             ::tls-trusted-proxies-unsupported
+             "Top-level :tls does not accept :trusted-proxies. Configure :trusted-proxies per entrypoint under :entrypoints."
+             {}))
+
       missing-entrypoints?
       (conj (config-error
              ::config-no-entrypoints
@@ -639,12 +863,25 @@
 (def ^:private entrypoint-ids-key
   ::entrypoint-ids)
 
+(def ^:private entrypoint-trusted-proxies-key
+  ::entrypoint-trusted-proxies)
+
 (defn entrypoint-ids
   "Returns the vector of entrypoint ids of `config`. The shim reports the
   entrypoint of a request as an index into this vector."
   [config]
   (or (get config entrypoint-ids-key)
       (vec (keys (:entrypoints config)))))
+
+(defn entrypoint-trusted-proxies
+  "Returns a map of entrypoint id to compiled trusted proxy policy
+  `{:ipv4 [{:addr :mask}] :ipv6 [{:addr :prefix-len}] :unix? boolean}`."
+  [config]
+  (or (get config entrypoint-trusted-proxies-key)
+      (into {}
+            (map (fn [[entrypoint-id entrypoint]]
+                   [entrypoint-id (compile-trusted-proxies (:trusted-proxies entrypoint))]))
+            (:entrypoints config))))
 
 (def ^:private route-table-key
   ::route-table)
@@ -727,7 +964,12 @@
            route-proxies-key (mapv #(some->> (get-in config [:dispatch % :proxy])
                                              (proxy-config/compile-route proxy-defaults))
                                    (:route-ids table))
-           entrypoint-ids-key (:entrypoint-ids context))))
+           entrypoint-ids-key (:entrypoint-ids context)
+           entrypoint-trusted-proxies-key
+           (into {}
+                 (map (fn [[entrypoint-id entrypoint]]
+                        [entrypoint-id (compile-trusted-proxies (:trusted-proxies entrypoint))]))
+                 (:entrypoints config)))))
 
 (defn load!
   [user-config]

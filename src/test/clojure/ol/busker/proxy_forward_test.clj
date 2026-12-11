@@ -1214,3 +1214,78 @@
                                 :expect (fetch-with-upload protocol (:ports px-low) "/start" :expect? true))))
               (str protocol " " (name mode)))
           (is (await-logged logged [:error ::request/forward-loop])))))))
+
+(deftest forward-forwarded-headers-and-trusted-proxies-test
+  (testing "proxy/forward (:url and :path to :proxy) enforces per-entrypoint :trusted-proxies and allows :headers overrides"
+    (with-servers [up (start-echo-upstream! :up)]
+      (let [pub-port (util/free-port)
+            int-port (util/free-port)
+            server (busker/start!
+                    {:n-workers 2
+                     :entrypoints {:public {:bind (str "127.0.0.1:" pub-port)
+                                            :tls false
+                                            :trusted-proxies []}
+                                   :internal {:bind (str "127.0.0.1:" int-port)
+                                              :tls false
+                                              :trusted-proxies ["127.0.0.1/32"]}}
+                     :dispatch {:url-fwd (forward-route
+                                          (fn [_] {:url (str (upstream-url up) "/from-url")})
+                                          :match {:path "/url-fwd"})
+                                :url-override (forward-route
+                                               (fn [_]
+                                                 {:url (str (upstream-url up) "/from-override")
+                                                  :headers {:set {"x-forwarded-host" "override.example"}
+                                                            :unset ["x-forwarded-proto"]}})
+                                               :match {:path "/url-override"})
+                                :path-fwd (forward-route
+                                           (fn [_]
+                                             {:path "/internal-up"
+                                              :host "pool.internal"
+                                              :headers {:set {"x-forwarded-for" "9.9.9.9"}}})
+                                           :match {:path "/path-fwd"})
+                                :internal-up {:match {:host "pool.internal" :path "/internal-up"}
+                                              :internal? true
+                                              :proxy {:targets (upstream-url up)}}}})]
+        (try
+          (util/wait-for-port-open! "127.0.0.1" pub-port)
+          (util/wait-for-port-open! "127.0.0.1" int-port)
+          (let [pub-url (fetch-edn [:http :h1] {:http pub-port} "/url-fwd"
+                                   :args ["-H" "Host: pub.example"
+                                          "-H" "X-Forwarded-For: 1.2.3.4"
+                                          "-H" "X-Forwarded-Proto: https"
+                                          "-H" "X-Forwarded-Host: evil.example"])
+                int-url (fetch-edn [:http :h1] {:http int-port} "/url-fwd"
+                                   :args ["-H" "Host: int.example"
+                                          "-H" "X-Forwarded-For: 203.0.113.1"
+                                          "-H" "X-Forwarded-Proto: https"
+                                          "-H" "X-Forwarded-Host: edge.example"])
+                override-url (fetch-edn [:http :h1] {:http pub-port} "/url-override"
+                                        :args ["-H" "Host: pub.example"])
+                pub-path (fetch-edn [:http :h1] {:http pub-port} "/path-fwd"
+                                    :args ["-H" "Host: pub.example"])
+                int-path (fetch-edn [:http :h1] {:http int-port} "/path-fwd"
+                                    :args ["-H" "Host: int.example"])]
+            (is (= {"x-forwarded-for" "127.0.0.1"
+                    "x-forwarded-proto" "http"
+                    "x-forwarded-host" "pub.example"}
+                   (select-keys (:headers pub-url)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= {"x-forwarded-for" "203.0.113.1, 127.0.0.1"
+                    "x-forwarded-proto" "https"
+                    "x-forwarded-host" "edge.example"}
+                   (select-keys (:headers int-url)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= "override.example" (get-in override-url [:headers "x-forwarded-host"])))
+            (is (not (contains? (:headers override-url) "x-forwarded-proto")))
+            (is (= {"x-forwarded-for" "127.0.0.1"
+                    "x-forwarded-proto" "http"
+                    "x-forwarded-host" "pub.example"}
+                   (select-keys (:headers pub-path)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= {"x-forwarded-for" "9.9.9.9, 127.0.0.1"
+                    "x-forwarded-proto" "http"
+                    "x-forwarded-host" "int.example"}
+                   (select-keys (:headers int-path)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"]))))
+          (finally
+            (busker/stop! server)))))))

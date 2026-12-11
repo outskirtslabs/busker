@@ -235,18 +235,55 @@
      :compress_args_brotli_quality (num-val :compress-brotli-level)
      :compress_args_zstd_quality (num-val :compress-zstd-level)}))
 
+(defn- write-trusted-proxies
+  "Allocates the IPv4 and IPv6 CIDR arrays of `trusted-proxies` in `arena`,
+  writes the `clj_trusted_proxies_t` header into `scratch`, and returns its
+  pointer."
+  [arena scratch {:keys [ipv4 ipv6 unix?]}]
+  (let [ipv4-count (count ipv4)
+        ipv6-count (count ipv6)
+        ipv4-ptr (if (pos? ipv4-count)
+                   (let [ptr (mem/alloc arena (* ipv4-count (mem/sizeof h2o/ffi-clj-ipv4-cidr-t)))]
+                     (mem/write ptr [:array h2o/ffi-clj-ipv4-cidr-t ipv4-count] ipv4)
+                     ptr)
+                   mem/null)
+        ipv6-ptr (if (pos? ipv6-count)
+                   (let [stride (mem/sizeof h2o/ffi-clj-ipv6-cidr-t)
+                         ptr (mem/alloc arena (* ipv6-count stride))]
+                     (dotimes [i ipv6-count]
+                       (let [{:keys [^bytes addr prefix-len]} (nth ipv6 i)
+                             base (* i stride)]
+                         (dotimes [j 16]
+                           (mem/write ptr :byte (aget addr j) (+ base j)))
+                         (mem/write ptr :byte (unchecked-byte prefix-len) (+ base 16))))
+                     ptr)
+                   mem/null)
+        tp-ptr (mem/alloc scratch (mem/sizeof h2o/ffi-clj-trusted-proxies-t))]
+    (mem/write tp-ptr h2o/ffi-clj-trusted-proxies-t
+               {:ipv4 ipv4-ptr
+                :ipv4_count ipv4-count
+                :ipv6 ipv6-ptr
+                :ipv6_count ipv6-count
+                :trust_unix (byte (if unix? 1 0))})
+    tp-ptr))
+
 (defn- create-entrypoint-hosts
   "Allocates the native hosts record of the entrypoint at `index` with the
-  hostconfs `hostconf-ptrs`, in order, and returns the hosts array for the
-  accept contexts of its listeners. Connections keep that pointer, and the
-  request callback reads the entrypoint index back from it."
-  [arena index hostconf-ptrs]
+  hostconfs `hostconf-ptrs`, in order, plus its TLS flag and compiled
+  `trusted-proxies`, and returns the hosts array for the accept contexts of
+  its listeners. Connections keep that pointer, and the request and proxy
+  callbacks read the entrypoint metadata back from it."
+  [arena index hostconf-ptrs tls-enabled? trusted-proxies]
   (let [n (count hostconf-ptrs)
         record (mem/alloc arena (h2o/entrypoint-hosts-size (int n)))
         hosts (with-open [scratch (mem/confined-arena)]
-                (let [hosts-ptr (mem/alloc scratch (* n (mem/sizeof :pointer)))]
+                (let [hosts-ptr (mem/alloc scratch (* n (mem/sizeof :pointer)))
+                      tp-ptr (if trusted-proxies
+                               (write-trusted-proxies arena scratch trusted-proxies)
+                               mem/null)]
                   (mem/write hosts-ptr [:array :pointer n] (vec hostconf-ptrs))
-                  (h2o/entrypoint-hosts-init record (int index) hosts-ptr (int n))))]
+                  (h2o/entrypoint-hosts-init record (int index) hosts-ptr (int n)
+                                             (if tls-enabled? 1 0) tp-ptr)))]
     (when (or (nil? hosts) (mem/null? hosts))
       (throw (ex-info "Could not create the native hosts array of an entrypoint"
                       {:index index})))
@@ -279,6 +316,7 @@
   [arena config-ptr flat-config-ptr request-callbacks close-callback-dispatch ssl-ctxs route-dispatch_ config]
   (let [{:keys [route-ids route-headers route-internal? challenge-index hostconfs entrypoints]} (config/route-table config)
         route-proxies (config/route-proxies config)
+        trusted-proxies-by-ep (config/entrypoint-trusted-proxies config)
         on-logs (:on-logs (.get ^AtomicReference route-dispatch_))
         ensure-log-callback! (route-log/create-callback-supplier arena route-ids route-dispatch_ close-callback-dispatch)
         log-callback (if (seq on-logs) (ensure-log-callback!) mem/null)
@@ -335,7 +373,9 @@
                                     [id (create-entrypoint-hosts
                                          arena index
                                          (cond-> (mapv hostconf-ptrs hosts)
-                                           fallback? (conj fallback-host)))]))
+                                           fallback? (conj fallback-host))
+                                         (map? (get-in config [:entrypoints id :tls]))
+                                         (get trusted-proxies-by-ep id))]))
                                  entrypoints)})
       (finally
         (doseq [desc @header-descs_]

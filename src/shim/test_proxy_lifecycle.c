@@ -1528,6 +1528,366 @@ static void check_global_proxy_retiring_with_leased_socket_and_dns(void) {
   close(upstream_fd);
 }
 
+typedef struct {
+  struct sockaddr_storage ss;
+  socklen_t ss_len;
+  int calls;
+} mock_peer_state_t;
+
+static mock_peer_state_t g_mock_peer;
+
+static socklen_t mock_get_peername(h2o_conn_t *conn, struct sockaddr *sa) {
+  (void)conn;
+  ++g_mock_peer.calls;
+  if (g_mock_peer.ss_len == 0)
+    return 0;
+  memcpy(sa, &g_mock_peer.ss, g_mock_peer.ss_len);
+  return g_mock_peer.ss_len;
+}
+
+static clj_ipv4_cidr_t make_ipv4_cidr(const char *ip, uint8_t prefix_len) {
+  struct in_addr addr;
+  CHECK(inet_pton(AF_INET, ip, &addr) == 1);
+  uint32_t mask = prefix_len == 0 ? 0u : (~0u << (32u - prefix_len));
+  uint32_t host_ip = ntohl(addr.s_addr);
+  return (clj_ipv4_cidr_t){.addr = host_ip & mask, .mask = mask};
+}
+
+static clj_ipv6_cidr_t make_ipv6_cidr(const char *ip, uint8_t prefix_len) {
+  clj_ipv6_cidr_t out;
+  memset(&out, 0, sizeof(out));
+  CHECK(inet_pton(AF_INET6, ip, out.addr) == 1);
+  out.prefix_len = prefix_len;
+  return out;
+}
+
+static void set_mock_peer_v4(const char *ip) {
+  memset(&g_mock_peer, 0, sizeof(g_mock_peer));
+  struct sockaddr_in *sin = (struct sockaddr_in *)&g_mock_peer.ss;
+  sin->sin_family = AF_INET;
+  CHECK(inet_pton(AF_INET, ip, &sin->sin_addr) == 1);
+  g_mock_peer.ss_len = sizeof(*sin);
+}
+
+static void set_mock_peer_v6(const char *ip) {
+  memset(&g_mock_peer, 0, sizeof(g_mock_peer));
+  struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&g_mock_peer.ss;
+  sin6->sin6_family = AF_INET6;
+  CHECK(inet_pton(AF_INET6, ip, &sin6->sin6_addr) == 1);
+  g_mock_peer.ss_len = sizeof(*sin6);
+}
+
+static void set_mock_peer_unix(const char *path) {
+  memset(&g_mock_peer, 0, sizeof(g_mock_peer));
+  struct sockaddr_un *sun = (struct sockaddr_un *)&g_mock_peer.ss;
+  sun->sun_family = AF_UNIX;
+  size_t len = strlen(path);
+  memcpy(sun->sun_path, path, len + 1);
+  g_mock_peer.ss_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+}
+
+static size_t count_headers_named(const h2o_headers_t *headers,
+                                  const char *name, size_t name_len) {
+  size_t n = 0;
+  for (size_t i = 0; i < headers->size; ++i) {
+    const h2o_iovec_t *entry_name = headers->entries[i].name;
+    if (entry_name != NULL && entry_name->len == name_len &&
+        h2o_lcstris(entry_name->base, entry_name->len, name, name_len))
+      ++n;
+  }
+  return n;
+}
+
+static h2o_iovec_t first_header_named(const h2o_headers_t *headers,
+                                      const char *name, size_t name_len) {
+  for (size_t i = 0; i < headers->size; ++i) {
+    const h2o_iovec_t *entry_name = headers->entries[i].name;
+    if (entry_name != NULL && entry_name->len == name_len &&
+        h2o_lcstris(entry_name->base, entry_name->len, name, name_len))
+      return headers->entries[i].value;
+  }
+  return h2o_iovec_init(NULL, 0);
+}
+
+static void check_trusted_proxy_capture_peer(void) {
+  h2o_conn_callbacks_t cbs = {.get_peername = mock_get_peername};
+  h2o_conn_t conn = {.callbacks = &cbs};
+  char ip_buf[INET6_ADDRSTRLEN];
+  int has_ip = 0;
+  int trusted = 0;
+
+  clj_ipv4_cidr_t v4_all[] = {make_ipv4_cidr("0.0.0.0", 0)};
+  clj_ipv4_cidr_t v4_exact[] = {make_ipv4_cidr("127.0.0.1", 32),
+                                make_ipv4_cidr("10.0.0.0", 8)};
+  clj_trusted_proxies_t tp_v4_all = {.ipv4 = v4_all, .ipv4_count = 1};
+  clj_trusted_proxies_t tp_v4 = {.ipv4 = v4_exact, .ipv4_count = 2};
+
+  set_mock_peer_v4("198.51.100.42");
+  clj_proxy_capture_peer(&conn, &tp_v4_all, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(g_mock_peer.calls == 1);
+  CHECK(has_ip == 1);
+  CHECK(strcmp(ip_buf, "198.51.100.42") == 0);
+  CHECK(trusted == 1);
+
+  set_mock_peer_v4("10.25.30.40");
+  clj_proxy_capture_peer(&conn, &tp_v4, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(g_mock_peer.calls == 1);
+  CHECK(has_ip == 1 && strcmp(ip_buf, "10.25.30.40") == 0 && trusted == 1);
+
+  set_mock_peer_v4("127.0.0.2");
+  clj_proxy_capture_peer(&conn, &tp_v4, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && strcmp(ip_buf, "127.0.0.2") == 0 && trusted == 0);
+
+  /* IPv4-mapped IPv6 peer normalizes to IPv4 and matches IPv4 CIDRs. */
+  set_mock_peer_v6("::ffff:10.9.8.7");
+  clj_proxy_capture_peer(&conn, &tp_v4, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(g_mock_peer.calls == 1);
+  CHECK(has_ip == 1 && strcmp(ip_buf, "10.9.8.7") == 0 && trusted == 1);
+
+  /* Non-byte-aligned IPv6 /53 prefix plus /0, /64, /128. */
+  clj_ipv6_cidr_t v6_rules[] = {make_ipv6_cidr("2001:db8:abcd:1000::", 53),
+                                make_ipv6_cidr("fd00:1234:5678:9abc::", 64),
+                                make_ipv6_cidr("::1", 128)};
+  clj_trusted_proxies_t tp_v6 = {.ipv6 = v6_rules, .ipv6_count = 3};
+
+  set_mock_peer_v6("2001:db8:abcd:17ff::42");
+  clj_proxy_capture_peer(&conn, &tp_v6, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && trusted == 1);
+
+  set_mock_peer_v6("2001:db8:abcd:1800::1");
+  clj_proxy_capture_peer(&conn, &tp_v6, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && trusted == 0);
+
+  set_mock_peer_v6("fd00:1234:5678:9abc::1");
+  clj_proxy_capture_peer(&conn, &tp_v6, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && trusted == 1);
+
+  set_mock_peer_v6("fd00:1234:5678:9abd::1");
+  clj_proxy_capture_peer(&conn, &tp_v6, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && trusted == 0);
+
+  set_mock_peer_v6("::1");
+  clj_proxy_capture_peer(&conn, &tp_v6, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && strcmp(ip_buf, "::1") == 0 && trusted == 1);
+
+  clj_ipv6_cidr_t v6_all[] = {make_ipv6_cidr("::", 0)};
+  clj_trusted_proxies_t tp_v6_all = {.ipv6 = v6_all, .ipv6_count = 1};
+  set_mock_peer_v6("2606:4700:4700::1111");
+  clj_proxy_capture_peer(&conn, &tp_v6_all, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && trusted == 1);
+
+  /* IPv4-mapped IPv6 peer must NOT match IPv6 ::/0 because it normalizes to IPv4. */
+  set_mock_peer_v6("::ffff:192.0.2.1");
+  clj_proxy_capture_peer(&conn, &tp_v6_all, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 1 && strcmp(ip_buf, "192.0.2.1") == 0 && trusted == 0);
+
+  /* Unix socket peers never report an IP string. */
+  clj_trusted_proxies_t tp_unix = {.trust_unix = 1};
+  set_mock_peer_unix("/tmp/test.sock");
+  clj_proxy_capture_peer(&conn, &tp_unix, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 0 && ip_buf[0] == '\0' && trusted == 1);
+
+  clj_trusted_proxies_t tp_empty = {0};
+  set_mock_peer_unix("/tmp/test.sock");
+  clj_proxy_capture_peer(&conn, &tp_empty, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 0 && ip_buf[0] == '\0' && trusted == 0);
+
+  /* Failed get_peername yields untrusted and no IP. */
+  memset(&g_mock_peer, 0, sizeof(g_mock_peer));
+  clj_proxy_capture_peer(&conn, &tp_v4_all, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  CHECK(has_ip == 0 && trusted == 0);
+}
+
+static void check_prepare_forwarded_headers(void) {
+  h2o_globalconf_t conf;
+  h2o_config_init(&conf);
+  h2o_context_t ctx = {.globalconf = &conf};
+  h2o_hostconf_t hostconf = {0};
+  h2o_conn_callbacks_t cbs = {.get_peername = mock_get_peername};
+
+  size_t rec_size =
+      sizeof(clj_entrypoint_hosts_t) + 2 * sizeof(h2o_hostconf_t *);
+  clj_entrypoint_hosts_t *ep = calloc(1, rec_size);
+  CHECK(ep != NULL);
+  ep->self = ep;
+  ep->entrypoint = 0;
+  ep->host_count = 1;
+  ep->hosts[0] = &hostconf;
+  ep->hosts[1] = NULL;
+
+  h2o_conn_t conn = {.ctx = &ctx, .hosts = ep->hosts, .callbacks = &cbs};
+
+  /* 1. Untrusted IPv4 peer with repeated spoofed headers and spoofed scheme. */
+  {
+    ep->tls_enabled = 0;
+    memset(&ep->trusted_proxies, 0, sizeof(ep->trusted_proxies));
+    set_mock_peer_v4("198.51.100.7");
+    h2o_req_t req;
+    memset(&req, 0, sizeof(req));
+    h2o_mem_init_pool(&req.pool);
+    req.conn = &conn;
+    req.input.scheme = &H2O_URL_SCHEME_HTTPS;
+    req.input.authority = h2o_iovec_init(H2O_STRLIT("public.example.com"));
+    /* Mix tokenized (maybe_token=1) and string-backed (maybe_token=0) entries. */
+    h2o_add_header_by_str(&req.pool, &req.headers, H2O_STRLIT("x-forwarded-for"),
+                          1, NULL, H2O_STRLIT("1.2.3.4"));
+    h2o_add_header_by_str(&req.pool, &req.headers, H2O_STRLIT("x-forwarded-for"),
+                          0, NULL, H2O_STRLIT("5.6.7.8"));
+    h2o_add_header_by_str(&req.pool, &req.headers,
+                          H2O_STRLIT("x-forwarded-proto"), 1, NULL,
+                          H2O_STRLIT("https"));
+    h2o_add_header_by_str(&req.pool, &req.headers,
+                          H2O_STRLIT("x-forwarded-proto"), 1, NULL,
+                          H2O_STRLIT("wss"));
+    h2o_add_header_by_str(&req.pool, &req.headers,
+                          H2O_STRLIT("x-forwarded-host"), 1, NULL,
+                          H2O_STRLIT("evil.example"));
+    h2o_add_header_by_str(&req.pool, &req.headers,
+                          H2O_STRLIT("x-forwarded-host"), 1, NULL,
+                          H2O_STRLIT("evil2.example"));
+
+    clj_proxy_prepare_forwarded_headers(&req);
+
+    CHECK(count_headers_named(&req.headers, H2O_STRLIT("x-forwarded-for")) == 1);
+    CHECK(count_headers_named(&req.headers, H2O_STRLIT("x-forwarded-proto")) ==
+          1);
+    CHECK(count_headers_named(&req.headers, H2O_STRLIT("x-forwarded-host")) ==
+          1);
+    h2o_iovec_t xff =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-for"));
+    h2o_iovec_t xfp =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-proto"));
+    h2o_iovec_t xfh =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-host"));
+    CHECK(h2o_memis(xff.base, xff.len, H2O_STRLIT("198.51.100.7")));
+    CHECK(h2o_memis(xfp.base, xfp.len, H2O_STRLIT("http")));
+    CHECK(h2o_memis(xfh.base, xfh.len, H2O_STRLIT("public.example.com")));
+    h2o_mem_clear_pool(&req.pool);
+  }
+
+  /* 2. Trusted IPv4 peer folds repeated XFF and preserves XFP/XFH. */
+  {
+    clj_ipv4_cidr_t v4[] = {make_ipv4_cidr("10.0.0.0", 8)};
+    ep->tls_enabled = 0;
+    ep->trusted_proxies = (clj_trusted_proxies_t){.ipv4 = v4, .ipv4_count = 1};
+    set_mock_peer_v4("10.0.0.9");
+    h2o_req_t req;
+    memset(&req, 0, sizeof(req));
+    h2o_mem_init_pool(&req.pool);
+    req.conn = &conn;
+    req.input.authority = h2o_iovec_init(H2O_STRLIT("internal.local"));
+    /* Mix tokenized and string-backed X-Forwarded-For entries. */
+    h2o_add_header_by_str(&req.pool, &req.headers, H2O_STRLIT("x-forwarded-for"),
+                          1, NULL, H2O_STRLIT("203.0.113.1"));
+    h2o_add_header_by_str(&req.pool, &req.headers, H2O_STRLIT("x-forwarded-for"),
+                          0, NULL, H2O_STRLIT("198.51.100.2"));
+    h2o_add_header_by_str(&req.pool, &req.headers,
+                          H2O_STRLIT("x-forwarded-proto"), 1, NULL,
+                          H2O_STRLIT("https"));
+    h2o_add_header_by_str(&req.pool, &req.headers,
+                          H2O_STRLIT("x-forwarded-host"), 1, NULL,
+                          H2O_STRLIT("edge.example.com"));
+
+    clj_proxy_prepare_forwarded_headers(&req);
+
+    CHECK(count_headers_named(&req.headers, H2O_STRLIT("x-forwarded-for")) == 1);
+    h2o_iovec_t xff =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-for"));
+    h2o_iovec_t xfp =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-proto"));
+    h2o_iovec_t xfh =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-host"));
+    CHECK(h2o_memis(xff.base, xff.len,
+                    H2O_STRLIT("203.0.113.1, 198.51.100.2, 10.0.0.9")));
+    CHECK(h2o_memis(xfp.base, xfp.len, H2O_STRLIT("https")));
+    CHECK(h2o_memis(xfh.base, xfh.len, H2O_STRLIT("edge.example.com")));
+    h2o_mem_clear_pool(&req.pool);
+  }
+
+  /* 3. Trusted IPv4 peer fills TLS fallback proto and host when omitted. */
+  {
+    clj_ipv4_cidr_t v4[] = {make_ipv4_cidr("10.0.0.0", 8)};
+    ep->tls_enabled = 1;
+    ep->trusted_proxies = (clj_trusted_proxies_t){.ipv4 = v4, .ipv4_count = 1};
+    set_mock_peer_v4("10.0.0.9");
+    h2o_req_t req;
+    memset(&req, 0, sizeof(req));
+    h2o_mem_init_pool(&req.pool);
+    req.conn = &conn;
+    req.input.authority = h2o_iovec_init(H2O_STRLIT("tls.example.com"));
+
+    clj_proxy_prepare_forwarded_headers(&req);
+
+    h2o_iovec_t xff =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-for"));
+    h2o_iovec_t xfp =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-proto"));
+    h2o_iovec_t xfh =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-host"));
+    CHECK(h2o_memis(xff.base, xff.len, H2O_STRLIT("10.0.0.9")));
+    CHECK(h2o_memis(xfp.base, xfp.len, H2O_STRLIT("https")));
+    CHECK(h2o_memis(xfh.base, xfh.len, H2O_STRLIT("tls.example.com")));
+    h2o_mem_clear_pool(&req.pool);
+  }
+
+  /* 4. Trusted AF_UNIX peer preserves XFF without appending a Unix suffix. */
+  {
+    ep->tls_enabled = 0;
+    ep->trusted_proxies = (clj_trusted_proxies_t){.trust_unix = 1};
+    set_mock_peer_unix("/tmp/proxy.sock");
+    h2o_req_t req;
+    memset(&req, 0, sizeof(req));
+    h2o_mem_init_pool(&req.pool);
+    req.conn = &conn;
+    req.input.authority = h2o_iovec_init(H2O_STRLIT("unix.example.com"));
+    h2o_add_header_by_str(&req.pool, &req.headers, H2O_STRLIT("x-forwarded-for"),
+                          1, NULL, H2O_STRLIT("203.0.113.5"));
+
+    clj_proxy_prepare_forwarded_headers(&req);
+
+    h2o_iovec_t xff =
+        first_header_named(&req.headers, H2O_STRLIT("x-forwarded-for"));
+    CHECK(h2o_memis(xff.base, xff.len, H2O_STRLIT("203.0.113.5")));
+    h2o_mem_clear_pool(&req.pool);
+  }
+
+  /* 5. Untrusted AF_UNIX peer strips spoofed XFF and emits no XFF. */
+  {
+    ep->tls_enabled = 0;
+    ep->trusted_proxies = (clj_trusted_proxies_t){.trust_unix = 0};
+    set_mock_peer_unix("/tmp/proxy.sock");
+    h2o_req_t req;
+    memset(&req, 0, sizeof(req));
+    h2o_mem_init_pool(&req.pool);
+    req.conn = &conn;
+    req.input.authority = h2o_iovec_init(H2O_STRLIT("unix.example.com"));
+    h2o_add_header_by_str(&req.pool, &req.headers, H2O_STRLIT("x-forwarded-for"),
+                          1, NULL, H2O_STRLIT("203.0.113.5"));
+
+    clj_proxy_prepare_forwarded_headers(&req);
+
+    CHECK(count_headers_named(&req.headers, H2O_STRLIT("x-forwarded-for")) == 0);
+    h2o_mem_clear_pool(&req.pool);
+  }
+
+  free(ep);
+  h2o_config_dispose(&conf);
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 2);
   ca_file = argv[1];
@@ -1556,6 +1916,8 @@ int main(int argc, char **argv) {
   check_retiring_cap_and_rapid_updates_drain();
   check_global_proxy_revision_lifecycle();
   check_global_proxy_retiring_with_leased_socket_and_dns();
+  check_trusted_proxy_capture_peer();
+  check_prepare_forwarded_headers();
 
   const char *skip = heap_skip_reason();
   if (skip != NULL) {

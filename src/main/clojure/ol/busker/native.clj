@@ -279,6 +279,21 @@
   "clj_h2o_accept_ctx_size"
   [] :long)
 
+(def ffi-clj-ipv4-cidr-t
+  [:struct [[:addr :int]
+            [:mask :int]]])
+
+(def ffi-clj-ipv6-cidr-t
+  [:struct [[:addr [:array :byte 16]]
+            [:prefix_len :byte]]])
+
+(def ffi-clj-trusted-proxies-t
+  [:struct [[:ipv4 :pointer]
+            [:ipv4_count :long]
+            [:ipv6 :pointer]
+            [:ipv6_count :long]
+            [:trust_unix :byte]]])
+
 (defcfn entrypoint-hosts-size
   "Gets the native size of a `clj_entrypoint_hosts_t` with `host-count` hosts."
   "clj_h2o_entrypoint_hosts_size"
@@ -287,10 +302,11 @@
 (defcfn entrypoint-hosts-init
   "Fills the `clj_entrypoint_hosts_t` at `record` for entrypoint index
   `entrypoint` with the `host-count` hostconf pointers of the native array
-  `hosts`, and returns the hosts array for that entrypoint's accept contexts,
-  or NULL."
+  `hosts`, `tls-enabled` (1 for TLS, 0 for plain), and optional
+  `trusted-proxies` pointer, and returns the hosts array for that entrypoint's
+  accept contexts, or NULL."
   "clj_h2o_entrypoint_hosts_init"
-  [:pointer :uint32 :pointer :uint32] :pointer)
+  [:pointer :uint32 :pointer :uint32 :int :pointer] :pointer)
 
 (defcfn config-fallback-host
   "Returns the hostconf that answers 404 when no host of a connection matches."

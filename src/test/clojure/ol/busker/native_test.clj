@@ -206,6 +206,9 @@
           :generator       16
           :request-meta    120
           :entrypoint-hosts (native/entrypoint-hosts-size 2)
+          :ipv4-cidr       8
+          :ipv6-cidr       17
+          :trusted-proxies 40
           :request-context (native/req-ctx-size)
           :globalconf      336
           :ticket          128}
@@ -217,7 +220,10 @@
           :h2o-header      (ffi/sizeof native/ffi-h2o-header-t)
           :generator       (ffi/sizeof native/ffi-h2o-generator-t)
           :request-meta    (ffi/sizeof native/ffi-clj-req-meta-t)
-          :entrypoint-hosts (+ 16 (* 3 8))
+          :entrypoint-hosts (+ 64 (* 3 8))
+          :ipv4-cidr       (ffi/sizeof native/ffi-clj-ipv4-cidr-t)
+          :ipv6-cidr       (ffi/sizeof native/ffi-clj-ipv6-cidr-t)
+          :trusted-proxies (ffi/sizeof native/ffi-clj-trusted-proxies-t)
           :request-context (ffi/sizeof native/ffi-clj-req-ctx-t)
           :globalconf      (ffi/sizeof native/ffi-clj-h2o-flat-globalconf-t)
           :ticket          (ffi/sizeof native/ffi-clj-session-ticket-t)})))

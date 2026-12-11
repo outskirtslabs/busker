@@ -390,4 +390,9 @@
                                   :proxy {:targets ["http://127.0.0.1:9000"]}})]
         (is (= {:mode :full-generation}
                (classify-configs proxy-base
-                                 (assoc-in proxy-base [:dispatch :api :proxy :request-headers] nil))))))))
+                                 (assoc-in proxy-base [:dispatch :api :proxy :request-headers] nil))))))
+    (testing "changing entrypoint :trusted-proxies escalates to :full-generation"
+      (is (= {:mode :full-generation}
+             (classify-configs base
+                               (assoc-in base [:entrypoints :http :trusted-proxies]
+                                         ["127.0.0.1/32"])))))))

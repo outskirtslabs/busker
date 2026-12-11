@@ -352,10 +352,22 @@ h2o_hostconf_t **
 clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
                               uint32_t entrypoint,
                               h2o_hostconf_t *const *hosts,
-                              uint32_t host_count) {
+                              uint32_t host_count,
+                              int tls_enabled,
+                              const clj_trusted_proxies_t *trusted_proxies) {
   if (record == NULL || hosts == NULL || host_count == 0 ||
       entrypoint == CLJ_ENTRYPOINT_UNKNOWN)
     return NULL;
+  if (trusted_proxies != NULL) {
+    if (trusted_proxies->ipv4_count > 0 && trusted_proxies->ipv4 == NULL)
+      return NULL;
+    if (trusted_proxies->ipv6_count > 0 && trusted_proxies->ipv6 == NULL)
+      return NULL;
+    for (size_t i = 0; i < trusted_proxies->ipv6_count; ++i) {
+      if (trusted_proxies->ipv6[i].prefix_len > 128)
+        return NULL;
+    }
+  }
   for (uint32_t i = 0; i < host_count; ++i) {
     if (hosts[i] == NULL)
       return NULL;
@@ -365,6 +377,13 @@ clj_h2o_entrypoint_hosts_init(clj_entrypoint_hosts_t *record,
   record->self = record;
   record->entrypoint = entrypoint;
   record->host_count = host_count;
+  record->tls_enabled = tls_enabled ? 1 : 0;
+  if (trusted_proxies != NULL) {
+    record->trusted_proxies = *trusted_proxies;
+    record->trusted_proxies.trust_unix = trusted_proxies->trust_unix ? 1 : 0;
+  } else {
+    memset(&record->trusted_proxies, 0, sizeof(record->trusted_proxies));
+  }
   return record->hosts;
 }
 
@@ -381,12 +400,8 @@ void clj_h2o_hostconf_set_strict_match(h2o_hostconf_t *hostconf,
 /* Returns the entrypoint index of the listener that accepted the request's
  * connection, from the hosts array H2O kept for the connection. */
 static uint32_t clj_request_entrypoint(h2o_req_t *req) {
-  h2o_hostconf_t **hosts = req->conn->hosts;
-  if (hosts == NULL || hosts == req->conn->ctx->globalconf->hosts)
-    return CLJ_ENTRYPOINT_UNKNOWN;
-  clj_entrypoint_hosts_t *record =
-      H2O_STRUCT_FROM_MEMBER(clj_entrypoint_hosts_t, hosts, hosts);
-  return record->self == record ? record->entrypoint : CLJ_ENTRYPOINT_UNKNOWN;
+  const clj_entrypoint_hosts_t *record = clj_h2o_request_entrypoint_hosts(req);
+  return record != NULL ? record->entrypoint : CLJ_ENTRYPOINT_UNKNOWN;
 }
 
 void clj_handler_set_on_req(h2o_handler_t *handler,
@@ -1547,6 +1562,8 @@ int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
          cmd->cmd != H2O_HEADERS_CMD_NULL; ++cmd)
       h2o_rewrite_headers(&req->pool, &req->headers, cmd);
   }
+  if (plan.overrides != NULL)
+    clj_proxy_prepare_forwarded_headers(req);
   h2o_reprocess_request(req, plan.method, plan.scheme, plan.authority,
                         plan.path, plan.overrides, 0);
   return CLJ_FORWARD_OK;
@@ -2139,6 +2156,9 @@ void clj_h2o_create_globalconf(h2o_globalconf_t *conf,
   /* H2O's default leaves out HTTP/1.1, which then cannot send the
      `100 Continue` of a lazy body read. */
   conf->send_informational_mode = H2O_SEND_INFORMATIONAL_MODE_ALL;
+  /* Busker prepares x-forwarded-* headers before upstream reprocessing. */
+  conf->proxy.emit_x_forwarded_headers = 0;
+  conf->proxy.preserve_x_forwarded_proto = 1;
 
   if (flat != NULL)
     clj_h2o_apply_flat_config(conf, flat);

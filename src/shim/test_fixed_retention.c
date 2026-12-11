@@ -461,7 +461,7 @@ static void test_upcalls_receive_waiting_cleanups(clj_mt_receiver_t *receiver,
   h2o_conn_callbacks_t callbacks = {0};
   h2o_conn_t conn = {
       .ctx = &context,
-      .hosts = clj_h2o_entrypoint_hosts_init(entrypoint, 0, hostconfs, 1),
+      .hosts = clj_h2o_entrypoint_hosts_init(entrypoint, 0, hostconfs, 1, 0, NULL),
       .callbacks = &callbacks};
   CHECK(conn.hosts != NULL);
   h2o_req_t req = {.conn = &conn};

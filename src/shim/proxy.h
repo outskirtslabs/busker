@@ -42,6 +42,24 @@ typedef enum {
   CLJ_PROXY_HOST_CUSTOM = 2
 } clj_proxy_host_mode_t;
 
+typedef struct {
+  uint32_t addr;
+  uint32_t mask;
+} clj_ipv4_cidr_t;
+
+typedef struct {
+  uint8_t addr[16];
+  uint8_t prefix_len;
+} clj_ipv6_cidr_t;
+
+typedef struct {
+  const clj_ipv4_cidr_t *ipv4;
+  size_t ipv4_count;
+  const clj_ipv6_cidr_t *ipv6;
+  size_t ipv6_count;
+  uint8_t trust_unix;
+} clj_trusted_proxies_t;
+
 /* Milliseconds, except max_buffer_size in bytes. keepalive_timeout is how
  * long an idle upstream HTTP/1.1 connection stays in its socket pool. */
 typedef struct {
@@ -254,5 +272,18 @@ int clj_h2o_send_plain_response(h2o_req_t *req, int status, const char *reason,
  * iovec when `s` is NULL, empty, or contains non-printable ASCII bytes. */
 h2o_iovec_t clj_h2o_format_proxy_status_identity(h2o_mem_pool_t *pool,
                                                  const char *s, size_t len);
+
+/* Takes one peer address snapshot via get_peername, formats any IPv4/IPv6
+ * peer into `ip_buf` (normalizing IPv4-mapped IPv6 to IPv4), and reports
+ * whether the peer matches `tp`. */
+void clj_proxy_capture_peer(h2o_conn_t *conn, const clj_trusted_proxies_t *tp,
+                            char *ip_buf, size_t ip_buf_len, int *out_has_ip,
+                            int *out_trusted);
+
+/* Sanitizes and populates x-forwarded-for, x-forwarded-proto, and
+ * x-forwarded-host on `req->headers` according to the accepting entrypoint's
+ * trusted-proxies policy and TLS setting. Call only before an upstream
+ * h2o_reprocess_request. */
+void clj_proxy_prepare_forwarded_headers(h2o_req_t *req);
 
 #endif /* CLJ_H2O_PROXY_H */

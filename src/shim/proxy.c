@@ -1,9 +1,10 @@
-#include "proxy.h"
+#include "shim.h"
 #include "h2o/balancer.h"
 #include "h2o/socketpool.h"
 #include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <pthread.h>
@@ -11,7 +12,26 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/un.h>
+
+_Static_assert(sizeof(clj_ipv4_cidr_t) == 8, "FFM ipv4 cidr size");
+_Static_assert(offsetof(clj_ipv4_cidr_t, mask) == 4, "FFM ipv4 cidr mask");
+_Static_assert(sizeof(clj_ipv6_cidr_t) == 17, "FFM ipv6 cidr size");
+_Static_assert(offsetof(clj_ipv6_cidr_t, prefix_len) == 16,
+               "FFM ipv6 cidr prefix_len");
+_Static_assert(offsetof(clj_trusted_proxies_t, ipv4) == 0,
+               "FFM trusted proxies ipv4 offset");
+_Static_assert(offsetof(clj_trusted_proxies_t, ipv4_count) == 8,
+               "FFM trusted proxies ipv4_count offset");
+_Static_assert(offsetof(clj_trusted_proxies_t, ipv6) == 16,
+               "FFM trusted proxies ipv6 offset");
+_Static_assert(offsetof(clj_trusted_proxies_t, ipv6_count) == 24,
+               "FFM trusted proxies ipv6_count offset");
+_Static_assert(offsetof(clj_trusted_proxies_t, trust_unix) == 32,
+               "FFM trusted proxies trust_unix offset");
+_Static_assert(sizeof(clj_trusted_proxies_t) == 40,
+               "FFM trusted proxies size");
 
 _Static_assert(offsetof(clj_proxy_route_t, target_urls) == 40,
                "FFM proxy route target offset");
@@ -251,6 +271,9 @@ void clj_proxy_configure_global(h2o_globalconf_t *conf,
      generation is disposed, so upstreams use HTTP/1.1 only */
   conf->proxy.protocol_ratio.http2 = 0;
   conf->proxy.protocol_ratio.http3 = 0;
+  /* Busker prepares x-forwarded-* headers before upstream reprocessing. */
+  conf->proxy.emit_x_forwarded_headers = 0;
+  conf->proxy.preserve_x_forwarded_proto = 1;
   h2o_socketpool_set_timeout(&conf->proxy.global_socketpool,
                              timeouts->keepalive_timeout);
   h2o_socketpool_set_ssl_ctx(&conf->proxy.global_socketpool, ssl_ctx);
@@ -763,6 +786,269 @@ int clj_h2o_send_plain_response(h2o_req_t *req, int status, const char *reason,
   return 0;
 }
 
+static int ipv6_cidr_match(const uint8_t peer[16],
+                           const clj_ipv6_cidr_t *cidr) {
+  uint8_t full_bytes = cidr->prefix_len / 8;
+  uint8_t rem_bits = cidr->prefix_len % 8;
+  if (full_bytes > 0 && memcmp(peer, cidr->addr, full_bytes) != 0)
+    return 0;
+  if (rem_bits > 0) {
+    uint8_t mask = (uint8_t)(0xffu << (8u - rem_bits));
+    if ((peer[full_bytes] & mask) != (cidr->addr[full_bytes] & mask))
+      return 0;
+  }
+  return 1;
+}
+
+void clj_proxy_capture_peer(h2o_conn_t *conn, const clj_trusted_proxies_t *tp,
+                            char *ip_buf, size_t ip_buf_len, int *out_has_ip,
+                            int *out_trusted) {
+  if (out_has_ip != NULL)
+    *out_has_ip = 0;
+  if (out_trusted != NULL)
+    *out_trusted = 0;
+  if (ip_buf != NULL && ip_buf_len > 0)
+    ip_buf[0] = '\0';
+  if (conn == NULL || conn->callbacks == NULL ||
+      conn->callbacks->get_peername == NULL)
+    return;
+
+  struct sockaddr_storage ss;
+  memset(&ss, 0, sizeof(ss));
+  socklen_t ss_len =
+      conn->callbacks->get_peername(conn, (struct sockaddr *)&ss);
+  if (ss_len == 0)
+    return;
+
+  if (ss.ss_family == AF_UNIX) {
+    if (out_trusted != NULL)
+      *out_trusted = (tp != NULL && tp->trust_unix != 0) ? 1 : 0;
+    return;
+  }
+
+  if (ss.ss_family == AF_INET) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+    if (ss_len < sizeof(*sin))
+      return;
+    if (ip_buf != NULL && ip_buf_len > 0 &&
+        inet_ntop(AF_INET, &sin->sin_addr, ip_buf, (socklen_t)ip_buf_len) !=
+            NULL) {
+      if (out_has_ip != NULL)
+        *out_has_ip = 1;
+    }
+    if (out_trusted != NULL && tp != NULL && tp->ipv4_count > 0 &&
+        tp->ipv4 != NULL) {
+      uint32_t peer_addr = ntohl(sin->sin_addr.s_addr);
+      for (size_t i = 0; i < tp->ipv4_count; ++i) {
+        if ((peer_addr & tp->ipv4[i].mask) ==
+            (tp->ipv4[i].addr & tp->ipv4[i].mask)) {
+          *out_trusted = 1;
+          break;
+        }
+      }
+    }
+    return;
+  }
+
+  if (ss.ss_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&ss;
+    if (ss_len < sizeof(*sin6))
+      return;
+    if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+      struct in_addr v4;
+      memcpy(&v4.s_addr, sin6->sin6_addr.s6_addr + 12, 4);
+      if (ip_buf != NULL && ip_buf_len > 0 &&
+          inet_ntop(AF_INET, &v4, ip_buf, (socklen_t)ip_buf_len) != NULL) {
+        if (out_has_ip != NULL)
+          *out_has_ip = 1;
+      }
+      if (out_trusted != NULL && tp != NULL && tp->ipv4_count > 0 &&
+          tp->ipv4 != NULL) {
+        uint32_t peer_addr = ntohl(v4.s_addr);
+        for (size_t i = 0; i < tp->ipv4_count; ++i) {
+          if ((peer_addr & tp->ipv4[i].mask) ==
+              (tp->ipv4[i].addr & tp->ipv4[i].mask)) {
+            *out_trusted = 1;
+            break;
+          }
+        }
+      }
+      return;
+    }
+    if (ip_buf != NULL && ip_buf_len > 0 &&
+        inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, (socklen_t)ip_buf_len) !=
+            NULL) {
+      if (out_has_ip != NULL)
+        *out_has_ip = 1;
+    }
+    if (out_trusted != NULL && tp != NULL && tp->ipv6_count > 0 &&
+        tp->ipv6 != NULL) {
+      for (size_t i = 0; i < tp->ipv6_count; ++i) {
+        if (ipv6_cidr_match(sin6->sin6_addr.s6_addr, &tp->ipv6[i])) {
+          *out_trusted = 1;
+          break;
+        }
+      }
+    }
+  }
+}
+
+static ssize_t find_header_by_name(const h2o_headers_t *headers,
+                                   const h2o_token_t *token,
+                                   const h2o_iovec_t *name, ssize_t cursor) {
+  size_t start = cursor < 0 ? 0 : (size_t)cursor + 1;
+  for (size_t i = start; i < headers->size; ++i) {
+    const h2o_iovec_t *entry_name = headers->entries[i].name;
+    if (token != NULL && entry_name == &token->buf)
+      return (ssize_t)i;
+    if (entry_name != NULL && entry_name->len == name->len &&
+        h2o_lcstris(entry_name->base, entry_name->len, name->base, name->len))
+      return (ssize_t)i;
+  }
+  return -1;
+}
+
+static void delete_headers_by_name(h2o_headers_t *headers, const char *name,
+                                   size_t name_len) {
+  const h2o_token_t *token = h2o_lookup_token(name, name_len);
+  h2o_iovec_t target = h2o_iovec_init(name, name_len);
+  ssize_t cursor = -1;
+  while (1) {
+    ssize_t idx = find_header_by_name(headers, token, &target, cursor);
+    if (idx == -1)
+      break;
+    h2o_delete_header(headers, idx);
+    cursor = idx - 1;
+  }
+}
+
+static int has_header_by_name(const h2o_headers_t *headers, const char *name,
+                              size_t name_len) {
+  const h2o_token_t *token = h2o_lookup_token(name, name_len);
+  h2o_iovec_t target = h2o_iovec_init(name, name_len);
+  return find_header_by_name(headers, token, &target, -1) != -1;
+}
+
+static void add_forwarded_header(h2o_mem_pool_t *pool, h2o_headers_t *headers,
+                                 const char *name, size_t name_len,
+                                 const char *value, size_t value_len) {
+  h2o_iovec_t copied = h2o_strdup(pool, value, value_len);
+  h2o_add_header_by_str(pool, headers, name, name_len, 1, NULL, copied.base,
+                        copied.len);
+}
+
+void clj_proxy_prepare_forwarded_headers(h2o_req_t *req) {
+  if (req == NULL)
+    return;
+  const clj_entrypoint_hosts_t *entrypoint =
+      clj_h2o_request_entrypoint_hosts(req);
+  const clj_trusted_proxies_t *tp =
+      entrypoint != NULL ? &entrypoint->trusted_proxies : NULL;
+  const char *proto =
+      (entrypoint != NULL && entrypoint->tls_enabled) ? "https" : "http";
+  size_t proto_len =
+      (entrypoint != NULL && entrypoint->tls_enabled) ? 5 : 4;
+
+  char ip_buf[INET6_ADDRSTRLEN];
+  int has_ip = 0;
+  int trusted = 0;
+  clj_proxy_capture_peer(req->conn, tp, ip_buf, sizeof(ip_buf), &has_ip,
+                         &trusted);
+  size_t ip_len = has_ip ? strlen(ip_buf) : 0;
+
+  if (!trusted) {
+    delete_headers_by_name(&req->headers, H2O_STRLIT("x-forwarded-for"));
+    delete_headers_by_name(&req->headers, H2O_STRLIT("x-forwarded-proto"));
+    delete_headers_by_name(&req->headers, H2O_STRLIT("x-forwarded-host"));
+    if (ip_len > 0) {
+      add_forwarded_header(&req->pool, &req->headers,
+                           H2O_STRLIT("x-forwarded-for"), ip_buf, ip_len);
+    }
+    add_forwarded_header(&req->pool, &req->headers,
+                         H2O_STRLIT("x-forwarded-proto"), proto, proto_len);
+    if (req->input.authority.base != NULL && req->input.authority.len > 0) {
+      add_forwarded_header(&req->pool, &req->headers,
+                           H2O_STRLIT("x-forwarded-host"),
+                           req->input.authority.base, req->input.authority.len);
+    }
+    return;
+  }
+
+  const h2o_token_t *xff_token =
+      h2o_lookup_token(H2O_STRLIT("x-forwarded-for"));
+  h2o_iovec_t xff_name = h2o_iovec_init(H2O_STRLIT("x-forwarded-for"));
+  size_t total_len = 0;
+  size_t part_count = 0;
+  ssize_t cursor = -1;
+  while (1) {
+    ssize_t idx = find_header_by_name(&req->headers, xff_token, &xff_name,
+                                      cursor);
+    if (idx == -1)
+      break;
+    h2o_iovec_t v = req->headers.entries[idx].value;
+    if (v.len > 0) {
+      if (part_count > 0)
+        total_len += 2;
+      total_len += v.len;
+      ++part_count;
+    }
+    cursor = idx;
+  }
+  if (ip_len > 0) {
+    if (part_count > 0)
+      total_len += 2;
+    total_len += ip_len;
+    ++part_count;
+  }
+  char *combined = NULL;
+  if (total_len > 0) {
+    combined = h2o_mem_alloc_pool(&req->pool, char, total_len);
+    char *dst = combined;
+    size_t written = 0;
+    cursor = -1;
+    while (1) {
+      ssize_t idx = find_header_by_name(&req->headers, xff_token, &xff_name,
+                                        cursor);
+      if (idx == -1)
+        break;
+      h2o_iovec_t v = req->headers.entries[idx].value;
+      if (v.len > 0) {
+        if (written > 0) {
+          memcpy(dst, ", ", 2);
+          dst += 2;
+        }
+        memcpy(dst, v.base, v.len);
+        dst += v.len;
+        ++written;
+      }
+      cursor = idx;
+    }
+    if (ip_len > 0) {
+      if (written > 0) {
+        memcpy(dst, ", ", 2);
+        dst += 2;
+      }
+      memcpy(dst, ip_buf, ip_len);
+    }
+  }
+  delete_headers_by_name(&req->headers, H2O_STRLIT("x-forwarded-for"));
+  if (combined != NULL) {
+    h2o_add_header_by_str(&req->pool, &req->headers,
+                          H2O_STRLIT("x-forwarded-for"), 1, NULL, combined,
+                          total_len);
+  }
+  if (!has_header_by_name(&req->headers, H2O_STRLIT("x-forwarded-proto"))) {
+    add_forwarded_header(&req->pool, &req->headers,
+                         H2O_STRLIT("x-forwarded-proto"), proto, proto_len);
+  }
+  if (!has_header_by_name(&req->headers, H2O_STRLIT("x-forwarded-host")) &&
+      req->input.authority.base != NULL && req->input.authority.len > 0) {
+    add_forwarded_header(&req->pool, &req->headers,
+                         H2O_STRLIT("x-forwarded-host"),
+                         req->input.authority.base, req->input.authority.len);
+  }
+}
+
 static int clj_proxy_on_req(h2o_handler_t *super, h2o_req_t *req) {
   clj_proxy_handler_t *self =
       H2O_STRUCT_FROM_MEMBER(clj_proxy_handler_t, super, super);
@@ -846,6 +1132,7 @@ static int clj_proxy_on_req(h2o_handler_t *super, h2o_req_t *req) {
   };
 
   h2o_iovec_t path = h2o_build_destination(req, NULL, 0, 0);
+  clj_proxy_prepare_forwarded_headers(req);
   h2o_reprocess_request(req, req->method, req->scheme, effective_authority,
                         path, overrides, 0);
   return 0;

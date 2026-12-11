@@ -3,6 +3,7 @@
   `lib/handler/proxy.c`, on every downstream protocol, with no JVM upcall."
   {:clj-kondo/config '{:lint-as {ol.busker.proxy-fixtures/with-servers clojure.core/let}}}
   (:require
+   [clojure.edn :as edn]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [ol.busker :as busker]
@@ -606,3 +607,243 @@
           (is (seq tunnels))
           (is (nil? (busker/stop! server)))
           (is (= kept-before (count @@#'generation/failed-retirements_))))))))
+
+(defn- raw-http1-edn
+  "Sends raw HTTP/1.1 `request-text` to `127.0.0.1:port` and parses the EDN
+  response body."
+  [port ^String request-text]
+  (with-open [socket (Socket. "127.0.0.1" (int port))]
+    (.setSoTimeout socket 5000)
+    (let [out (.getOutputStream socket)
+          in (.getInputStream socket)]
+      (.write out (.getBytes request-text StandardCharsets/US_ASCII))
+      (.flush out)
+      (let [resp (String. (.readAllBytes in) StandardCharsets/UTF_8)
+            [_ body] (str/split resp #"\r\n\r\n" 2)]
+        (edn/read-string body)))))
+
+(defn- raw-h2c-edn
+  "Sends one HTTP/2 prior-knowledge request with `headers` on `port` and parses
+  the EDN response body."
+  [port headers]
+  (with-open [socket (Socket. "127.0.0.1" (int port))]
+    (.setSoTimeout socket 5000)
+    (let [in (.getInputStream socket)
+          out (.getOutputStream socket)
+          send! (fn [^bytes b] (.write out b) (.flush out))
+          body (ByteArrayOutputStream.)]
+      (send! (.getBytes "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" StandardCharsets/ISO_8859_1))
+      (send! (h2-frame 4 0 0 (byte-array 0)))
+      (send! (h2-frame 1 5 1 (hpack-literals headers)))
+      (loop []
+        (let [{:keys [type flags stream payload] :as frame} (read-h2-frame in)]
+          (assert (some? frame) "HTTP/2 stream ended before END_STREAM")
+          (when (and (= 4 type) (zero? (bit-and flags 1)))
+            (send! (h2-frame 4 1 0 (byte-array 0))))
+          (when (and (= 0 type) (= 1 stream))
+            (.write body ^bytes payload))
+          (if (and (= 1 stream)
+                   (or (= 0 type) (= 1 type))
+                   (pos? (bit-and flags 1)))
+            (edn/read-string (.toString body StandardCharsets/UTF_8))
+            (recur)))))))
+
+(deftest forwarded-headers-untrusted-and-spoofing-test
+  (testing "untrusted clients cannot spoof X-Forwarded-* headers or X-Forwarded-Proto via request scheme"
+    (with-servers [up (start-upstream! :a)
+                   px (start-proxy!
+                       {:dispatch {:api {:proxy {:targets (upstream-url up)}}}})]
+      (testing "HTTP/1.1, h2c, HTTPS/1.1, HTTP/2, and HTTP/3 strip spoofed headers and use entrypoint TLS"
+        (doseq [[scheme :as protocol] [[:http :h1] [:http :h2c] [:https :h1] [:https :h2] [:https :h3]]]
+          (let [port ((:ports px) scheme)
+                expected-host (if (= :https scheme) "localhost.examp1e.net" "127.0.0.1")
+                {:keys [headers]}
+                (fetch-edn protocol (:ports px) "/echo"
+                           :args ["-H" "X-Forwarded-For: 1.2.3.4"
+                                  "-H" "X-Forwarded-For: 5.6.7.8"
+                                  "-H" "X-Forwarded-Proto: ftp"
+                                  "-H" "X-Forwarded-Host: evil.example"])]
+            (is (= "127.0.0.1" (get headers "x-forwarded-for")) (str protocol))
+            (is (= (name scheme) (get headers "x-forwarded-proto")) (str protocol))
+            (is (= (str expected-host ":" port) (get headers "x-forwarded-host")) (str protocol)))))
+      (testing "HTTP/1.1 absolute-form https:// request on a plain entrypoint emits x-forwarded-proto http"
+        (let [{:keys [headers]}
+              (raw-http1-edn
+               (:http (:ports px))
+               (str "GET https://spoof.example/echo HTTP/1.1\r\n"
+                    "Host: spoof.example\r\n"
+                    "X-Forwarded-For: 1.2.3.4\r\n"
+                    "X-Forwarded-Proto: https\r\n"
+                    "X-Forwarded-Host: evil.example\r\n"
+                    "Connection: close\r\n\r\n"))]
+          (is (= "127.0.0.1" (get headers "x-forwarded-for")))
+          (is (= "http" (get headers "x-forwarded-proto")))
+          (is (= "spoof.example" (get headers "x-forwarded-host")))))
+      (testing "HTTP/2 :scheme https on a plain entrypoint emits x-forwarded-proto http"
+        (let [{:keys [headers]}
+              (raw-h2c-edn
+               (:http (:ports px))
+               [[":method" "GET"]
+                [":scheme" "https"]
+                [":path" "/echo"]
+                [":authority" "spoof.example"]
+                ["x-forwarded-for" "1.2.3.4"]
+                ["x-forwarded-proto" "https"]
+                ["x-forwarded-host" "evil.example"]])]
+          (is (= "127.0.0.1" (get headers "x-forwarded-for")))
+          (is (= "http" (get headers "x-forwarded-proto")))
+          (is (= "spoof.example" (get headers "x-forwarded-host"))))))))
+
+(deftest trusted-proxies-pivot-and-overrides-test
+  (testing "two-entrypoint pivot server strips spoofed headers on :public and preserves them on :internal"
+    (with-servers [up (start-upstream! :a)]
+      (let [pub-port (util/free-port)
+            int-port (util/free-port)
+            server (busker/start!
+                    {:n-workers 2
+                     :entrypoints {:public {:bind (str "127.0.0.1:" pub-port)
+                                            :tls false
+                                            :trusted-proxies []}
+                                   :internal {:bind (str "127.0.0.1:" int-port)
+                                              :tls false
+                                              :trusted-proxies ["127.0.0.1/32"]}}
+                     :dispatch {:api {:match {:path "/api"}
+                                      :proxy {:targets (upstream-url up)}}
+                                :override {:match {:path "/override"}
+                                           :proxy {:targets (upstream-url up)
+                                                   :request-headers {:set {"x-forwarded-proto" "custom-proto"}
+                                                                     :unset ["x-forwarded-host"]}}}}})]
+        (try
+          (util/wait-for-port-open! "127.0.0.1" pub-port)
+          (util/wait-for-port-open! "127.0.0.1" int-port)
+          (let [pub-res (fetch-edn [:http :h1] {:http pub-port} "/api"
+                                   :args ["-H" "Host: pub.example"
+                                          "-H" "X-Forwarded-For: 203.0.113.1"
+                                          "-H" "X-Forwarded-Proto: https"
+                                          "-H" "X-Forwarded-Host: cdn.example"])
+                int-res (fetch-edn [:http :h1] {:http int-port} "/api"
+                                   :args ["-H" "Host: internal.example"
+                                          "-H" "X-Forwarded-For: 203.0.113.1"
+                                          "-H" "X-Forwarded-For: 198.51.100.2"
+                                          "-H" "X-Forwarded-Proto: https"
+                                          "-H" "X-Forwarded-Host: cdn.example"])
+                int-fallback (fetch-edn [:http :h1] {:http int-port} "/api"
+                                        :args ["-H" "Host: internal.example"])
+                override-res (fetch-edn [:http :h1] {:http pub-port} "/override"
+                                        :args ["-H" "Host: pub.example"])]
+            (is (= {"x-forwarded-for" "127.0.0.1"
+                    "x-forwarded-proto" "http"
+                    "x-forwarded-host" "pub.example"}
+                   (select-keys (:headers pub-res)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= {"x-forwarded-for" "203.0.113.1, 198.51.100.2, 127.0.0.1"
+                    "x-forwarded-proto" "https"
+                    "x-forwarded-host" "cdn.example"}
+                   (select-keys (:headers int-res)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= {"x-forwarded-for" "127.0.0.1"
+                    "x-forwarded-proto" "http"
+                    "x-forwarded-host" "internal.example"}
+                   (select-keys (:headers int-fallback)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= "custom-proto" (get-in override-res [:headers "x-forwarded-proto"])))
+            (is (not (contains? (:headers override-res) "x-forwarded-host"))))
+          (finally
+            (busker/stop! server)))))))
+
+(deftest trusted-proxies-unix-entrypoint-test
+  (testing "Unix domain socket entrypoints respect :trusted-proxies [:unix] and never append a Unix suffix"
+    (let [trusted-sock (util/temp-unix-socket-path)
+          untrusted-sock (util/temp-unix-socket-path)]
+      (with-servers [up (start-upstream! :a)]
+        (let [server (busker/start!
+                      {:n-workers 2
+                       :entrypoints {:trusted {:bind (str "unix:" trusted-sock)
+                                               :tls false
+                                               :trusted-proxies [:unix]}
+                                     :untrusted {:bind (str "unix:" untrusted-sock)
+                                                 :tls false
+                                                 :trusted-proxies []}}
+                       :dispatch {:api {:proxy {:targets (upstream-url up)}}}})]
+          (try
+            (util/wait-for-curl-ready! :http :h1 nil "/echo" :host "unix.example" :unix-socket trusted-sock)
+            (util/wait-for-curl-ready! :http :h1 nil "/echo" :host "unix.example" :unix-socket untrusted-sock)
+            (let [curl-unix (fn [sock extra-args]
+                              (let [res (util/curl :http :h1 nil "/echo"
+                                                   :host "unix.example"
+                                                   :unix-socket sock
+                                                   :args extra-args)]
+                                (is (= 0 (:exit res)) (:err res))
+                                (edn/read-string (:out res))))
+                  trusted-with-hdrs (curl-unix trusted-sock
+                                               ["-H" "X-Forwarded-For: 203.0.113.5"
+                                                "-H" "X-Forwarded-Proto: https"
+                                                "-H" "X-Forwarded-Host: edge.example"])
+                  trusted-empty (curl-unix trusted-sock [])
+                  untrusted-spoofed (curl-unix untrusted-sock
+                                               ["-H" "X-Forwarded-For: 203.0.113.5"
+                                                "-H" "X-Forwarded-Proto: https"
+                                                "-H" "X-Forwarded-Host: evil.example"])]
+              (is (= {"x-forwarded-for" "203.0.113.5"
+                      "x-forwarded-proto" "https"
+                      "x-forwarded-host" "edge.example"}
+                     (select-keys (:headers trusted-with-hdrs)
+                                  ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+              (is (not (contains? (:headers trusted-empty) "x-forwarded-for")))
+              (is (= {"x-forwarded-proto" "http"
+                      "x-forwarded-host" "unix.example"}
+                     (select-keys (:headers trusted-empty)
+                                  ["x-forwarded-proto" "x-forwarded-host"])))
+              (is (not (contains? (:headers untrusted-spoofed) "x-forwarded-for")))
+              (is (= {"x-forwarded-proto" "http"
+                      "x-forwarded-host" "unix.example"}
+                     (select-keys (:headers untrusted-spoofed)
+                                  ["x-forwarded-proto" "x-forwarded-host"]))))
+            (finally
+              (busker/stop! server))))))))
+
+(deftest trusted-proxies-ipv6-entrypoint-test
+  (testing "IPv6 :trusted-proxies rules pack cleanly across FFM and match live ::1 peers"
+    (with-servers [up (start-upstream! :a)]
+      (let [trusted-port (util/free-port)
+            untrusted-port (util/free-port)
+            server (busker/start!
+                    {:n-workers 2
+                     :entrypoints {:trusted {:bind (str "[::1]:" trusted-port)
+                                             :tls false
+                                             :http3? false
+                                             :trusted-proxies ["fd00::/64" "::/64"]}
+                                   :untrusted {:bind (str "[::1]:" untrusted-port)
+                                               :tls false
+                                               :http3? false
+                                               :trusted-proxies ["fd00::/64" "::2/128"]}}
+                     :dispatch {:api {:proxy {:targets (upstream-url up)}}}})]
+        (try
+          (is (= 0 (:exit (util/wait-for-curl-ready! :http :h1 trusted-port "/echo" :host "::1"))))
+          (is (= 0 (:exit (util/wait-for-curl-ready! :http :h1 untrusted-port "/echo" :host "::1"))))
+          (let [curl-v6 (fn [port extra-args]
+                          (let [res (util/curl :http :h1 port "/echo"
+                                               :host "::1"
+                                               :args (into ["-H" "Host: v6.example"] extra-args))]
+                            (is (= 0 (:exit res)) (:err res))
+                            (edn/read-string (:out res))))
+                trusted-res (curl-v6 trusted-port
+                                     ["-H" "X-Forwarded-For: 2001:db8::9"
+                                      "-H" "X-Forwarded-Proto: https"
+                                      "-H" "X-Forwarded-Host: edge.v6.example"])
+                untrusted-res (curl-v6 untrusted-port
+                                       ["-H" "X-Forwarded-For: 2001:db8::9"
+                                        "-H" "X-Forwarded-Proto: https"
+                                        "-H" "X-Forwarded-Host: evil.v6.example"])]
+            (is (= {"x-forwarded-for" "2001:db8::9, ::1"
+                    "x-forwarded-proto" "https"
+                    "x-forwarded-host" "edge.v6.example"}
+                   (select-keys (:headers trusted-res)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"])))
+            (is (= {"x-forwarded-for" "::1"
+                    "x-forwarded-proto" "http"
+                    "x-forwarded-host" "v6.example"}
+                   (select-keys (:headers untrusted-res)
+                                ["x-forwarded-for" "x-forwarded-proto" "x-forwarded-host"]))))
+          (finally
+            (busker/stop! server)))))))
