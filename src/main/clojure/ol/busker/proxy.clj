@@ -63,10 +63,10 @@
   and a `:path` forward also cannot change `expect`.
   Header values must be strings without control characters other than tab.
 
-  With `:url`, the upstream request carries the client's request headers with
-  the edits, `x-forwarded-for`, `x-forwarded-proto` and `via`, and the
-  authority of `:url` as its `host`. An `Expect: 100-continue` goes to the
-  upstream, and its `100 Continue` goes to the client. libh2o rewrites a
+  With `:url`, the upstream request carries the client's request headers,
+  `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host`, `via`, the
+  `:headers` edits, and the authority of `:url` as its `host`. An `Expect: 100-continue` goes to
+  the upstream, and its `100 Continue` goes to the client. libh2o rewrites a
   `location` response header with the `http` origin of the upstream to the
   scheme and authority of the client request. The route's `:headers` and
   `:on-log` apply to the forwarded response. Upstream connections use the

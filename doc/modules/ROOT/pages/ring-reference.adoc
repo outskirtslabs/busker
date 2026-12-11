@@ -280,8 +280,7 @@ A request that came in on another port, such as `localhost:8080`, needs a `:host
                                 {:status 401 :body "Unauthorized"}))}
             :api {:match {:host "api.internal"}
                   :internal? true
-                  :proxy {:targets ["http://127.0.0.1:9000" "http://127.0.0.1:9001"]
-                          :preserve-host? true}}}}
+                  :proxy {:targets ["http://127.0.0.1:9000" "http://127.0.0.1:9001"]}}}}
 ----
 
 The route gets the request with the header edits, the new method, path and authority, and the scheme of the client request.

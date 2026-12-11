@@ -63,52 +63,51 @@ usually only a single route: the Ring handler for every request.
 
 Busker accepts the following top-level config keys.
 
-`:entrypoints` and `:dispatch` are required. Other keys are optional and
-either use their documented default or remain unset.
+`:entrypoints` and `:dispatch` are required.
 
-[options="header"]
+[cols="30,16,54",options="header"]
 |===
-| key | value
-| `:entrypoints` | Map of entrypoint ids to entrypoint maps (see below).
-| `:dispatch` | Map of route ids to route maps (see below).
-| `:tls` | Global TLS, certificate, ACME, and session ticket config (see below).
-| `:proxy` | Defaults of the `:proxy` routes and the settings of `ol.busker.proxy/forward` and `ol.busker.client/request`: timeouts, buffer size and upstream TLS trust (see <<Reverse proxy routes>>).
-| `:n-workers` | Positive integer event loop worker count. The default is half the processors available to the JVM, rounded down, at least `2` and at most `8`.
-| `:worker-hot-poll-micros` | Non-negative integer, default `0`. Longest time in microseconds that a worker with live requests polls for new work before it sleeps. `0` disables the poll. A positive value such as `50` lowers latency when handlers finish inside it, and costs up to that much worker CPU per idle gap.
-| `:request-threads` | `:per-request` (default) or `:reuse-within-connection`. `:per-request` runs every request on a new virtual thread. `:reuse-within-connection` lets quick requests of one connection run one after another on one virtual thread, which can help many quick HTTP/2 and HTTP/3 requests per connection on machines with many CPUs. Anything bound to the thread then stays for the next request of that connection. See xref:ROOT:topics/runtime-model.adoc#sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection].
-| `:max-connections` | Positive integer connection cap, default `1024`.
-| `:output-buffer-size` | Positive response byte budget and native streaming block size, default `32768`. Zero is invalid.
-| `:fixed-response-max-body-size` | Largest body in bytes that a fixed-response slot takes, `1` to `Integer/MAX_VALUE`, default `32768`. The limit is the smaller of this and `:output-buffer-size`. See <<Output storage and backpressure>>.
-| `:fixed-response-slots` | Fixed-response slots per worker, `1` to `65535`, default `256`. See <<Output storage and backpressure>>.
-| `:large-response-head-warnings?` | Boolean, default `true`. Logs at most one `:ol.busker.response/large-head` warning a minute for response heads that do not fit a fixed-response slot.
-| `:server-name` | Server header value, default `"ol.busker/dev"`.
-| `:proxy-status-identity` | Optional Proxy-Status identity.
-| `:max-request-entity-size` | Optional positive integer request body byte limit.
-| `:max-delegations` | Optional positive integer internal delegation limit.
-| `:max-reprocesses` | Optional positive integer internal reprocess limit.
-| `:handshake-timeout` | Optional TLS handshake timeout in milliseconds.
-| `:max-spare-pipes` | Optional non-negative idle pipe cache limit.
-| `:http1-req-timeout` | Optional HTTP/1.1 request timeout in milliseconds, default 10000. It also limits how long an upload waits for the handler to read `:body` or start a response.
-| `:http1-req-io-timeout` | Optional HTTP/1.1 request I/O timeout in milliseconds. See <<HTTP/1 streaming timeouts>>.
-| `:http1-upgrade?` | Allow h2c upgrade, default `true`.
-| `:http1-req-io-timeout-while-generating?` | Also run `:http1-req-io-timeout` while a response waits for the application's next output, default `false`. See <<HTTP/1 streaming timeouts>>.
-| `:http2-idle-timeout` | Optional HTTP/2 idle timeout in milliseconds.
-| `:http2-graceful-shutdown-timeout` | Optional HTTP/2 graceful shutdown timeout in milliseconds.
-| `:http2-max-streams` | Optional positive integer concurrent HTTP/2 stream limit.
-| `:http2-max-requests` | Optional positive integer concurrent HTTP/2 request limit.
-| `:http2-max-streaming-requests` | Optional positive integer streaming request limit.
-| `:http2-max-priority-streams` | Optional positive integer priority stream tracking limit.
-| `:http2-stream-window-size` | Optional positive integer per-stream window bytes.
-| `:http2-dos-delay` | Optional suspicious behavior delay in milliseconds.
-| `:http3-idle-timeout` | Optional HTTP/3 idle timeout in milliseconds.
-| `:http3-graceful-shutdown-timeout` | Optional HTTP/3 graceful shutdown timeout in milliseconds.
-| `:http3-stream-window-size` | Optional positive integer per-stream window bytes.
-| `:http3-ack-frequency` | Optional non-negative ACK frequency; `0` uses the QUIC default.
-| `:compress?` | Enable response compression, default `true`.
-| `:compress-min-size` | Minimum response bytes for compression, default `100`.
-| `:compress-gzip-level` | Gzip level `0` through `9`, default `1`.
-| `:compress-brotli-level` | Brotli level `0` through `11`, default `1`.
-| `:compress-zstd-level` | Zstandard compression level, default `3`.
+| Key | Default | Description
+| `:entrypoints` | Required | Map of entrypoint ids to entrypoint maps (see <<entrypoints_entrypoints,Entrypoints>>).
+| `:dispatch` | Required | Map of route ids to route maps (see <<routes_dispatch,Routes>>).
+| `:tls` | See below | Global TLS, certificate, ACME, and session ticket config (see <<tls_tls_top_level,TLS>>).
+| `:proxy` | See below | Defaults for `:proxy` routes, `ol.busker.proxy/forward`, and `ol.busker.client/request` (see <<Reverse proxy routes>>).
+| `:n-workers` | `2` to `8` | Event loop worker count. Defaults to half the processors available to the JVM, rounded down, clamped to `2`–`8`.
+| `:worker-hot-poll-micros` | `0` | Longest time in microseconds that a worker with live requests polls for new work before sleeping (`0` disables polling). A small value such as `50` lowers latency at the cost of extra CPU per idle gap.
+| `:request-threads` | `:per-request` | `:per-request` runs each request on a new virtual thread. `:reuse-within-connection` reuses one virtual thread across quick requests on the same connection (see xref:ROOT:topics/runtime-model.adoc#sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection]).
+| `:max-connections` | `1024` | Maximum concurrent connections.
+| `:output-buffer-size` | `32768` | Response byte budget and native streaming block size (positive integer).
+| `:fixed-response-max-body-size` | `32768` | Largest body in bytes that fits a fixed-response slot (`1` to `Integer/MAX_VALUE`, capped by `:output-buffer-size`). See <<Output storage and backpressure>>.
+| `:fixed-response-slots` | `256` | Fixed-response slots per worker (`1` to `65535`). See <<Output storage and backpressure>>.
+| `:large-response-head-warnings?` | `true` | Log at most one `:ol.busker.response/large-head` warning per minute when a response head does not fit a fixed-response slot.
+| `:server-name` | `"ol.busker/dev"` | `Server` response header value.
+| `:proxy-status-identity` | None | `Proxy-Status` header identity.
+| `:max-request-entity-size` | libh2o default | Maximum request body size in bytes.
+| `:max-delegations` | libh2o default | Maximum internal request delegations.
+| `:max-reprocesses` | libh2o default | Maximum internal request reprocesses.
+| `:handshake-timeout` | libh2o default | TLS handshake timeout in milliseconds.
+| `:max-spare-pipes` | libh2o default | Maximum idle pipe cache entries.
+| `:http1-req-timeout` | `10000` | HTTP/1.1 request timeout in milliseconds. Also limits how long an upload waits for the handler to read `:body` or start a response.
+| `:http1-req-io-timeout` | `5000` | HTTP/1.1 request I/O timeout in milliseconds (see <<HTTP/1 streaming timeouts>>).
+| `:http1-upgrade?` | `true` | Allow HTTP/1.1 to h2c upgrade.
+| `:http1-req-io-timeout-while-generating?` | `false` | Also run `:http1-req-io-timeout` while a response waits for the application's next output (see <<HTTP/1 streaming timeouts>>).
+| `:http2-idle-timeout` | libh2o default | HTTP/2 idle timeout in milliseconds.
+| `:http2-graceful-shutdown-timeout` | libh2o default | HTTP/2 graceful shutdown timeout in milliseconds.
+| `:http2-max-streams` | libh2o default | Maximum concurrent HTTP/2 streams per connection.
+| `:http2-max-requests` | libh2o default | Maximum concurrent HTTP/2 requests per connection.
+| `:http2-max-streaming-requests` | libh2o default | Maximum concurrent HTTP/2 streaming requests per connection.
+| `:http2-max-priority-streams` | libh2o default | Maximum idle/closed streams tracked for HTTP/2 priority.
+| `:http2-stream-window-size` | libh2o default | HTTP/2 per-stream window size in bytes.
+| `:http2-dos-delay` | libh2o default | Delay in milliseconds for suspicious HTTP/2 behavior.
+| `:http3-idle-timeout` | `30000` | HTTP/3 idle timeout in milliseconds.
+| `:http3-graceful-shutdown-timeout` | libh2o default | HTTP/3 graceful shutdown timeout in milliseconds.
+| `:http3-stream-window-size` | libh2o default | HTTP/3 per-stream window size in bytes.
+| `:http3-ack-frequency` | QUIC default | Non-negative HTTP/3 ACK frequency (`0` uses the QUIC default).
+| `:compress?` | `true` | Enable response compression.
+| `:compress-min-size` | `100` | Minimum response bytes for compression.
+| `:compress-gzip-level` | `1` | Gzip compression level (`0` through `9`).
+| `:compress-brotli-level` | `1` | Brotli compression level (`0` through `11`).
+| `:compress-zstd-level` | `3` | Zstandard compression level.
 |===
 
 === Output storage and backpressure
@@ -140,15 +139,7 @@ Keep at most one heartbeat receipt pending, and skip a heartbeat while one is pe
 
 == Entrypoints (`:entrypoints`)
 
-Entrypoints describe how traffic enters Busker.
-
-Each entrypoint gives a stable id to one or more bind addresses and the
-protocol and TLS settings used by those listeners. The id exists so other
-config sections can refer to the entrypoint without repeating host and port
-details.
-
-`:entrypoints` in the top-level config is a map from keyword entrypoint ids to
-maps:
+`:entrypoints` maps keyword ids to listener configurations that routes can reference by id:
 
 [source,clojure]
 ----
@@ -157,38 +148,28 @@ maps:
                :secure {:bind ":8443"}}}
 ----
 
-The ids (`:plain` and `:secure` above) are arbitrary user-defined keywords.
-
-- `:bind` is a string or non-empty vector of strings.
-  TCP and UDP bind forms are `":8080"`, `"host:8080"`, and `"[::1]:8080"`.
-  Unix domain sockets use pathname form `"unix:/path.sock"` or abstract
-  namespace form `"unix:@abstract-name"`.
-- `:tls` is `false` for cleartext or a map to enable TLS.
-  A TLS entrypoint requires top-level `:tls :certificates :load` or
-  `:tls :certificates :manage`. Entrypoint-local TLS settings use the same keys
-  as top-level `:tls`, but certificate material remains top-level.
-- `:http1?` and `:http2?` default to `true`.
-- `:http3?` defaults to `true` when TLS is enabled and `false` otherwise.
-  HTTP/3 requires TLS and is not supported on Unix domain sockets.
+[cols="20,16,64",options="header"]
+|===
+| Key | Default | Description
+| `:bind` | Required | Address string or non-empty vector of strings: `":8080"`, `"host:8080"`, `"[::1]:8080"`, `"unix:/path.sock"`, or `"unix:@abstract"`.
+| `:tls` | Enabled | `false` for cleartext, or a map of entrypoint TLS overrides. Requires top-level `:tls :certificates`.
+| `:http1?` | `true` | Enable HTTP/1.1.
+| `:http2?` | `true` | Enable HTTP/2.
+| `:http3?` | `true` with TLS, else `false` | Enable HTTP/3. Requires TLS and is not supported on Unix sockets.
+| `:trusted-proxies` | `[]` | Vector of IPv4/IPv6 addresses or CIDRs (or `:unix`) whose `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` headers Busker trusts when proxying. Busker replaces those headers for untrusted peers, and keeps them for trusted peers while appending the peer IP to `X-Forwarded-For`.
+|===
 
 == Routes (`:dispatch`)
 
-Routes describe which Ring handler answers each request.
-
-`:dispatch` in the top-level config is a map of route ids to route maps. A
-route id is a keyword such as `:app` or `:api`.
-
-For conventional Clojure programs, the most common shape is a single route
-that sends every request to one Ring handler. Start with this unless one
-server serves several sites or entrypoints:
+`:dispatch` maps keyword route ids to route configurations.
+For a single-handler app, define one catch-all route:
 
 [source,clojure]
 ----
 {:dispatch {:app {:handler your-ring-handler}}}
 ----
 
-A route can match a host and a path prefix, and can apply to some
-entrypoints only:
+Routes can also match specific hosts, path prefixes, and entrypoints:
 
 [source,clojure]
 ----
@@ -201,62 +182,26 @@ entrypoints only:
                     :handler my.admin/handler}}}
 ----
 
-- `:handler` - Ring handler function, var, or qualified symbol. A var or a
-  symbol calls the current value of the var on each request, so a REPL
-  redefinition takes effect without a reload.
-- `:proxy` - Reverse proxy map; see <<Reverse proxy routes>>. A route has
-  exactly one of `:handler` and `:proxy`.
-- `:match` - Optional map with `:host` and `:path` (default:
-  `{:host "*" :path "/"}`).
-- `:entrypoints` - Optional set of entrypoint ids where the route applies
-  (default: all entrypoints).
-- `:headers` - Optional response headers (see <<Route response headers>>).
-- `:on-log` - Optional access log function, var, or qualified symbol (see
-  <<Route access logs>>).
-- `:internal?` - Optional boolean (default: `false`). When `true`, only
-  internal xref:ring-reference.adoc#forwarding_to_another_route[`ol.busker.proxy/forward`]
-  requests can reach the route. Direct external requests receive `404` without
-  applying `:headers`, `:on-log`, `route-metrics`, `:handler`, or `:proxy`.
+[cols="16,22,62",options="header"]
+|===
+| Key | Default | Description
+| `:handler` | None | Ring handler function, var, or qualified symbol. Vars and symbols deref per request so REPL changes take effect without reloading.
+| `:proxy` | None | Reverse proxy map (see <<Reverse proxy routes>>). Each route takes either `:handler` or `:proxy`.
+| `:match` | `{:host "*" :path "/"}` | Request `:host` and `:path` prefix that select the route.
+| `:entrypoints` | All entrypoints | Set of entrypoint ids where the route applies.
+| `:headers` | None | Static response headers (see <<Route response headers>>).
+| `:on-log` | None | Access log function, var, or qualified symbol (see <<Route access logs>>).
+| `:internal?` | `false` | When `true`, only internal xref:ring-reference.adoc#forwarding_to_another_route[`ol.busker.proxy/forward`] requests reach the route. Direct external requests get `404`.
+|===
 
-Busker selects a route with libh2o's host and path matching before it calls
-any Clojure code:
+Matching rules:
 
-- `:host` is an exact host name such as `"app.example.com"`, a leading
-  wildcard such as `"*.example.com"`, or `"*"` for every other host. It matches
-  the `Host` header, or the `:authority` of HTTP/2 and HTTP/3, without regard
-  to case. An exact host wins over a wildcard, and a longer wildcard suffix
-  wins over a shorter one. A wildcard does not match the bare domain:
-  `"*.example.com"` does not match `example.com`.
-- A host without a port matches requests that name no port or the default
-  port of their scheme (80 for HTTP, 443 for HTTPS). A host with a port, such
-  as `"api.example.com:8080"`, matches only requests that name that port. A
-  request for a server on a port other than 80 or 443 names that port, so
-  match it with a host and port, or use `"*"`.
-- `:path` is a path prefix that matches whole segments: `"/api"` matches
-  `/api`, `/api/` and `/api/users`, but not `/apix`. The longest matching path
-  of the host wins. A trailing slash makes no difference.
-- When no route of the entrypoint matches the host, and the entrypoint has no
-  `"*"` route, Busker answers 404 without calling a handler. When the host
-  matches but no path does, Busker also answers 404.
-- With managed certificates, each plain entrypoint answers the ACME HTTP-01
-  challenges of each managed name at `/.well-known/acme-challenge`. This
-  applies to requests that name no port, port 80, or a bind port of the
-  entrypoint that no TLS entrypoint explicitly binds for that host. Other
-  paths of that host go to the route that matches them without the challenge,
-  or get 404 when no route of the entrypoint matches. TLS entrypoints do not
-  serve the challenge path, and `ol.busker/route-metrics` does not count
-  challenge requests.
-
-Busker rejects a config when:
-
-- two routes on one entrypoint have the same host, port and path,
-- one entrypoint has a host both without a port and with port 80 or 443,
-- `"*"` has a port, such as `"*:8080"`,
-- a route on a plain entrypoint binds `/.well-known/acme-challenge`, or a
-  path under it, for a host that serves a managed name,
-- or two entrypoints share a host and port but bind different paths or
-  routes to it. A host without a port on a plain and a TLS entrypoint can
-  bind different paths on each.
+- `:host` matches case-insensitively by exact host (`"app.example.com"`), leading wildcard (`"*.example.com"`, which does not match `example.com`), or `"*"`. Exact hosts win over wildcards, and longer wildcards win over shorter ones.
+- A host without a port matches requests with no port or the scheme's default port (`80` or `443`). Include a port (`"api.example.com:8080"`) or use `"*"` to match non-default ports. `"*"` cannot include a port.
+- `:path` matches whole segments (`"/api"` matches `/api/` and `/api/users`, not `/apix`). The longest prefix wins, and trailing slashes make no difference.
+- Unmatched hosts or paths return `404` without calling Clojure.
+- Duplicate host/port/path routes on one entrypoint, or conflicting path tables for the same host and port across entrypoints, fail validation.
+- With managed certificates, plain entrypoints reserve `/.well-known/acme-challenge` for HTTP-01 validation on managed names (excluded from `route-metrics`).
 
 To apply Ring middleware, wrap the handler:
 
@@ -269,8 +214,7 @@ To apply Ring middleware, wrap the handler:
 
 === Route response headers
 
-Busker applies `:headers` to the final response of every request on a route in
-libh2o, without calling the JVM:
+Busker applies `:headers` to every final response on a route in libh2o (including error responses, but not `1xx` responses or tunnel handshakes):
 
 [source,clojure]
 ----
@@ -282,29 +226,18 @@ libh2o, without calling the JVM:
                             :unset ["x-powered-by"]}}}}
 ----
 
-- `:set` - Map of header name to value. Replaces every header of that name.
-- `:add` - Map of header name to a value or a vector of values. Adds one
-  header for each value.
-- `:merge` - Map of header name to a value or a vector of values. Adds each
-  value to the first matching header line's comma-separated list, unless that
-  line already has it.
-- `:unset` - Vector or set of header names. Removes every header of that name.
+[cols="14,86",options="header"]
+|===
+| Key | Description
+| `:set` | Map of header name to value. Replaces every header of that name.
+| `:add` | Map of header name to a value or vector of values. Adds one header per value.
+| `:merge` | Map of header name to a value or vector of values. Appends each value to the first matching comma-separated header line if not already present.
+| `:unset` | Vector or set of header names. Removes every header of that name.
+|===
 
-Header names do not depend on letter case. A name can occur only once in
-`:headers`. A value must not be empty, must not start or end with whitespace
-and must not have control characters other than tab. Busker rejects
-`connection`, `content-length`, `transfer-encoding`, `date` and `server`,
-because libh2o writes these headers.
-
-Busker also applies `:headers` to error responses it sends for the route, such
-as `503` while stopping, but not to informational responses such as
-`103 Early Hints` or successful proxy tunnel handshakes. With response
-compression enabled (`:compress?` true, the default), libh2o chooses the
-encoding first and applies `:headers` after compression adds
-`content-encoding`, `vary`, and `etag`. To prevent invalid compressed
-responses or broken cache keys, Busker rejects changes to `content-encoding`
-and rejects `:set` or `:unset` on `vary` while compression is enabled (use
-`:merge` for `vary`).
+Header names are case-insensitive and can appear only once in `:headers`.
+Busker rejects `connection`, `content-length`, `transfer-encoding`, `date`, and `server`.
+When `:compress?` is `true` (the default), Busker also rejects edits to `content-encoding` and rejects `:set` or `:unset` on `vary` (use `:merge` instead).
 
 === Route metrics
 
@@ -314,11 +247,9 @@ into the JVM. See xref:ROOT:api/ol-busker.adoc#route-metrics[`route-metrics`].
 
 === Route access logs
 
-`:on-log` receives the access log event of each request of a route, on a
-virtual thread after the request ends. A slow or failing `:on-log` does not
-delay or change responses. Busker logs what it throws with Trove under
-`:ol.busker.route-log/on-log-failed`. A var or a symbol calls the current
-value of the var, so a REPL redefinition takes effect without a reload.
+`:on-log` runs on a virtual thread after each request finishes, without delaying responses.
+Exceptions are logged under `:ol.busker.route-log/on-log-failed`.
+Vars and symbols deref per request so REPL redefinitions apply without reloading.
 
 [source,clojure]
 ----
@@ -332,35 +263,26 @@ value of the var, so a REPL redefinition takes effect without a reload.
                   :on-log my.app/log-access}}}
 ----
 
-The event is a map with these keys:
+[cols="28,72",options="header"]
+|===
+| Key | Description
+| `:route-id` | Route keyword id.
+| `:status` | HTTP status integer, or `nil` if the exchange ended before a response head.
+| `:request-method` | Lower-case HTTP method keyword.
+| `:host` | Request authority (`Host` or `:authority`).
+| `:original-uri` | Request target as sent by the client, including query string.
+| `:uri` | Request target served by the route, including query string (differs from `:original-uri` after a rewrite or `proxy/forward`).
+| `:protocol` | `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"`, or `"HTTP/3.0"`.
+| `:bytes-sent` | Response body bytes sent.
+| `:req-body-bytes-received` | Request body bytes received.
+| `:upstream-bytes-sent` | Upstream request bytes (headers included) for `:proxy` or `proxy/forward`, else `0`.
+| `:upstream-bytes-received` | Upstream response bytes (headers included) for `:proxy` or `proxy/forward`, else `0`.
+| `:duration-ns` | Request duration in nanoseconds.
+|===
 
-- `:route-id` - The id of the route.
-- `:status` - The response status, or nil when the exchange ended before a
-  response head, such as when the client disconnected.
-- `:request-method` - The method as a lower-case keyword, as in a Ring request.
-- `:host` - The request authority, the `Host` header or the `:authority` of
-  HTTP/2 and HTTP/3.
-- `:original-uri` - The raw request target (`req->input.path`) as the client
-  sent it, including any query string.
-- `:uri` - The request target (`req->path`) that the route served, including
-  any query string. It differs from `:original-uri` when libh2o processed the
-  request again with another path or query, such as the URL or path of a
-  `proxy/forward`.
-- `:protocol` - `"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`.
-- `:bytes-sent` - The body bytes of the response, without headers.
-- `:req-body-bytes-received` - The body bytes of the request.
-- `:upstream-bytes-sent` and `:upstream-bytes-received` - The bytes of the
-  upstream request and response, headers included, on a `:proxy` route or
-  after a `proxy/forward`. Otherwise 0.
-- `:duration-ns` - The time from the start of the request to the end of the
-  response, or to the end of the exchange when it ended early.
-
-Generation retirement drains the `:on-log` calls of the retired generation up
-to the shutdown timeout (and interrupts callbacks that exceed it). A `reload!`
-retires the previous generation in the background, while `stop!` waits for
-retirement to finish. Do not call `ol.busker/stop!` synchronously on the same
-server from inside `:on-log`. Routes without `:on-log` make no call into the
-JVM when a request ends.
+Busker drains pending `:on-log` calls during shutdown up to the shutdown timeout.
+Do not call `ol.busker/stop!` synchronously on the same server from inside `:on-log`.
+Routes without `:on-log` make no JVM call when a request ends.
 
 === Reverse proxy routes
 
@@ -378,7 +300,6 @@ Busker connects to upstreams over HTTP/1.1, using TLS for `https` targets.
                   :proxy {:targets ["http://127.0.0.1:9000"
                                     {:url "http://127.0.0.1:9001" :weight 2}]
                           :balancer :least-conn
-                          :preserve-host? true
                           :request-headers {:set {"x-proxy" "busker"}
                                             :unset ["cookie"]}}}}}
 ----
@@ -387,14 +308,14 @@ Busker connects to upstreams over HTTP/1.1, using TLS for `https` targets.
 
 A route `:proxy` map accepts these options plus any option from <<Top-level proxy defaults>>:
 
-[options="header"]
+[cols="20,16,64",options="header"]
 |===
-| Key | Value
-| `:targets` | Required. A URL string, or a vector of URL strings and `{:url :weight}` maps (`:weight` `1` to `256`, default `1`). Supports `http://`, `https://`, and `http://[unix:/path/to.sock]/`. Pass `[]` to drain the route and answer `503`.
-| `:balancer` | `:round-robin` (default) or `:least-conn`. Balances new connections per worker and tries the next target when a connection is refused.
-| `:preserve-host?` | Forward the client `Host` header instead of the target host. Default `false`.
-| `:tunnel?` | Tunnel WebSocket upgrades and `CONNECT` requests to the targets. Default `false`.
-| `:request-headers` | Header edits for upstream requests: `:unset` (vector of names), `:set`, `:add`, and `:merge` (maps of name to value), applied after `x-forwarded-for`, `x-forwarded-proto`, and `via`.
+| Key | Default | Description
+| `:targets` | Required | URL string, or vector of URL strings and `{:url :weight}` maps (`:weight` `1` to `256`, default `1`). Supports `http://`, `https://`, and `http://[unix:/path/to.sock]/`. Pass `[]` to drain the route and answer `503`.
+| `:balancer` | `:round-robin` | `:round-robin` or `:least-conn`. Balances new connections per worker and tries the next target when a connection is refused.
+| `:host-header` | `:preserve` | Upstream `Host` header: `:preserve` (original request authority), `:target` (selected target authority, including any explicit port), or a custom authority string such as `"service.internal"`.
+| `:tunnel?` | `false` | Tunnel WebSocket upgrades and `CONNECT` requests to the targets.
+| `:request-headers` | None | Header edits for upstream requests: `:unset` (vector of names), `:set`, `:add`, and `:merge` (maps of name to value), applied after `x-forwarded-for`, `x-forwarded-proto`, `x-forwarded-host`, and `via`.
 |===
 
 A target URL's path replaces the route's `:match :path`.
@@ -405,7 +326,7 @@ For a route at `/api`, Busker forwards `/api/items` to `/items` with target `"ht
 Top-level `:proxy` sets defaults for `:proxy` routes, xref:ROOT:ring-reference.adoc#forwarding_requests[`ol.busker.proxy/forward`], and xref:api/ol-busker-client.adoc#request[`ol.busker.client/request`].
 Each worker keeps a separate global socket pool for `proxy/forward` with `:url` and `client/request`.
 
-[options="header"]
+[cols="26,14,60",options="header"]
 |===
 | Key | Default | Description
 | `:connect-timeout-ms` | `5000` | Upstream connect timeout in milliseconds.
@@ -426,7 +347,7 @@ When the normalized config matches the active snapshot, `reload!` returns `:unch
 
 Otherwise, Busker either updates the _same generation_, keeping open client connections and route metrics intact, or starts a _new generation_ and drains the old one in the background:
 
-[options="header"]
+[cols="3,1",options="header"]
 |===
 | Change | Reload
 | Route `:handler` on an existing `:handler` route | Same generation
@@ -453,44 +374,43 @@ The top-level TLS config describes how Busker terminates encrypted traffic,
 finds certificate material, and runs certificate automation for TLS
 entrypoints.
 
-`:tls` in the top-level config is a map of options:
-
-- `:certificates` - Map of certificate sources and managed names; see below
-  (default: none).
-- `:storage` - `Storage` instance or storage factory map; see Storage factory
-  map below (default: Clave file storage for managed certificates).
-- `:issuers` - Vector of issuer maps; see Issuer maps below
-  (default: Let's Encrypt production).
-- `:issuer-selection` - ACME issuer choice strategy, `:in-order` or `:shuffle`
-  (default: `:in-order`).
-- `:key-type` - Certificate key algorithm (default: `:p256`).
-- `:key-reuse` - Reuse private keys when renewing certificates
-  (default: `false`).
-- `:cache-capacity` - Positive integer certificate cache capacity
-  (default: `1000`).
-- `:solvers` - ACME challenge solver map; see Solvers below
-  (default: Busker-managed `:http-01` for managed certificates).
-- `:ocsp` - OCSP option map; see OCSP map below (default: none).
-- `:config-fn` - Function or qualified symbol returning per-subject/per-domain
-  overrides (default: none).
-- `:http-client` - HTTP client option map for ACME requests (default: none).
-- `:tls-compatibility-mode` - TLS cipher/protocol preset, `:modern` or
-  `:intermediate` (default: `:modern`).
-- `:session-tickets` - Session ticket map; see Session ticket map below
-  (default: enabled in memory).
+[cols="26,20,54",options="header"]
+|===
+| Key | Default | Description
+| `:certificates` | None | Map of certificate sources and managed names (see <<certificates_map_tls_certificates,Certificates map>>).
+| `:storage` | Clave file storage | `Storage` instance or storage factory map (see <<storage_factory_map_tls_storage,Storage factory map>>).
+| `:issuers` | Let's Encrypt prod | Vector of ACME issuer maps (see <<issuer_maps_tls_issuers,Issuer maps>>).
+| `:issuer-selection` | `:in-order` | ACME issuer choice strategy: `:in-order` or `:shuffle`.
+| `:key-type` | `:p256` | Certificate key algorithm.
+| `:key-reuse` | `false` | Reuse private keys when renewing certificates.
+| `:cache-capacity` | `1000` | Positive integer certificate cache capacity.
+| `:solvers` | Built-in `:http-01` | ACME challenge solver map (see <<solvers_tls_solvers,Solvers>>).
+| `:ocsp` | None | OCSP option map (see <<ocsp_map_tls_ocsp,OCSP map>>).
+| `:config-fn` | None | Function or qualified symbol returning per-subject overrides.
+| `:http-client` | None | HTTP client option map for ACME requests.
+| `:tls-compatibility-mode` | `:modern` | TLS cipher and protocol preset: `:modern` or `:intermediate`.
+| `:session-tickets` | Enabled in memory | Session ticket map (see <<session_ticket_map_tls_session_tickets,Session ticket map>>).
+|===
 
 === Certificates map (`:tls :certificates`)
 
-The `:certificates` map contains:
+[cols="16,12,72",options="header"]
+|===
+| Key | Default | Description
+| `:load` | `[]` | Vector of static certificate source maps (see below).
+| `:manage` | `[]` | Vector of domain names (such as `"example.com"` or `"*.example.com"`) Busker obtains and renews automatically.
+|===
 
-- `:load` - Vector of static certificate source maps (default: `[]`).
-** `:type` - Source type, either `:pem` or `:folder` (required).
-** `:cert-file` - PEM certificate chain path for `:pem` sources.
-** `:key-file` - PEM private key path for `:pem` sources.
-** `:path` - Directory path for `:folder` sources.
-- `:manage` - Vector of subject names (domain names) Busker should obtain and
-  renew automatically (default: `[]`).
-** Entries are strings such as `"example.com"` or `"*.example.com"`.
+Each map in `:load` accepts:
+
+[cols="16,14,70",options="header"]
+|===
+| Key | Default | Description
+| `:type` | Required | Source type: `:pem` or `:folder`.
+| `:cert-file` | None | PEM certificate chain path for `:pem` sources.
+| `:key-file` | None | PEM private key path for `:pem` sources.
+| `:path` | None | Directory path for `:folder` sources.
+|===
 
 Static sources in `:load` are read during startup and reload. Busker extracts
 subject names from each certificate and uses SNI to choose a matching static
@@ -531,46 +451,46 @@ The Clave default is to use `<dir>/ol.clave`, where `<dir>` is
 `$STATE_DIRECTORY` (for systemd usage) or `$XDG_DATA_HOME`. While often not
 necessary, you can configure this explicitly.
 
-When used as a map `:storage` contains:
+When used as a map, `:storage` accepts:
 
-- `:factory` - Function or qualified symbol returning an
-  xref:next@ol.clave::api/ol-clave-storage.adoc#Storage[`ol.clave.storage/Storage`]
-  implementation (required).
-- factory-specific keys - Options passed to the factory (default: none).
-  For the built-in filesystem storage factory, see
-  xref:next@ol.clave::api/ol-clave-storage-file.adoc#file-storage[`ol.clave.storage.file/file-storage`].
-  Its options include `:root`, a root directory string or `java.nio.file.Path`.
+[cols="22,14,64",options="header"]
+|===
+| Key | Default | Description
+| `:factory` | Required | Function or qualified symbol returning an xref:next@ol.clave::api/ol-clave-storage.adoc#Storage[`ol.clave.storage/Storage`] implementation.
+| Factory keys | None | Options passed to the factory. For xref:next@ol.clave::api/ol-clave-storage-file.adoc#file-storage[`ol.clave.storage.file/file-storage`], options include `:root` (directory string or `java.nio.file.Path`).
+|===
 
 === Issuer maps (`:tls :issuers`)
 
-The `:issuers` vector contains maps:
+Each map in `:issuers` accepts:
 
-- `:directory-url` - ACME directory URL (required).
-- `:email` - Contact email for certificate notifications (default: none).
-- `:eab` - External account binding credentials for restricted CAs
-  (default: none).
+[cols="20,14,66",options="header"]
+|===
+| Key | Default | Description
+| `:directory-url` | Required | ACME directory URL.
+| `:email` | None | Contact email for certificate notifications.
+| `:eab` | None | External account binding credentials for restricted CAs.
+|===
 
 === OCSP map (`:tls :ocsp`)
 
-The `:ocsp` map contains:
-
-- `:enabled?` - Enable OCSP stapling (default: `true`).
-- `:must-staple?` - Require OCSP must-staple in certificates
-  (default: `false`).
+[cols="20,14,66",options="header"]
+|===
+| Key | Default | Description
+| `:enabled?` | `true` | Enable OCSP stapling.
+| `:must-staple?` | `false` | Require OCSP must-staple in certificates.
+|===
 
 === Session ticket map (`:tls :session-tickets`)
 
-The `:session-tickets` map contains:
-
-- `:disabled?` - Disable session ticket resumption when true
-  (default: `false`).
-- `:persistence` - Session ticket persistence mode, `:memory` or `:storage`
-  (default: `:memory`).
-** `:storage` persistence requires top-level `:tls :storage`.
-- `:max-keys` - Maximum number of ticket keys retained in rotation
-  (default: `4`).
-- `:lifetime-seconds` - TLS session ticket lifetime in seconds
-  (default: `86400`).
+[cols="22,14,64",options="header"]
+|===
+| Key | Default | Description
+| `:disabled?` | `false` | Disable session ticket resumption when `true`.
+| `:persistence` | `:memory` | Session ticket persistence mode: `:memory` or `:storage` (`:storage` requires top-level `:tls :storage`).
+| `:max-keys` | `4` | Maximum number of ticket keys kept in rotation.
+| `:lifetime-seconds` | `86400` | TLS session ticket lifetime in seconds.
+|===
 
 === Solvers (`:tls :solvers`)
 
@@ -584,13 +504,13 @@ managed name without a wildcard, before any route's Ring handler (see
 no route applies to it. Busker does not provide `:dns-01` or `:tls-alpn-01` by
 default. Add those to `:solvers` when needed.
 
-The `:solvers` map contains additional Clave solver entries keyed by challenge
-type:
-
-- `:http-01` - HTTP challenge solver for public HTTP validation. Busker always replaces the value of this key with its integrated solver.
-- `:dns-01` - DNS challenge solver for DNS-provider validation. This is
-  required for wildcard names such as `"*.example.com"`.
-- `:tls-alpn-01` - TLS ALPN challenge solver for port 443 validation.
+[cols="18,82",options="header"]
+|===
+| Key | Description
+| `:http-01` | HTTP challenge solver for public HTTP validation. Busker always replaces this key with its integrated solver.
+| `:dns-01` | DNS challenge solver for DNS-provider validation. Required for wildcard names such as `"*.example.com"`.
+| `:tls-alpn-01` | TLS ALPN challenge solver for port 443 validation.
+|===
 
 To write a custom solver, see
 xref:next@ol.clave::api/ol-clave-certificate.adoc[`ol.clave.certificate`] and

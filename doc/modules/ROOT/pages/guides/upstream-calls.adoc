@@ -26,6 +26,7 @@ libh2o stops reading from the upstream while the client is slow.
 
 Busker drops `host`, `content-length`, `expect`, `proxy-authenticate`, `proxy-authorization`, the hop-by-hop headers, and every header name listed in `connection` from `:headers`, so the headers of the handler's request can pass through.
 The upstream gets the authority of the URL as its `host`.
+Pass `:host-header` to override it.
 
 The response to the client takes its length from the upstream body:
 
