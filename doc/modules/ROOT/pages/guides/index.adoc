@@ -13,7 +13,8 @@ For individual settings and API contracts, see xref:ROOT:configuration.adoc[Conf
 * xref:ROOT:guides/upstream-calls.adoc[Call upstream servers from a handler] — pass upstream responses through, change them, retry and fan out.
 * xref:ROOT:guides/programmable-proxy.adoc[Build a programmable reverse proxy] — combine `:proxy` routes, forwards, upstream calls, access logs and route metrics in front of other servers.
 
-== Concepts
+== Topics
 
-* xref:ROOT:guides/runtime-model.adoc[Runtime model] — understand workers, virtual threads, streaming, and reloads.
-* xref:ROOT:guides/ring-compatibility.adoc[Ring compatibility] — understand how Ring applications fit Busker's execution and streaming model.
+* xref:ROOT:topics/runtime-model.adoc[Runtime model] — understand workers, virtual threads, streaming, and reloads.
+* xref:ROOT:topics/ring-compatibility.adoc[Ring compatibility] — understand how Ring applications fit Busker's execution and streaming model.
+* xref:ROOT:topics/programmable-proxying.adoc[Programmable proxying] — compare `:proxy` routes, `proxy/forward`, and `client/request`, and see what stays in libh2o versus the JVM.

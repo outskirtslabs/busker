@@ -1,7 +1,7 @@
 = Ring requests and responses
 
 This reference lists the request fields Busker supplies, the response forms it accepts, and known compatibility limits.
-See xref:guides/ring-compatibility.adoc[Ring compatibility] for the reasons behind its handler and streaming model.
+See xref:topics/ring-compatibility.adoc[Ring compatibility] for the reasons behind its handler and streaming model.
 
 Busker accepts only synchronous (one-argument) Ring handlers; a handler receives one request map and returns one response map.
 Ring's asynchronous (three-argument) handler API is not supported, and neither is middleware that requires it.
@@ -230,7 +230,7 @@ One application caller can keep the last receipt in an atom and skip writes whil
         (:status result)))))
 ----
 
-A scheduled heartbeat can pass `":\n\n"` to this function. Do not queue missed heartbeats. Use `on-close!` to remove closed connections. See xref:configuration.adoc#_http1_streaming_timeouts[HTTP/1 streaming timeouts] for what heartbeats are for and how to choose their interval.
+A scheduled heartbeat can pass `":\n\n"` to this function. Do not queue missed heartbeats. Use `on-close!` to remove closed connections. See xref:configuration.adoc#http1_streaming_timeouts[HTTP/1 streaming timeouts] for what heartbeats are for and how to choose their interval.
 
 == Forwarding requests
 
@@ -259,7 +259,7 @@ If it does, Busker logs an error and answers `500`.
 The returned value is opaque and not a map, so Ring response middleware cannot modify it.
 To change the request body or the response, read the body and make the upstream request in the handler.
 
-The upstream connections use the timeouts and TLS trust of the top-level `:proxy` map, see xref:configuration.adoc#_reverse_proxy_routes[Reverse proxy routes].
+The upstream connections use the timeouts and TLS trust of the top-level `:proxy` map, see xref:configuration.adoc#reverse_proxy_routes[Reverse proxy routes].
 The route's `:headers` change the forwarded response, and its `:on-log` gets the access log of the exchange.
 
 === Forwarding to another route
@@ -338,4 +338,4 @@ A HEAD handler can instead provide an explicit `content-length` equal to the num
 == Middleware
 
 Synchronous Ring middleware works when it produces the request and response forms supported on this page.
-Wrap the handler of a route yourself, as the xref:configuration.adoc#_routes_dispatch[configuration reference] shows.
+Wrap the handler of a route yourself, as the xref:configuration.adoc#routes_dispatch[configuration reference] shows.

@@ -1,101 +1,141 @@
 = Build a programmable reverse proxy
 
 This guide shows how to put a Busker server in front of other HTTP servers and decide in Clojure where each request goes and what each response looks like.
-It combines routes, `:proxy` routes, xref:ROOT:api/ol-busker-proxy.adoc#forward[`ol.busker.proxy/forward`], xref:ROOT:api/ol-busker-client.adoc#request[`ol.busker.client/request`], access logs and route metrics in one server.
-The runnable https://github.com/outskirtslabs/busker/tree/main/examples/programmable-proxy[`programmable-proxy`] example shows static `:proxy` routes, external and internal `proxy/forward`, `client/request` patterns, `:on-log`, and `route-metrics` in one process.
+It combines the following building blocks in one server:
 
-== Choose a tool for each route
+* Host and path routes in the `:dispatch` config map
+* Static reverse proxy routes configured with `:proxy` on a route in `:dispatch`
+* Dynamic request forwarding from a Ring handler with xref:ROOT:api/ol-busker-proxy.adoc#forward[`ol.busker.proxy/forward`]
+* Upstream HTTP calls from a Ring handler with xref:ROOT:api/ol-busker-client.adoc#request[`ol.busker.client/request`]
+* Async access logs configured with `:on-log` on a route and native route metrics via xref:ROOT:api/ol-busker.adoc#route-metrics[`ol.busker/route-metrics`]
 
-Busker has four ways to send a request to an upstream.
-Pick the first tool in this table that does the job. A `:proxy` route skips the Ring handler, and `client/request` runs the most Clojure code.
-
-[cols="1,2,2",options="header"]
-|===
-| Tool | Use it when | Clojure work per request
-
-| `:proxy` route
-| The upstream depends only on the host and path.
-| No Ring handler. libh2o forwards the request and the response, calling into the JVM only if `:on-log` is set.
-
-| `proxy/forward` with `:url`
-| A handler picks the upstream, the method or the request headers, for example after it checks a token.
-| The handler runs once and ends. libh2o streams the request body and the response.
-
-| `proxy/forward` with `:path`
-| A handler checks a request, then hands it to another route of the same entrypoint, such as a `:proxy` route with a balancer.
-| The handler runs once and ends. The target route answers.
-
-| `client/request`
-| A handler changes the response, reads or changes a body, tries another upstream, or combines several upstream responses.
-| The handler waits for each response head. A response body that the handler returns unread streams without entering the JVM.
-|===
+The runnable https://github.com/outskirtslabs/busker/tree/main/examples/programmable-proxy[`programmable-proxy`] example shows these routing, forwarding, client, logging, and metrics patterns in one process.
+You can also update routes, targets, and headers live with xref:ROOT:api/ol-busker.adoc#reload-BANG-[`ol.busker/reload!`] without interrupting active requests (see xref:ROOT:topics/runtime-model.adoc#reloading_while_requests_are_active[Reloading while requests are active]).
+For a capability matrix and an explanation of when to pick `:proxy`, `proxy/forward`, or `client/request`, see xref:ROOT:topics/programmable-proxying.adoc[Programmable proxying].
 
 == Write the config
 
 Each route of `:dispatch` matches a host and a path prefix.
-libh2o selects the route before any Clojure code runs, so a `:proxy` route skips the Ring handler and calls into the JVM only when `:on-log` is configured.
+libh2o selects the route before any Clojure code runs, so a `:proxy` route skips the Ring handler and doesn't upcall into the JVM.
 
 [source,clojure]
 ----
-(require '[ol.busker :as busker]
-         '[ol.busker.client :as client]
-         '[ol.busker.proxy :as proxy])
-
-(defn log-access [{:keys [route-id status uri duration-ns]}]
-  (println route-id status uri (quot duration-ns 1000000) "ms"))
+(require '[ol.busker :as busker])
 
 (def config
   {:entrypoints {:http {:bind ":80" :tls false}
                  :https {:bind ":443"}}
    :tls {:certificates {:manage ["app.example.com" "api.example.com"]}}
-   :proxy {:connect-timeout-ms 2000
-           :first-byte-timeout-ms 10000}
    :dispatch
    {:site {:match {:host "app.example.com"}
-           :handler my.app/handler
-           :headers {:set {"x-frame-options" "DENY"}}
-           :on-log #'log-access}
+           :handler my.app/handler}
     :api {:match {:host "api.example.com"}
           :proxy {:targets ["http://10.0.0.10:9000"
-                            {:url "http://10.0.0.11:9000" :weight 2}]
-                  :balancer :least-conn
-                  :request-headers {:set {"x-proxy" "busker"}}}
-          :headers {:unset ["server-timing"]}
-          :on-log #'log-access}
+                            "http://10.0.0.11:9000"]}}
     :bff {:match {:host "app.example.com" :path "/bff"}
-          :handler #'my.proxy/bff-handler
-          :on-log #'log-access}}})
+          :handler #'my.proxy/bff-handler}}})
 
 (def server (busker/start! config))
 ----
 
 * `:site` sends every request for `app.example.com` to a Ring handler.
-* `:api` balances `api.example.com` over two upstreams in libh2o without a Ring handler, calling `log-access` asynchronously after each request ends.
+* `:api` balances `api.example.com` over two upstreams in libh2o without a Ring handler.
 * `:bff` takes `/bff` and every path under it on `app.example.com`, because the longest path prefix of a host wins.
-* `:headers` changes each response of a route, and `:on-log` gets an access log event of each request of a route.
 
 The path of a `:proxy` target takes the place of the route path.
 A `:proxy` route at `/api` with the target `http://10.0.0.10:9000` sends a request for `/api/items` to `/items`.
+A `:proxy` route can also rewrite upstream request headers (`:request-headers`) and response headers (`:headers`) in config without running Clojure.
 
-See xref:ROOT:configuration.adoc#_routes_dispatch[Routes] for the host and path rules, and xref:ROOT:configuration.adoc#_reverse_proxy_routes[Reverse proxy routes] for every `:proxy` option.
+See xref:ROOT:configuration.adoc#routes_dispatch[Routes] for the host and path rules, and xref:ROOT:configuration.adoc#reverse_proxy_routes[Reverse proxy routes] for every `:proxy` option.
 
-== Keep certificates working
+[NOTE]
+====
+Managed TLS certificates work automatically alongside catch-all `:handler` and `:proxy` routes.
+Busker answers ACME HTTP-01 challenges before selecting a route, so you do not need a challenge route.
+See xref:ROOT:guides/https-http3.adoc[Serve HTTPS and HTTP/3].
+====
 
-With `:tls :certificates :manage`, each plain entrypoint answers the ACME HTTP-01 challenges of the managed names at `/.well-known/acme-challenge` before it selects a route.
-This works also when a catch-all `:handler` or `:proxy` route takes every path of a managed host, so you do not add a challenge route.
-Busker rejects a route under `/.well-known/acme-challenge` on a plain entrypoint for a managed name.
-Challenge requests do not appear in `:on-log` or route metrics.
-See xref:ROOT:guides/https-http3.adoc[Serve HTTPS and HTTP/3] for a full managed-certificate setup.
+== Balance traffic with active health checks
 
-== Forward after a check
-
-A handler that returns `proxy/forward` hands the request to libh2o and its thread ends at once.
-libh2o streams the request body and the response between the client and the upstream.
+A `:proxy` route handles passive failover when a target refuses a TCP connection.
+To remove unhealthy backends proactively and add them back when they recover, probe each backend on a background schedule and call xref:ROOT:api/ol-busker.adoc#reload-BANG-[`ol.busker/reload!`] with the healthy `:targets`.
 
 [source,clojure]
 ----
+(import '[java.net URI]
+        '[java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
+        '[java.time Duration]
+        '[java.util.concurrent Executors TimeUnit])
+
+(def probe-client
+  (-> (HttpClient/newBuilder)
+      (.connectTimeout (Duration/ofSeconds 1))
+      (.build)))
+
+(defn healthy? [base-url]
+  (try
+    (let [req (-> (HttpRequest/newBuilder (URI/create (str base-url "/health")))
+                  (.timeout (Duration/ofSeconds 1))
+                  (.GET)
+                  (.build))
+          resp (.send probe-client req (HttpResponse$BodyHandlers/discarding))]
+      (<= 200 (.statusCode resp) 299))
+    (catch InterruptedException e
+      (.interrupt (Thread/currentThread))
+      (throw e))
+    (catch Exception _ false)))
+
+(def all-targets ["http://10.0.0.10:9000" "http://10.0.0.11:9000"])
+
+(defn start-health-checks! [server base-config]
+  (let [last-targets (atom all-targets)
+        scheduler (Executors/newSingleThreadScheduledExecutor)]
+    (.scheduleWithFixedDelay
+     scheduler
+     (fn []
+       (try
+         (let [healthy (filterv healthy? all-targets)]
+           (when (not= healthy @last-targets)
+             (busker/reload! server (assoc-in base-config [:dispatch :api :proxy :targets] healthy))
+             (reset! last-targets healthy)))
+         (catch InterruptedException _
+           (.interrupt (Thread/currentThread)))
+         (catch Exception e
+           (println "Health-check reload failed:" (.getMessage e)))))
+     0 5 TimeUnit/SECONDS)
+    scheduler))
+
+(def scheduler (start-health-checks! server config))
+----
+
+This example assumes only the health checker calls `ol.busker/reload!` on `server`.
+If other code reloads the server too, route target updates through one shared configuration writer so probes do not overwrite other edits.
+
+Because only `:targets` changes, `ol.busker/reload!` normally updates the `:api` pool on the same generation without closing client connections or resetting `ol.busker/route-metrics`.
+See xref:ROOT:configuration.adoc#what_reloads_in_place[Reload behavior] for when Busker starts a new generation instead.
+If every backend fails, Busker answers `503 Service Unavailable` for `:targets []` until a backend recovers.
+Call `(.shutdownNow scheduler)` before xref:ROOT:api/ol-busker.adoc#stop-BANG-[`ol.busker/stop!`].
+
+== Forward and modify requests
+
+Any Ring handler can use xref:ROOT:api/ol-busker-proxy.adoc#forward[`ol.busker.proxy/forward`] to inspect, potentially rewrite, and then forward a request.
+
+You can change the target URL (origin, path, or query) or route to an internal route, change `:method`, and use the `:set`, `:append`, and `:unset` DSL to modify request headers.
+
+If you do not read the `:body`, then libh2o streams the request body and response to the destination purely on the native side, so it is very fast.
+
+The `req` is an ordinary Busker Ring request, so you *can* read the `:body` if you wish, but then using `proxy/forward` will result in a `500` error.
+
+If you need to read or transform the request body before forwarding it, use <<change_a_response,`ol.busker.client/request`>>.
+
+=== Forward to a URL
+
+[source,clojure]
+----
+(require '[ol.busker.proxy :as proxy])
+
 (defn bff-handler [req]
-  (if-let [user (authenticate req)]
+  (if-let [user (authorize req)]
     (proxy/forward {:url (str "http://10.0.0.20:9000/v2" (:uri req)
                               (some->> (:query-string req) (str "?")))
                     :headers {:set {"x-user-id" (str (:id user))}
@@ -103,39 +143,49 @@ libh2o streams the request body and the response between the client and the upst
     {:status 401 :body "Unauthorized"}))
 ----
 
-The handler must not read `:body` before it returns the forward.
-A `401` for an upload that the handler did not read does not wait for the body.
-A forwarded request uses the timeouts and TLS trust of the top-level `:proxy` map, and its route's `:headers` and `:on-log`.
+In this example if the user is not authorized, then the bff handler returns a `401` Unauthorized directly which will close the connection.
 
-To forward to a balanced pool instead of one URL, give a `:path` and a `:host` that a `:proxy` route of the same entrypoint matches:
+If the user is authorized then the request is forwarded to the upstream host with identifying information in the header.
+
+=== Forward to a balanced pool
+
+`proxy/forward` with `:url` targets a single backend server.
+To combine a Clojure check with a load-balanced `:proxy` pool, define the pool as another route in `:dispatch`:
 
 [source,clojure]
 ----
-{:dispatch {:bff {:match {:host "app.example.com" :path "/bff"}
-                  :handler (fn [req]
-                             (if (authenticate req)
-                               (proxy/forward {:path (str "/v2" (subs (:uri req) 4))
-                                               :host "pool.internal"})
-                               {:status 401 :body "Unauthorized"}))}
-            :pool {:match {:host "pool.internal"}
-                   :proxy {:targets ["http://10.0.0.20:9000" "http://10.0.0.21:9000"]}}}}
+{:dispatch
+ {:bff {:match {:host "app.example.com" :path "/bff"}
+        :handler #'my.proxy/bff-handler}
+  :pool {:match {:host "pool.internal"}
+         :internal? true
+         :proxy {:targets ["http://10.0.0.20:9000" "http://10.0.0.21:9000"]}}}}
 ----
 
-The `:pool` route answers with its targets, balancer, `:headers` and `:on-log`.
-Its access log event has the route id `:pool`, and the client URI as `:original-uri`.
-A forward with `:path` never leaves the server. A path and host that select no route of the entrypoint get `500`.
-A client can still send requests for `pool.internal` straight to the entrypoint, so do not rely on the host name to keep a route private.
+Then return `proxy/forward` with `:path` and `:host` from the handler so libh2o re-routes the request internally to `:pool`:
 
-See xref:ROOT:ring-reference.adoc#_forwarding_requests[Forwarding requests] for the exact rules.
+[source,clojure]
+----
+(defn bff-handler [req]
+  (if (authorize req)
+    (proxy/forward {:path (str "/v2" (subs (:uri req) 4))
+                    :host "pool.internal"})
+    {:status 401 :body "Unauthorized"}))
+----
+
+`:internal? true` makes `:pool` reachable only from `proxy/forward` with `:path`, so direct client requests with `Host: pool.internal` receive `404`.
+
+See xref:ROOT:ring-reference.adoc#forwarding_requests[Forwarding requests] for the exact rules.
 
 == Change a response
 
-`client/request` returns a Ring response map.
-The handler can change its status and headers and return it.
-When the handler returns the body without reading it, libh2o streams it to the client and no body byte enters the JVM.
+xref:ROOT:api/ol-busker-client.adoc#request[`ol.busker.client/request`] lets any Ring handler control the upstream request and edit the response.
+Leaving `(:body req)` or `(:body resp)` unread keeps that direction streaming in libh2o (see xref:ROOT:topics/programmable-proxying.adoc#do_it_native[Do it native]).
 
 [source,clojure]
 ----
+(require '[ol.busker.client :as client])
+
 (defn strip-handler [req]
   (-> (client/request req {:url (str "http://10.0.0.20:9000" (:uri req))
                            :method (:request-method req)
@@ -145,10 +195,7 @@ When the handler returns the body without reading it, libh2o streams it to the c
       (assoc-in [:headers "x-served-by"] "busker")))
 ----
 
-Passing `(:body req)` as `:body` streams the client's upload to the upstream as the upstream takes it.
-The same call can return the upstream response body unread.
-
-To change the body, read it:
+To change the response body, read `(:body resp)` (prefer streaming over `slurp` for large payloads):
 
 [source,clojure]
 ----
@@ -162,7 +209,7 @@ To change the body, read it:
 
 == Try another upstream or call several
 
-A failed connection or a timeout throws `java.io.IOException`, and a `5xx` is an ordinary response.
+`ol.busker.client/request` throws `java.io.IOException` on a failed connection or timeout, and returns a `5xx` as an ordinary response.
 Call the next upstream in either case.
 When the handler returns, Busker closes the calls whose bodies the handler did not read or return.
 
@@ -179,7 +226,7 @@ When the handler returns, Busker closes the calls whose bodies the handler did n
         {:status 502 :body "No upstream answered"})))
 ----
 
-To call several upstreams at once, start a virtual thread for each call, as xref:ROOT:guides/upstream-calls.adoc#_make_several_calls_at_once[Make several calls at once] shows.
+To call several upstreams at once, start a virtual thread for each call, as xref:ROOT:guides/upstream-calls.adoc#make_several_calls_at_once[Make several calls at once] shows.
 A request holds at most 32 calls at once.
 
 == Watch the routes
@@ -197,12 +244,19 @@ libh2o counts each request without a call into the JVM.
 
 A request that a handler forwards with `:path` counts under the route that answered it, and not under the route of the handler.
 A request that a handler forwards with `:url` counts under the route of the handler.
+
+Attach `:on-log` to any route to receive an async access log event after each request finishes:
+
+[source,clojure]
+----
+(defn log-access [{:keys [route-id status uri duration-ns]}]
+  (println route-id status uri (quot duration-ns 1000000) "ms"))
+
+;; On a route in :dispatch:
+{:api {:match {:host "api.example.com"}
+       :proxy {:targets ["http://10.0.0.10:9000" "http://10.0.0.11:9000"]}
+       :on-log #'log-access}}
+----
+
 The `:on-log` event of a `:proxy` route or a forward has the upstream byte counts.
-See xref:ROOT:configuration.adoc#_route_access_logs[Route access logs] for each key of the event.
-
-== Change the routes while the server runs
-
-Call `ol.busker/reload!` with a new config to change routes, targets or headers.
-New requests use the new routes, and requests in flight, forwards and client calls included, finish on the previous generation.
-The counters of `route-metrics` start from zero for the new generation.
-See xref:ROOT:guides/runtime-model.adoc#_reloading_while_requests_are_active[Reloading while requests are active].
+See xref:ROOT:configuration.adoc#route_access_logs[Route access logs] for each key of the event.

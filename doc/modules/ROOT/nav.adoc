@@ -6,8 +6,11 @@
 * xref:guides/https-http3.adoc[Serve HTTPS and HTTP/3]
 * xref:guides/upstream-calls.adoc[Call upstream servers]
 * xref:guides/programmable-proxy.adoc[Build a programmable reverse proxy]
-* xref:guides/runtime-model.adoc[Runtime model]
-* xref:guides/ring-compatibility.adoc[Ring compatibility]
+
+.Topics
+* xref:topics/runtime-model.adoc[Runtime model]
+* xref:topics/ring-compatibility.adoc[Ring compatibility]
+* xref:topics/programmable-proxying.adoc[Programmable proxying]
 
 .Reference
 * xref:configuration.adoc[Configuration]

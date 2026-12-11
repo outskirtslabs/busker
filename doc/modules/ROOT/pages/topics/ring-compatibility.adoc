@@ -9,14 +9,14 @@ The xref:ROOT:ring-reference.adoc[Ring request and response reference] lists the
 
 Busker supports Ring's one-argument handler: it receives a request map and returns a response map.
 Each request runs on a new virtual thread, separate from the workers that drive network I/O, and its handler may block.
-With xref:ROOT:configuration.adoc[`:request-threads :reuse-within-connection`], quick requests of one connection can share a virtual thread, and anything bound to the thread stays for the next request (see xref:ROOT:guides/runtime-model.adoc#_sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection]).
+With xref:ROOT:configuration.adoc[`:request-threads :reuse-within-connection`], quick requests of one connection can share a virtual thread, and anything bound to the thread stays for the next request (see xref:ROOT:topics/runtime-model.adoc#sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection]).
 When a handler waits for Java I/O, the JVM can park its virtual thread and use the carrier thread for other work.
 Application code can therefore read a request body or call another service without adopting a callback-based handler API.
 
 Busker does not support Ring's three-argument asynchronous handler API or middleware that requires it.
 It uses virtual threads as its application concurrency model instead of supporting both styles.
 Virtual threads do not make CPU-intensive work cheaper, and native calls can hold a carrier thread while they run.
-The xref:ROOT:guides/runtime-model.adoc[runtime model] explains how application work and network work are separated.
+The xref:ROOT:topics/runtime-model.adoc[runtime model] explains how application work and network work are separated.
 
 == Streaming does not require an asynchronous handler
 
@@ -38,7 +38,7 @@ Busker's response emitter supports those cases and lets a producer continue writ
 
 The emitter is an extension to the Ring model, not an implementation of Ring's asynchronous handler API.
 Emitter operations do not pass through the handler's Ring middleware, so the producer must supply any headers or transformations that middleware would otherwise add.
-See the xref:ROOT:api/ol-busker-protocols.adoc#ResponseEmitter[`ResponseEmitter` API] for its operations and the xref:ROOT:ring-reference.adoc#_response_emitters[reference example] for its use in a handler.
+See the xref:ROOT:api/ol-busker-protocols.adoc#ResponseEmitter[`ResponseEmitter` API] for its operations and the xref:ROOT:ring-reference.adoc#response_emitters[reference example] for its use in a handler.
 
 == Compatibility depends on the application
 

@@ -1,0 +1,264 @@
+= Programmable Proxying
+
+While Busker is used by most as a Ring compatible webserver for a single application, it is also possible to build networked services like proxies, load balancers, and intermediaries.
+
+Busker doesn't aim to be the *best* programmable proxy out there. Some alternatives include:
+
+- Cloudflare's https://github.com/cloudflare/pingora[Pingora] is much faster and written in Rust to boot.
+- https://openresty.org/en/[OpenResty], an Nginx based "web platform" that you can customize with Lua.
+
+I've used both of those in production projects, and they are fine, great even.
+
+However there are compelling reasons to use Busker for your programmable proxy:
+
+You can use Clojure, including your existing libraries or application code to make routing and proxying decisions. There's a reason you're a Clojure developer, otherwise you'd probably be writing Rust or whatever already. Busker brings a whole new type of application into reach for Clojure programmers.
+
+By leveraging the very-fast libh2o library, the same one Fastly uses on their edge network, you get the best of both worlds: fast and expressive.
+
+== What is a programmable proxy?
+
+Now that I've convinced you it's a good idea to use Busker for it, let me tell you what it is.
+
+A programmable proxy sits between clients and upstream servers.
+It lets you write code to decide how each request is handled, rather than relying only on static config rules.
+
+What can you do with a programmable proxy?
+
+* *Route and balance traffic dynamically* across backend pools by tenant, header, canary flag, or live application state.
+* *Shape requests and responses in flight*, rewriting headers, transforming payloads, or terminating TLS and HTTP/3 in front of internal services.
+* *Build resilient edge services* that retry failing backends, fan out to several services at once, or serve local Ring routes from the same process.
+
+[#reverse-proxy-example]
+.Reverse proxy in front of upstream services
+[mermaid]
+----
+flowchart LR
+  Internet@{ shape: cloud, label: "Internet<br/>(Clients)" } <-->|"HTTP/1.1, 2, 3"| Busker["Busker<br/>(libh2o + Clojure)"]
+  Busker <--> A["Upstream A"]
+  Busker <--> B["Upstream B"]
+----
+
+[#load-balancer-example]
+.Weighted load balancer across a backend pool
+[mermaid]
+----
+flowchart LR
+  Internet@{ shape: cloud, label: "Internet<br/>(Clients)" } <--> Busker["Busker<br/>(round-robin / least-conn)"]
+  Busker <-->|"weight 2"| B1["Backend 1"]
+  Busker <-->|"weight 1"| B2["Backend 2"]
+  Busker <-->|"weight 1"| B3["Backend 3"]
+----
+
+[#programmable-router-example]
+.One server mixing static proxying, Clojure routing, and local Ring handlers
+[mermaid]
+----
+flowchart LR
+  Internet@{ shape: cloud, label: "Internet<br/>(Clients)" } --> Busker["Busker"]
+  Busker -->|"static proxy"| Pool["API Pool"]
+  Busker -->|"Clojure routing / rewrites"| Backend["Canary Backend"]
+  Busker -->|"Ring handler"| App["Local App"]
+----
+
+Every byte that crosses from native to the JVM and then goes back to native has significant overhead which negatively impacts overall throughput.
+
+The design principle behind Busker's proxy APIs aims to alleviate that cost.
+You should only have to pay for the JVM crossings you actually need.
+
+In order from least overhead to most overhead:
+
+- A route that doesn't need any Clojure code to make a decision can stay completely in the native side, this is the fastest case.
+- A route that checks headers or chooses an upstream upcalls to the JVM once and hands streaming back to libh2o.
+- A route that edits responses, retries failures, or calls several backends runs in Clojure while still keeping unread bodies on the native side.
+- But if you need the full power you can also inspect and transform the request and response bodies, this will be the slowest.
+
+== Capabilities at a glance
+
+Busker gives you three options depending on how much Clojure involvement a route needs:
+
+* A static xref:ROOT:configuration.adoc#reverse_proxy_routes[`:proxy`] route is configured in `:dispatch` in the config. libh2o balances targets, rewrites configured headers, and proxies the request and response entirely in native.
+* *xref:ROOT:api/ol-busker-proxy.adoc#forward[`ol.busker.proxy/forward`]:* Returned from a Ring handler. The handler inspects headers or picks a target `:url` or internal `:path` and exits right away, then libh2o streams the request body and response in C.
+* *xref:ROOT:api/ol-busker-client.adoc#request[`ol.busker.client/request`]:* Called from a Ring handler. The handler calls one or more upstreams through libh2o's HTTP client so it can edit responses, transform bodies, retry failures, or fan out across backends.
+
+
+Below is a matrix matrix that shows the various features and tradeoffs in one place.
+
+Start on the left side of the matrix and move right only when a route actually needs more control.
+Each step to the right trades native speed for more Clojure power.
+
+[cols="3,^1,^1,^1,^1",options="header"]
+|===
+| Capability
+| xref:ROOT:configuration.adoc#reverse_proxy_routes[`:proxy`]
+| xref:ROOT:api/ol-busker-proxy.adoc#forward[`forward`] +
+(`:url`)
+| xref:ROOT:api/ol-busker-proxy.adoc#forward[`forward`] +
+(`:path`)
+| xref:ROOT:api/ol-busker-client.adoc#request[`request`]
+
+| Entirely native
+| ✓
+| ✗
+| ✗
+| ✗
+
+| Handler exits before upstream connects
+| n/a
+| ✓
+| ✓
+| ✗
+
+| Pick upstream dynamically
+| ✗
+| ✓
+| ✓
+| ✓
+
+| Edit request method, path, or headers
+| ✗
+| ✓
+| ✓
+| ✓
+
+| Read or transform request body
+| ✗
+| ✗
+| ✗
+| ✓
+
+| Edit response status or headers
+| ✗
+| ✗
+| ✗
+| ✓
+
+| Read or transform response body
+| ✗
+| ✗
+| ✗
+| ✓
+
+| Load balancing and target weights
+| ✓
+| ✗
+| ✓
+| ✗
+
+| WebSocket and CONNECT tunnels (`:tunnel?`)
+| ✓
+| ✗
+| ✗
+| ✗
+
+| Retries, failover, and concurrent fan-out
+| ✗
+| ✗
+| ✗
+| ✓
+
+| Native `route-metrics` and async `:on-log`
+| ✓
+| ✓
+| ✓
+| ✓
+|===
+
+With `proxy/forward` (`:path`), load balancing, static `:headers`, `:on-log`, and `route-metrics` come from the target route.
+
+== How to choose
+
+[#choose-proxy-tool]
+.Choosing a Busker proxy mechanism
+[mermaid]
+----
+flowchart TD
+  Q1{"Need to inspect headers or pick the upstream?"}
+  Q1 -->|No| Static[":proxy route"]
+  Q1 -->|Yes| Q2{"Need to edit the response, read a body,<br/>retry, or fan out?"}
+  Q2 -->|Yes| Client["client/request"]
+  Q2 -->|No| Q3{"Forward to a balanced pool?"}
+  Q3 -->|Yes| FwdPath["proxy/forward (:path)"]
+  Q3 -->|No| FwdUrl["proxy/forward (:url)"]
+----
+
+. Use a `:proxy` route when host and path matching plus static header edits are enough.
+. Use `proxy/forward` (`:url` or `:path`) when Clojure needs to authenticate, inspect headers, or pick the destination, and libh2o can send the upstream response straight back.
+. Use `client/request` when Clojure needs to inspect or change the response, transform a body, retry a failing backend, or combine several upstream calls.
+
+You can mix all three on one server and update routes live with xref:ROOT:api/ol-busker.adoc#reload-BANG-[`ol.busker/reload!`].
+
+== Difference between `proxy/forward` and `client/request`
+
+Because `client/request` lets you control the upstream URL, method, headers, and bodies, it looks like a superset of `proxy/forward`.
+
+But in practice, `proxy/forward` is lighter and better suited to pure request forwarding for four reasons:
+
+* **Fire-and-forget virtual threads:** With `proxy/forward`, the handler's virtual thread exits as soon as it returns the forward directive (before the upstream connection even starts).
+With `client/request`, the virtual thread stays parked until the upstream response head arrives and holds one of the concurrent call slots (32 per request, 512 per worker event loop).
+* **No response-head JVM crossing:** `proxy/forward` never decodes upstream response headers into Clojure maps or makes a second call into the JVM.
+* **Native reverse-proxy behavior and pools:** `proxy/forward` hands the request straight to libh2o's reverse proxy, which handles `X-Forwarded-*`, `Via`, `1xx` pass-through, and trailers. With `:path`, it also dispatches directly into a load-balanced `:proxy` route so a Clojure auth or routing check can feed weighted round-robin or least-connections targets.
+* **Less per-request state:** `proxy/forward` reprocesses libh2o's live request in place instead of allocating the JVM and native call state that `client/request` uses to track independent upstream requests.
+
+Comparing the two request lifecycles makes the difference in virtual-thread lifetime and JVM crossings clear:
+
+[#forward-sequence]
+.`proxy/forward`: the Ring handler exits before libh2o connects to the upstream
+[mermaid]
+----
+sequenceDiagram
+  participant Client
+  participant H2O as libh2o (C)
+  participant Handler as Ring handler (JVM)
+  participant Upstream
+
+  Client->>H2O: Request headers
+  H2O->>+Handler: Ring request
+  Handler-->>-H2O: proxy/forward directive
+  Note right of Handler: Virtual thread exits
+  Client->>H2O: Request body
+  H2O->>Upstream: Forward request & body
+  Upstream-->>H2O: Response head & body
+  H2O-->>Client: Stream response in C
+----
+
+[#client-sequence]
+.`client/request`: the Ring handler parks for the response head, while unread bodies still stream in C
+[mermaid]
+----
+sequenceDiagram
+  participant Client
+  participant H2O as libh2o (C)
+  participant Handler as Ring handler (JVM)
+  participant Upstream
+
+  Client->>H2O: Request headers
+  H2O->>+Handler: Ring request
+  Handler->>H2O: client/request
+  Client->>H2O: Request body
+  H2O->>Upstream: Connect & stream body in C
+  Upstream-->>H2O: Response head
+  H2O-->>Handler: Status, headers & body handle
+  Handler-->>-H2O: Edited head + unread body
+  Upstream-->>H2O: Response body
+  H2O-->>Client: Stream response in C
+----
+
+== Do it native
+
+Busker keeps request and response bodies in C until Clojure code actually reads them.
+
+The first way it does this is with *lazy uploads*. The request map available to handlers has a `:body` key, but the client body payload is not read and passed into the JVM until a handler starts reading from it. If the handler doesn't read `:body` then the bytes can flow from the client socket directly to the upstream socket.
+
+When using the most powerful `client/request` mechanism the same applies. If you return an unread `(:body resp)`, then the bytes are streamed from the upstream socket to the client socket inside native without crossing into the JVM. Likewise, passing an unread `(:body req)` as the `:body` in the forwarded request map streams the upload directly.
+At any point reading either InputStream in Clojure will cause the stream to be delivered to Clojure with 64KiB chunks to the JVM.
+
+
+xref:ROOT:api/ol-busker.adoc#route-metrics[`ol.busker/route-metrics`] updates counters inside libh2o without JVM upcalls. The `:on-log` callbacks call into the JVM once per finished request, but asynchronously on a virtual thread after the response completes. So logging does not delay the response or block an event loop.
+
+== See also
+
+* xref:ROOT:guides/programmable-proxy.adoc[Build a programmable reverse proxy] — step-by-step guide combining `:proxy`, `proxy/forward`, `client/request`, `:on-log`, and `route-metrics`.
+* xref:ROOT:guides/upstream-calls.adoc[Call upstream servers from a handler] — recipes for `client/request` streaming, retries, and fan-out.
+* xref:ROOT:topics/runtime-model.adoc[Runtime model] — workers, virtual threads, backpressure, and live reloads.
+* xref:ROOT:configuration.adoc#reverse_proxy_routes[Reverse proxy routes] — full `:proxy` route configuration reference.
+* xref:ROOT:ring-reference.adoc#forwarding_requests[Forwarding requests] — exact rules for `proxy/forward`.

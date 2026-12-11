@@ -15,10 +15,10 @@ A running server is backed by a runtime _generation_. A generation is the set
 of runtime resources built from one snapshot. For example, it includes open
 sockets, worker threads, native protocol state, handlers, and TLS automation state.
 
-On reload, Busker builds a new generation while the current one keeps serving traffic.
-If the new generation starts successfully, new connections and requests move to it.
-The old generation stops accepting new work and drains the connections and requests it is already handling.
-If the new generation fails to start, the old generation keeps serving traffic.
+On reload, Busker updates the active generation in place when it can.
+For changes to listeners, routes, TLS, or server settings, it builds a new generation beside the current one and drains the old one in the background.
+If a reload fails, the active generation keeps serving traffic.
+See <<what_reloads_in_place,Reload behavior>> and xref:ROOT:topics/runtime-model.adoc#reloading_while_requests_are_active[Reloading while requests are active].
 
 A minimal HTTP config with HTTP/1.1, HTTP/2, and automatic gzip/zstd/brotli compression is:
 
@@ -75,7 +75,7 @@ either use their documented default or remain unset.
 | `:proxy` | Defaults of the `:proxy` routes and the settings of `ol.busker.proxy/forward` and `ol.busker.client/request`: timeouts, buffer size and upstream TLS trust (see <<Reverse proxy routes>>).
 | `:n-workers` | Positive integer event loop worker count. The default is half the processors available to the JVM, rounded down, at least `2` and at most `8`.
 | `:worker-hot-poll-micros` | Non-negative integer, default `0`. Longest time in microseconds that a worker with live requests polls for new work before it sleeps. `0` disables the poll. A positive value such as `50` lowers latency when handlers finish inside it, and costs up to that much worker CPU per idle gap.
-| `:request-threads` | `:per-request` (default) or `:reuse-within-connection`. `:per-request` runs every request on a new virtual thread. `:reuse-within-connection` lets quick requests of one connection run one after another on one virtual thread, which can help many quick HTTP/2 and HTTP/3 requests per connection on machines with many CPUs. Anything bound to the thread then stays for the next request of that connection. See xref:ROOT:guides/runtime-model.adoc#_sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection].
+| `:request-threads` | `:per-request` (default) or `:reuse-within-connection`. `:per-request` runs every request on a new virtual thread. `:reuse-within-connection` lets quick requests of one connection run one after another on one virtual thread, which can help many quick HTTP/2 and HTTP/3 requests per connection on machines with many CPUs. Anything bound to the thread then stays for the next request of that connection. See xref:ROOT:topics/runtime-model.adoc#sharing_virtual_threads_within_a_connection[Sharing virtual threads within a connection].
 | `:max-connections` | Positive integer connection cap, default `1024`.
 | `:output-buffer-size` | Positive response byte budget and native streaming block size, default `32768`. Zero is invalid.
 | `:fixed-response-max-body-size` | Largest body in bytes that a fixed-response slot takes, `1` to `Integer/MAX_VALUE`, default `32768`. The limit is the smaller of this and `:output-buffer-size`. See <<Output storage and backpressure>>.
@@ -133,7 +133,7 @@ With `:http1-req-io-timeout-while-generating?` set to `true`, the timeout also r
 `:http2-idle-timeout` applies only while an HTTP/2 connection has no response waiting for the application, so a silent HTTP/2 stream stays open.
 An HTTP/3 connection closes when it receives no packet for `:http3-idle-timeout` (default 30000) or the client's idle limit, whichever is shorter. A silent HTTP/3 stream stays open only while the client sends packets or acknowledges server heartbeats.
 
-Heartbeats also let `on-close!` run promptly after an idle HTTP/1 client goes away (see xref:guides/runtime-model.adoc#http1-idle-disconnects[When an idle HTTP/1.1 client disconnects]), and keep proxies and clients with idle limits from closing the stream.
+Heartbeats also let `on-close!` run promptly after an idle HTTP/1 client goes away (see xref:topics/runtime-model.adoc#http1-idle-disconnects[When an idle HTTP/1.1 client disconnects]), and keep proxies and clients with idle limits from closing the stream.
 An SSE heartbeat sends comment bytes such as `":\n\n"` with `{:wait? false :flush? true}`. An empty write or a flush alone is not a heartbeat.
 Choose the interval from the shortest idle limit between the server and the client.
 Keep at most one heartbeat receipt pending, and skip a heartbeat while one is pending or admission returns full.
@@ -210,7 +210,7 @@ entrypoints only:
   `{:host "*" :path "/"}`).
 - `:entrypoints` - Optional set of entrypoint ids where the route applies
   (default: all entrypoints).
-- `:headers` - Optional static response headers (see <<Route response headers>>).
+- `:headers` - Optional response headers (see <<Route response headers>>).
 - `:on-log` - Optional access log function, var, or qualified symbol (see
   <<Route access logs>>).
 - `:internal?` - Optional boolean (default: `false`). When `true`, only
@@ -269,8 +269,8 @@ To apply Ring middleware, wrap the handler:
 
 === Route response headers
 
-`:headers` changes the final response of every request of a route. libh2o
-applies it without a call into the JVM:
+Busker applies `:headers` to the final response of every request on a route in
+libh2o, without calling the JVM:
 
 [source,clojure]
 ----
@@ -296,12 +296,12 @@ and must not have control characters other than tab. Busker rejects
 `connection`, `content-length`, `transfer-encoding`, `date` and `server`,
 because libh2o writes these headers.
 
-`:headers` also changes the error responses that Busker sends for the
-route, such as `503` while a server stops, but not informational responses
-such as `103 Early Hints` or successful proxy tunnel handshakes. With response
-compression enabled (`:compress?` true, the default), compression chooses
-the encoding first, and `:headers` then sees the `content-encoding`, `vary`
-and `etag` headers that compression set. To prevent invalid compressed
+Busker also applies `:headers` to error responses it sends for the route, such
+as `503` while stopping, but not to informational responses such as
+`103 Early Hints` or successful proxy tunnel handshakes. With response
+compression enabled (`:compress?` true, the default), libh2o chooses the
+encoding first and applies `:headers` after compression adds
+`content-encoding`, `vary`, and `etag`. To prevent invalid compressed
 responses or broken cache keys, Busker rejects changes to `content-encoding`
 and rejects `:set` or `:unset` on `vary` while compression is enabled (use
 `:merge` for `vary`).
@@ -364,10 +364,9 @@ JVM when a request ends.
 
 === Reverse proxy routes
 
-A route with `:proxy` instead of `:handler` forwards its requests to one or
-more upstream servers. libh2o forwards them in native code, so these requests
-never call Clojure. Clients can use HTTP/1.1, HTTP/2 or HTTP/3. Busker talks
-HTTP/1.1 to the upstreams, over TLS for `https` targets.
+A route with `:proxy` forwards requests to upstream servers in libh2o without calling Clojure.
+Clients can use HTTP/1.1, HTTP/2, or HTTP/3.
+Busker connects to upstreams over HTTP/1.1, using TLS for `https` targets.
 
 [source,clojure]
 ----
@@ -384,68 +383,69 @@ HTTP/1.1 to the upstreams, over TLS for `https` targets.
                                             :unset ["cookie"]}}}}}
 ----
 
-The route `:proxy` map contains:
+==== Route `:proxy` options
 
-- `:targets` - A URL string, or a vector of URL strings and `{:url :weight}`
-  maps (required). A URL is `http://` or `https://`, or
-  `http://[unix:/path/to.sock]/` for a Unix socket, with no query string,
-  fragment, whitespace or control characters. The path of a target URL
-  takes the place of the route's `:match :path` in the request path. With
-  `"http://127.0.0.1:9000/v1"`, a request for `/items` on a route at `/`
-  and a request for `/api/items` on a route at `/api` both go to
-  `/v1/items`. With `"http://127.0.0.1:9000"`, a request for `/api/items` on
-  a route at `/api` goes to `/items`. A `:weight` is `1` to `256` (default:
-  `1`).
-- `:balancer` - `:round-robin` or `:least-conn` (default: `:round-robin`).
-  Round robin takes each target in turn, as many times in a row as its
-  weight. Least-conn takes the target with the fewest active connections
-  relative to its weight.
-  The balancer selects a target only for a new upstream connection: a
-  request that reuses an idle connection goes to the same target. When a
-  target refuses the connection, Busker tries the next one.
-- `:preserve-host?` - Send the client's `Host` to the upstream instead of the
-  host of the target (default: `false`).
-- `:tunnel?` - Tunnel WebSocket upgrades (HTTP/1.1 `Upgrade` and HTTP/2
-  extended CONNECT) and `CONNECT` requests to the targets (default:
-  `false`). Without it, an HTTP/1.1 WebSocket upgrade goes to the upstream
-  as a plain request, an HTTP/2 or HTTP/3 upgrade gets 403 and `CONNECT`
-  gets 405. Stock libh2o skips response filters (such as `:headers`) on
-  successful tunnel handshakes.
-- `:request-headers` - Map of header changes for the upstream request:
-  `:unset` (vector of names), `:set`, `:add` and `:merge` (maps of name to
-  value), applied in that order after Busker adds `x-forwarded-for`,
-  `x-forwarded-proto` and `via`. `:merge` adds a value to a comma-separated
-  header unless the header has it. A route cannot change `host`,
-  `connection`, `content-length`, `transfer-encoding`, `date` or `server`.
-- Any option of the top-level `:proxy` map, which replaces the default for
-  this route. A route `:tls` map is merged over the top-level one (setting
-  `:verify? false` clears an inherited `:ca-file`).
+A route `:proxy` map accepts these options plus any option from <<Top-level proxy defaults>>:
 
-The top-level `:proxy` map applies to every `:proxy` route, to each request
-that a handler forwards with
-xref:ROOT:ring-reference.adoc#_forwarding_requests[`ol.busker.proxy/forward`],
-and to the calls of
-xref:api/ol-busker-client.adoc#request[`ol.busker.client/request`]. It
-contains:
+[options="header"]
+|===
+| Key | Value
+| `:targets` | Required. A URL string, or a vector of URL strings and `{:url :weight}` maps (`:weight` `1` to `256`, default `1`). Supports `http://`, `https://`, and `http://[unix:/path/to.sock]/`. Pass `[]` to drain the route and answer `503`.
+| `:balancer` | `:round-robin` (default) or `:least-conn`. Balances new connections per worker and tries the next target when a connection is refused.
+| `:preserve-host?` | Forward the client `Host` header instead of the target host. Default `false`.
+| `:tunnel?` | Tunnel WebSocket upgrades and `CONNECT` requests to the targets. Default `false`.
+| `:request-headers` | Header edits for upstream requests: `:unset` (vector of names), `:set`, `:add`, and `:merge` (maps of name to value), applied after `x-forwarded-for`, `x-forwarded-proto`, and `via`.
+|===
 
-- `:connect-timeout-ms` - Time to connect to an upstream (default: `5000`).
-- `:first-byte-timeout-ms` - Time from sending the request to the first byte
-  of the response (default: `30000`).
-- `:io-timeout-ms` - Time a read or a write to the upstream can wait
-  (default: `30000`).
-- `:keepalive-timeout-ms` - Time an idle upstream connection stays open for
-  reuse (default: `2000`). `0` closes each connection after its response.
-- `:max-buffer-size` - Bytes of response that Busker buffers before it stops
-  reading from the upstream (default: `1048576`).
-- `:tls` - Trust of `https` upstreams (default: `{:verify? true}`).
-** `:verify?` - Verify the upstream certificate and its DNS host name
-   (default: `true`). Stock libh2o matches DNS names only, not IP-address SANs.
-** `:ca-file` - PEM file of the CA certificates to trust instead of the
-   default trust store. Needs `:verify? true`.
+A target URL's path replaces the route's `:match :path`.
+For a route at `/api`, Busker forwards `/api/items` to `/items` with target `"http://127.0.0.1:9000"`, or to `/v1/items` with `"http://127.0.0.1:9000/v1"`.
 
-When an upstream refuses the connection, does not answer in time or fails the
-TLS verification, the client gets 502. Busker has no limit on the number of
-upstream connections, because libh2o does not enforce one.
+==== Top-level proxy defaults
+
+Top-level `:proxy` sets defaults for `:proxy` routes, xref:ROOT:ring-reference.adoc#forwarding_requests[`ol.busker.proxy/forward`], and xref:api/ol-busker-client.adoc#request[`ol.busker.client/request`].
+Each worker keeps a separate global socket pool for `proxy/forward` with `:url` and `client/request`.
+
+[options="header"]
+|===
+| Key | Default | Description
+| `:connect-timeout-ms` | `5000` | Upstream connect timeout in milliseconds.
+| `:first-byte-timeout-ms` | `30000` | Time from sending the request to the first response byte.
+| `:io-timeout-ms` | `30000` | Upstream read and write timeout. Also the default timeout for `client/request`.
+| `:keepalive-timeout-ms` | `2000` | Idle upstream connection reuse timeout. Set to `0` to disable reuse.
+| `:max-buffer-size` | `1048576` | Max buffered response bytes before pausing reads from upstream.
+| `:tls` | `{:verify? true}` | Upstream HTTPS trust map with `:verify?` (default `true`, DNS names only) and optional `:ca-file` PEM path. Setting `:verify? false` on a route clears an inherited `:ca-file`.
+|===
+
+Busker answers `502` on upstream connection failures, timeouts, and TLS verification errors.
+
+[#what_reloads_in_place]
+== Reload behavior
+
+xref:api/ol-busker.adoc#reload-BANG-[`ol.busker/reload!`] compares the new config against the active snapshot.
+When the normalized config matches the active snapshot, `reload!` returns `:unchanged` unless you pass `{:force? true}` or a worker has failed.
+
+Otherwise, Busker either updates the _same generation_, keeping open client connections and route metrics intact, or starts a _new generation_ and drains the old one in the background:
+
+[options="header"]
+|===
+| Change | Reload
+| Route `:handler` on an existing `:handler` route | Same generation
+| Route `:on-log` (add, replace, or remove) | Same generation
+| Route `:headers` (add, edit, or remove) | Same generation
+| Route `:proxy` options on an existing `:proxy` route | Same generation
+| Top-level `:proxy` defaults | Same generation
+| Adding, removing, or changing route matching or kind | New generation
+| `:entrypoints`, `:tls`, workers, buffers, compression, or protocol timeouts | New generation
+| Any mix of same-generation and new-generation changes | New generation
+|===
+
+Even when a change qualifies for the same generation, Busker starts a new generation if:
+
+* you pass `{:force? true}`,
+* a worker of the active generation has failed, or
+* an affected proxy pool or header filter on a worker already has 16 retiring revisions in use.
+
+See xref:ROOT:topics/runtime-model.adoc#reloading_while_requests_are_active[Reloading while requests are active] for connection and draining behavior.
 
 == TLS (`:tls`, top-level)
 
@@ -580,7 +580,7 @@ Busker obtains managed certificates.
 Busker provides an integrated `:http-01` solver by default. Every plain
 entrypoint serves its challenges at `/.well-known/acme-challenge/...` for each
 managed name without a wildcard, before any route's Ring handler (see
-<<_routes_dispatch,Routes>>). A plain entrypoint serves the challenges even when
+<<routes_dispatch,Routes>>). A plain entrypoint serves the challenges even when
 no route applies to it. Busker does not provide `:dns-01` or `:tls-alpn-01` by
 default. Add those to `:solvers` when needed.
 

@@ -2,8 +2,8 @@
 
 This guide shows how a Ring handler calls other HTTP servers with xref:ROOT:api/ol-busker-client.adoc#request[`ol.busker.client/request`].
 libh2o makes each call on the event loop of the handler's request, and the handler's virtual thread parks until the response head arrives.
-To forward requests with no Clojure code at all, use a `:proxy` route instead (see xref:ROOT:configuration.adoc#_reverse_proxy_routes[Reverse proxy routes]).
-To choose between `:proxy` routes, `ol.busker.proxy/forward` and `request`, see xref:ROOT:guides/programmable-proxy.adoc[Build a programmable reverse proxy].
+To forward requests with no Clojure code at all, use a `:proxy` route instead (see xref:ROOT:configuration.adoc#reverse_proxy_routes[Reverse proxy routes]).
+To compare `:proxy` routes, `ol.busker.proxy/forward`, and `request`, see xref:ROOT:topics/programmable-proxying.adoc[Programmable proxying].
 
 == Pass a response through
 
@@ -99,7 +99,7 @@ A stream can be read once, so a retry needs a new stream.
 
 == Try another upstream
 
-A failed connection, a timeout or a broken response throws `java.io.IOException`.
+`ol.busker.client/request` throws `java.io.IOException` on a failed connection, timeout, or broken response.
 Catch it, or check the status, and call the next upstream.
 
 [source,clojure]

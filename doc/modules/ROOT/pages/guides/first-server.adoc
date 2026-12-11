@@ -195,4 +195,4 @@ Stop the server from the same REPL:
 == Where to go next
 
 * xref:ROOT:configuration.adoc[Configuration] covers TLS, HTTP/3, multiple entrypoints, and every other config key
-* xref:ROOT:guides/ring-compatibility.adoc[Ring compatibility] explains handlers, middleware, and streaming
+* xref:ROOT:topics/ring-compatibility.adoc[Ring compatibility] explains handlers, middleware, and streaming

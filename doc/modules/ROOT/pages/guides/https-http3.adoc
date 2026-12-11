@@ -71,8 +71,8 @@ Outside systemd it uses `.local/state/my-app` under the current user's home dire
 Keep this directory between deployments and back it up with the rest of the service's durable state.
 Repeated issuance from an empty directory can reach certificate authority rate limits.
 
-See xref:ROOT:configuration.adoc#_certificates_map_tls_certificates[Certificates] for managed certificate options.
-If you already have a certificate and private key, use the xref:ROOT:configuration.adoc#_certificates_map_tls_certificates[static certificate settings] instead of adding another full example here.
+See xref:ROOT:configuration.adoc#certificates_map_tls_certificates[Certificates] for managed certificate options.
+If you already have a certificate and private key, use the xref:ROOT:configuration.adoc#certificates_map_tls_certificates[static certificate settings] instead of adding another full example here.
 
 == Add a process entry point
 

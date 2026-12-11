@@ -6,25 +6,6 @@ This project uses https://www.taoensso.com/break-versioning[*Break Versioning*].
 
 == Unreleased
 
-* *Breaking:* `:dispatch` is a map of route ids to routes. A route matches a host and path prefix in libh2o before Busker calls its Ring handler, and a request for an unknown host gets 404. The vector form and its `:group`, `:terminal?`, function `:match` and `:middleware` keys are gone. Wrap Ring middleware around `:handler` instead.
-* A route can set, add, merge and remove response headers with `:headers`. libh2o applies them without a call into the JVM.
-* Plain entrypoints serve the ACME HTTP-01 challenges of managed names at `/.well-known/acme-challenge` before any route, so a challenge no longer needs a plain route for its host. Validation rejects routes under that path on managed plain hosts.
-* `ol.busker/route-metrics` returns the request, status, byte and duration counters of each route. libh2o counts them without a call into the JVM.
-* A route can set `:on-log` to a function, var or qualified symbol that Busker calls with the access log event of each request of the route: route id, status, method, host, URIs, protocol, byte counts, upstream byte counts and duration. It runs on a virtual thread after the request ends, so it does not delay the response. Routes without `:on-log` still make no call into the JVM to count requests.
-* Add `:proxy` routes, a reverse proxy to HTTP/1.1 and HTTPS upstreams that runs in libh2o with no Clojure call per request. A route has targets with weights, a round-robin or least-conn balancer, `:preserve-host?`, `:tunnel?` for WebSocket and CONNECT, upstream request header changes and upstream TLS verification. The top-level `:proxy` map sets the timeouts, buffer size and trust of every route.
-* A handler can return `(ol.busker.proxy/forward {:url ...})` to send the request to an `http`, `https` or Unix socket upstream that it chooses, with another method and changed request headers. libh2o streams the request body and the response, the handler thread ends at once, and no body byte passes through the JVM. A forward after a read of `:body` or after output answers `500`.
-* `(ol.busker.proxy/forward {:path ... :host ...})` hands the request to another route of the same entrypoint, such as a `:proxy` route with a balancer. That route's `:headers`, `:on-log` and counters apply. A path and host that select no route of the entrypoint answer `500` and never make a network connection.
-* A route can set `:internal? true` so only internal `ol.busker.proxy/forward` requests can reach it. Direct external requests receive `404` without invoking `:handler` or `:proxy`.
-* Busker receives a request body only when the handler first reads `:body`. A handler can answer an upload, for example with `401`, without reading it. An HTTP/1.1 connection then closes after the response, and HTTP/2 and HTTP/3 end only the stream.
-* A request with `Expect: 100-continue` gets `100 Continue` when the handler first reads `:body`, also over HTTP/1.1. HTTP/1.1 clients now also receive other informational responses, such as `103 Early Hints`.
-* An HTTP/1.1 upload whose handler neither reads `:body` nor starts a response within `:http1-req-timeout` gets `408 Request Timeout`.
-* Add `ol.busker.client/request`, which calls an HTTP/1.1 or HTTPS upstream, or one on a Unix socket, from a Ring handler. libh2o runs the call on the event loop of the handler's request while the handler's virtual thread parks. The response body is an input stream that reads with backpressure, and a handler can return the response to its client unchanged. `:timeout-ms` limits the wait for the head and each pause of the body. A request holds at most 32 calls and an event loop 512. The end of the handler's request cancels its calls, and a reload or stop waits for the calls of running handlers. A response that returns the unread body of a call streams it from libh2o with no body bytes in the JVM, and the calls whose bodies a handler does not use close when it returns.
-* `ol.busker.client/request` takes a `java.io.InputStream` as `:body` and streams it to the upstream as the upstream takes it, chunked or with a declared `content-length`, from a virtual thread of the call. A handler can forward `(:body req)` or a transformed stream of any size.
-* Add the guide "Build a programmable reverse proxy" and the `programmable-proxy` example.
-* Update H2O to `52a347613` and BoringSSL to `0.20261208.0`.
-* Fix HTTP/3 forwarding loop prevention and source-address validation.
-* Require Zig 0.17.1 for native source builds.
-
 == `v0.0.1` (2026-XX-XX)
 
 We haven't quite got here yet..

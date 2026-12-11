@@ -12,10 +12,10 @@ image:https://img.shields.io/badge/CI-builds-brightgreen,link=[built with nixbot
 
 Busker provides:
 
-* modern HTTP support, including HTTP/1.1, HTTP/2, HTTP/3, 103 Early Hints, 0-RTT TLS, etc.
 * automatic HTTPS certificate obtaining and renewal
+* modern HTTP support, including HTTP/1.1, HTTP/2, HTTP/3, 103 Early Hints, 0-RTT TLS, etc.
 * simplified deployment by letting you deploy an uberjar directly with `systemd`, without nginx, Caddy, or Docker
-* a programmable reverse proxy: host and path routes, load-balanced upstreams in native code, and Ring handlers that forward requests or call upstreams and change their responses
+* a programmable reverse proxy
 * predictable performance under load with production-ready defaults
 
 == Platform requirements
