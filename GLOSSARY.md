@@ -48,8 +48,18 @@ Avoid: Old server, dead generation
 
 `Reload`:
 A serialized attempt to apply a new config to a running Busker server.
-A reload reports an unchanged config, updates the active generation in place when every change fits the differential allowlist (such as `:handler` or replacing an existing `:on-log`), activates a prepared candidate generation for structural changes, or fails while preserving the active generation.
+A reload reports an unchanged config, runs an in-place reload when every change fits the differential allowlist (`:handler`, `:on-log`, route `:headers`, `:proxy` route options, or top-level `:proxy` defaults), runs a structural reload when listeners, routes, TLS, or worker settings change, or fails while preserving the active generation.
 Avoid: Restart
+
+`In-place reload`:
+A reload that updates the active generation without replacing listeners, network workers, or open client connections.
+Changes apply to the next request or stream, `route-metrics` counters keep counting, and the generation's revision advances.
+Avoid: Hot patch, live mutation
+
+`Structural reload`:
+A reload that builds and activates a candidate generation and drains the previous generation.
+Busker uses a structural reload when non-differential settings change, when `:force? true` is passed, when a worker has failed, or when an affected `:proxy` route pool, response-header filter, or global proxy pool on any worker already holds 16 retiring revisions.
+Avoid: Hard reload, restart
 
 ### Network ingress
 
