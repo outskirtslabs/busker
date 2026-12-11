@@ -467,6 +467,7 @@ static uint64_t fresh_id(void) {
 
 typedef struct {
   const char *method;
+  const char *host_header;
   const char *body;
   size_t body_len;
   clj_client_req_body_t body_kind;
@@ -495,7 +496,10 @@ static clj_client_req_t *start_call(worker_t *w, uint64_t id, const char *url,
                                     call_opts_t opts) {
   const char *method = opts.method != NULL ? opts.method : "GET";
   size_t url_len = strlen(url), method_len = strlen(method);
+  size_t host_len = opts.host_header != NULL ? strlen(opts.host_header) : 0;
   char *url_copy = scratch_copy(url, url_len);
+  char *host_copy =
+      opts.host_header != NULL ? scratch_copy(opts.host_header, host_len) : NULL;
   char *method_copy = scratch_copy(method, method_len);
   char *body_copy =
       opts.body != NULL ? scratch_copy(opts.body, opts.body_len) : NULL;
@@ -511,6 +515,8 @@ static clj_client_req_t *start_call(worker_t *w, uint64_t id, const char *url,
                                 .timeout_ms = opts.timeout_ms,
                                 .url = url_copy,
                                 .url_len = url_len,
+                                .host_header = host_copy,
+                                .host_header_len = host_len,
                                 .method = method_copy,
                                 .method_len = method_len,
                                 .headers = headers,
@@ -525,6 +531,8 @@ static clj_client_req_t *start_call(worker_t *w, uint64_t id, const char *url,
   CHECK(status == CLJ_CLIENT_OK);
   CHECK(c != NULL);
   scratch_free(url_copy, url_len);
+  if (host_copy != NULL)
+    scratch_free(host_copy, host_len);
   scratch_free(method_copy, method_len);
   if (body_copy != NULL)
     scratch_free(body_copy, opts.body_len);
@@ -2117,6 +2125,71 @@ static void check_global_proxy_revision_reload(worker_t *w) {
   stop_upstream(&up);
 }
 
+static void check_host_header(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND,
+                 "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n", 2);
+  char url[64];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u/host-check", up.port);
+
+  /* Invalid host_header values fail with CLJ_CLIENT_ARGUMENT_INVALID. */
+  const char *bad[] = {"", "bad:0", "bad:65535", "bad:", "[not-ipv6]",
+                       "bad/path", "bad host"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+    int32_t status = -1;
+    clj_client_params_t params = {.id = fresh_id(),
+                                  .url = url,
+                                  .url_len = strlen(url),
+                                  .host_header = bad[i],
+                                  .host_header_len = strlen(bad[i]),
+                                  .method = "GET",
+                                  .method_len = 3};
+    CHECK(clj_client_start(&w->parent, &callbacks, &params, &status) == NULL);
+    CHECK(status == CLJ_CLIENT_ARGUMENT_INVALID);
+  }
+  {
+    int32_t status = -1;
+    clj_client_params_t params = {.id = fresh_id(),
+                                  .url = url,
+                                  .url_len = strlen(url),
+                                  .host_header = "a\0b",
+                                  .host_header_len = 3,
+                                  .method = "GET",
+                                  .method_len = 3};
+    CHECK(clj_client_start(&w->parent, &callbacks, &params, &status) == NULL);
+    CHECK(status == CLJ_CLIENT_ARGUMENT_INVALID);
+  }
+
+  uint64_t id1 = fresh_id();
+  clj_client_req_t *c1 =
+      start_call(w, id1, url,
+                 (call_opts_t){.host_header = "tenant-a.upstream.net:8443"});
+  run_until(w, &events[id1].heads);
+  read_body(w, c1, id1);
+  CHECK(events[id1].status == 200);
+  CHECK(events[id1].ends == 1 && events[id1].body_errors == 0);
+  pthread_mutex_lock(&up.mutex);
+  CHECK(strstr(up.last_request, "\r\nhost: tenant-a.upstream.net:8443\r\n") !=
+        NULL);
+  pthread_mutex_unlock(&up.mutex);
+  clj_client_release(c1);
+
+  uint64_t id2 = fresh_id();
+  clj_client_req_t *c2 =
+      start_call(w, id2, url, (call_opts_t){.host_header = "[::1]:8443"});
+  run_until(w, &events[id2].heads);
+  read_body(w, c2, id2);
+  CHECK(events[id2].status == 200);
+  CHECK(events[id2].ends == 1 && events[id2].body_errors == 0);
+  pthread_mutex_lock(&up.mutex);
+  CHECK(strstr(up.last_request, "\r\nhost: [::1]:8443\r\n") != NULL);
+  pthread_mutex_unlock(&up.mutex);
+  CHECK(atomic_load(&up.connections) == 1);
+  clj_client_release(c2);
+
+  stop_upstream(&up);
+}
+
 int main(void) {
   static worker_t w;
   start_worker(&w);
@@ -2139,6 +2212,7 @@ int main(void) {
   check_shortcut_ends(&w);
   check_shortcut_disposal(&w);
   check_global_proxy_revision_reload(&w);
+  check_host_header(&w);
   stop_worker(&w);
   check_shared_pool();
   check_heap();

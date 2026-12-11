@@ -66,8 +66,8 @@ static clj_proxy_route_t route_default(void) {
                              .target_count = 2,
                              .header_count = 2,
                              .balancer = CLJ_PROXY_BALANCER_LEAST_CONN,
-                             .preserve_host = 1,
-                             .tunnel = 1};
+                             .tunnel = 1,
+                             .host_mode = CLJ_PROXY_HOST_PRESERVE};
 }
 
 /* One generation: configure, start and stop a worker context, dispose. The
@@ -339,16 +339,24 @@ static void check_route_forward_plan(void) {
   for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); ++i)
     CHECK(clj_proxy_forward_path_check(bad_paths[i]) == CLJ_PROXY_URL_INVALID);
   const char *good_hosts[] = {"api.example", "API.example:8080", "127.0.0.1:1",
-                              "[::1]:8443", "[::1]"};
-  for (size_t i = 0; i < sizeof(good_hosts) / sizeof(good_hosts[0]); ++i)
+                              "sub_1.example-host.net:65534", "[::1]:8443",
+                              "[::1]", "[2001:db8::1]"};
+  for (size_t i = 0; i < sizeof(good_hosts) / sizeof(good_hosts[0]); ++i) {
     CHECK(clj_proxy_forward_host_check(good_hosts[i]) == CLJ_PROXY_URL_OK);
+    CHECK(clj_proxy_host_header_check(good_hosts[i]) == CLJ_PROXY_URL_OK);
+  }
+  CHECK(clj_proxy_forward_host_check("example.com:") == CLJ_PROXY_URL_OK);
   const char *bad_hosts[] = {NULL,          "",           ":80",
-                             "api:65535",   "api:8x",     "api/x",
-                             "api?x",       "api#x",      "user@api",
-                             "api example", "api\r\nx", "[::1]x",
-                             "caf\xc3\xa9"};
+                             "api:",        "api:0",      "api:65535",
+                             "api:8x",      "api/x",      "api?x",
+                             "api#x",       "user@api",   "api\\x",
+                             "api[0]",      "api]0",      "api example",
+                             "api\r\nx",    "[::1]x",     "[not-ipv6]",
+                             "[::1]:",      "[::1]:0",    "[::1]:65535",
+                             "[]",          "caf\xc3\xa9"};
   for (size_t i = 0; i < sizeof(bad_hosts) / sizeof(bad_hosts[0]); ++i)
-    CHECK(clj_proxy_forward_host_check(bad_hosts[i]) == CLJ_PROXY_URL_INVALID);
+    CHECK(clj_proxy_host_header_check(bad_hosts[i]) == CLJ_PROXY_URL_INVALID);
+  CHECK(clj_proxy_authority_valid("api\0evil", 8) == 0);
 
   h2o_mem_pool_t pool;
   h2o_mem_init_pool(&pool);
@@ -1173,6 +1181,129 @@ static void check_empty_target_503_http1_upload(void) {
   h2o_config_dispose(&conf);
 }
 
+static void check_invalid_authority_400_http1_upload(void) {
+  static h2o_globalconf_t conf;
+  static h2o_context_t ctx;
+  h2o_config_init(&conf);
+  h2o_hostconf_t *hostconf = h2o_config_register_host(
+      &conf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+  h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/api", 0);
+  const char *urls[] = {"http://127.0.0.1:9/"};
+  uint32_t weights[] = {1};
+  clj_proxy_route_t route = {.timeouts = timeouts,
+                             .target_urls = urls,
+                             .target_weights = weights,
+                             .target_count = 1,
+                             .balancer = CLJ_PROXY_BALANCER_ROUND_ROBIN,
+                             .host_mode = CLJ_PROXY_HOST_PRESERVE};
+  clj_proxy_handler_t *handler = clj_proxy_register(pathconf, &route, NULL);
+  CHECK(handler != NULL);
+
+  h2o_loop_t *loop = h2o_evloop_create();
+  h2o_context_init(&ctx, loop, &conf);
+  h2o_conn_t conn = {.ctx = &ctx};
+  h2o_req_t req;
+  h2o_init_request(&req, &conn, NULL);
+  h2o_req_bind_conf(&req, hostconf, pathconf);
+  req.version = 0x101;
+  req.http1_is_persistent = 1;
+  req.proceed_req = record_empty_upload_proceed;
+  req.scheme = &H2O_URL_SCHEME_HTTP;
+  req.input.method = h2o_iovec_init(H2O_STRLIT("POST"));
+  req.input.authority = h2o_iovec_init(H2O_STRLIT("bad:host:99999"));
+  req.authority = req.input.authority;
+  h2o_ostream_t *ostr = h2o_add_ostream(&req, H2O_ALIGNOF(h2o_ostream_t),
+                                        sizeof(h2o_ostream_t), &req._ostr_top);
+  ostr->do_send = noop_ostream_send;
+
+  empty_upload_proceed_calls = 0;
+  empty_upload_proceed_err = NULL;
+  CHECK(handler->super.on_req(&handler->super, &req) == 0);
+  CHECK(req.res.status == 400);
+  CHECK(req.http1_is_persistent == 0);
+  CHECK(empty_upload_proceed_calls == 1);
+  CHECK(empty_upload_proceed_err != NULL);
+
+  h2o_dispose_request(&req);
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+}
+
+static void check_host_header_desc_and_rev_lifecycle(void) {
+  static h2o_globalconf_t conf;
+  static h2o_context_t ctx;
+  h2o_config_init(&conf);
+  h2o_hostconf_t *hostconf = h2o_config_register_host(
+      &conf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+  h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/api", 0);
+
+  const char *urls[] = {"http://127.0.0.1:9/"};
+  uint32_t weights[] = {1};
+  char custom_buf[] = "tenant-42.upstream.net:8443";
+  clj_proxy_route_t route = {.timeouts = timeouts,
+                             .target_urls = urls,
+                             .target_weights = weights,
+                             .target_count = 1,
+                             .balancer = CLJ_PROXY_BALANCER_ROUND_ROBIN,
+                             .host_header = custom_buf,
+                             .host_header_len = strlen(custom_buf),
+                             .host_mode = CLJ_PROXY_HOST_CUSTOM};
+
+  /* Invalid host_mode and mismatched host_header fields are rejected. */
+  clj_proxy_route_t bad = route;
+  bad.host_mode = 3;
+  CHECK(clj_proxy_desc_create(&bad, NULL) == NULL);
+  bad = route;
+  bad.host_header = NULL;
+  CHECK(clj_proxy_desc_create(&bad, NULL) == NULL);
+  bad = route;
+  bad.host_header = "bad:65535";
+  bad.host_header_len = strlen(bad.host_header);
+  CHECK(clj_proxy_desc_create(&bad, NULL) == NULL);
+  bad = route;
+  bad.host_mode = CLJ_PROXY_HOST_PRESERVE;
+  CHECK(clj_proxy_desc_create(&bad, NULL) == NULL);
+  bad = route;
+  bad.host_mode = CLJ_PROXY_HOST_TARGET;
+  CHECK(clj_proxy_desc_create(&bad, NULL) == NULL);
+
+  clj_proxy_handler_t *handler = clj_proxy_register(pathconf, &route, NULL);
+  CHECK(handler != NULL);
+  /* Overwrite caller buffer to verify descriptor copied bytes onto C heap. */
+  memset(custom_buf, 'x', strlen(custom_buf));
+
+  h2o_loop_t *loop = h2o_evloop_create();
+  h2o_context_init(&ctx, loop, &conf);
+  clj_proxy_worker_slot_t *slot =
+      h2o_context_get_handler_context(&ctx, &handler->super);
+  CHECK(slot != NULL && slot->current != NULL);
+  CHECK(slot->current->host_mode == CLJ_PROXY_HOST_CUSTOM);
+  CHECK(slot->current->host_header != NULL);
+  CHECK(h2o_memis(slot->current->host_header, slot->current->host_header_len,
+                  H2O_STRLIT("tenant-42.upstream.net:8443")));
+
+  clj_proxy_route_t target_route = {.timeouts = timeouts,
+                                    .target_urls = urls,
+                                    .target_weights = weights,
+                                    .target_count = 1,
+                                    .balancer = CLJ_PROXY_BALANCER_ROUND_ROBIN,
+                                    .host_mode = CLJ_PROXY_HOST_TARGET};
+  clj_proxy_desc_t *target_desc = clj_proxy_desc_create(&target_route, NULL);
+  CHECK(target_desc != NULL);
+  CHECK(clj_proxy_worker_prepare(&ctx, handler, target_desc) ==
+        CLJ_PROXY_PREPARE_OK);
+  clj_proxy_worker_publish(&ctx, handler);
+  clj_proxy_desc_release(target_desc);
+  CHECK(slot->current->host_mode == CLJ_PROXY_HOST_TARGET);
+  CHECK(slot->current->host_header == NULL);
+  CHECK(slot->current->host_header_len == 0);
+
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+}
+
 static void check_retiring_cap_and_rapid_updates_drain(void) {
   static h2o_globalconf_t conf;
   static h2o_context_t ctx;
@@ -1420,6 +1551,8 @@ int main(int argc, char **argv) {
   check_retiring_idle_socket_long_keepalive_drains();
   check_proxy_status_identity_formatting();
   check_empty_target_503_http1_upload();
+  check_invalid_authority_400_http1_upload();
+  check_host_header_desc_and_rev_lifecycle();
   check_retiring_cap_and_rapid_updates_drain();
   check_global_proxy_revision_lifecycle();
   check_global_proxy_retiring_with_leased_socket_and_dns();

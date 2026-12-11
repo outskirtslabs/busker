@@ -54,6 +54,7 @@ struct clj_client_req_t {
      puts the path of that URL in front of later forwarded paths. */
   h2o_url_t origin;
   h2o_url_t url;
+  h2o_iovec_t host_header;
   h2o_iovec_t method;
   h2o_headers_t headers;
   h2o_iovec_t body;
@@ -554,6 +555,8 @@ on_connect(h2o_httpclient_t *client, const char *errstr, h2o_iovec_t *method,
   }
   *method = c->method;
   *url = c->url;
+  if (c->host_header.base != NULL)
+    url->authority = c->host_header;
   *headers = c->headers.entries;
   *num_headers = c->headers.size;
   /* http1client copies this first slice before starting the write. The
@@ -690,6 +693,10 @@ static int url_status(h2o_mem_pool_t *pool, const clj_client_params_t *params,
 
 static int params_valid(const clj_client_params_t *params) {
   if (params->method == NULL || params->method_len == 0 ||
+      (params->host_header == NULL && params->host_header_len != 0) ||
+      (params->host_header != NULL &&
+       !clj_proxy_authority_valid(params->host_header,
+                                  params->host_header_len)) ||
       (params->headers == NULL && params->headers_len != 0) ||
       (params->body == NULL && params->body_len != 0) ||
       params->body_kind < CLJ_CLIENT_REQ_BODY_NONE ||
@@ -707,6 +714,9 @@ static int params_valid(const clj_client_params_t *params) {
 static void copy_request(clj_client_req_t *c,
                          const clj_client_params_t *params) {
   c->method = h2o_strdup(&c->pool, params->method, params->method_len);
+  if (params->host_header != NULL && params->host_header_len != 0)
+    c->host_header =
+        h2o_strdup(&c->pool, params->host_header, params->host_header_len);
   for (size_t i = 0; i < params->headers_len; ++i) {
     const clj_header_t *h = &params->headers[i];
     h2o_iovec_t name = h2o_strdup(&c->pool, h->name, h->name_len);

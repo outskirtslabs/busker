@@ -45,7 +45,7 @@
               :tls {:verify? true :ca-file "src/test/fixtures/certs/localhost/chain.pem"}
               :targets [{:url target :weight 1} {:url "https://[::1]:9001/v1" :weight 3}]
               :balancer :least-conn
-              :preserve-host? false
+              :host-header :preserve
               :tunnel? true
               :headers [[:unset "user-agent" nil] [:set "x-proxy" "busker"]]}
              (first (cfg/route-proxies config))))
@@ -101,13 +101,34 @@
     (are [options error] (= #{error} (route-error-ids (merge {:targets target} options)))
       {:balancer :random} ::proxy-config/balancer-invalid
       {:tunnel? "yes"} ::proxy-config/option-invalid
-      {:preserve-host? nil} ::proxy-config/option-invalid
+      {:preserve-host? true} ::proxy-config/option-unsupported
+      {:preserve-host? false} ::proxy-config/option-unsupported
+      {:host-header nil} ::proxy-config/option-invalid
+      {:host-header true} ::proxy-config/option-invalid
+      {:host-header :auto} ::proxy-config/option-invalid
+      {:host-header ""} ::proxy-config/option-invalid
+      {:host-header "api\u0000evil"} ::proxy-config/option-invalid
+      {:host-header "api:"} ::proxy-config/option-invalid
+      {:host-header "api:0"} ::proxy-config/option-invalid
+      {:host-header "api:65535"} ::proxy-config/option-invalid
+      {:host-header "[not-ipv6]"} ::proxy-config/option-invalid
+      {:host-header "bad/path"} ::proxy-config/option-invalid
+      {:host-header "bad host"} ::proxy-config/option-invalid
       {:connect-timeout-ms 0} ::proxy-config/option-invalid
       {:first-byte-timeout-ms -1} ::proxy-config/option-invalid
       {:io-timeout-ms 1.5} ::proxy-config/option-invalid
       {:max-buffer-size 0} ::proxy-config/option-invalid
       {:keepalive-timeout-ms -1} ::proxy-config/option-invalid
       {:retries 3} ::proxy-config/option-unsupported))
+
+  (testing "accepts valid :host-header modes and custom authorities"
+    (are [host-header] (= #{} (route-error-ids {:targets target :host-header host-header}))
+      :preserve
+      :target
+      "tenant-42.upstream.net"
+      "tenant-42.upstream.net:8443"
+      "[::1]"
+      "[::1]:8443"))
 
   (testing "accepts a zero keepalive timeout, which turns off upstream connection reuse"
     (is (= #{} (route-error-ids {:targets target :keepalive-timeout-ms 0}))))

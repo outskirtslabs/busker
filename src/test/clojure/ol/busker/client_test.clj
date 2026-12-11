@@ -93,6 +93,55 @@
           (is (= [nil "content-length: 5" "content-length: 0" nil]
                  (mapv (fn [l] (some #(when (str/starts-with? % "content-length") %) l)) lines))))))))
 
+(deftest host-header-test
+  (testing ":host-header overrides the upstream Host header while dialing :url and reuses keep-alive sockets"
+    (let [heads (atom [])
+          connections (AtomicInteger. 0)
+          seen-sockets (java.util.Collections/synchronizedSet (java.util.HashSet.))]
+      (with-servers [raw (start-raw-upstream! (fn [head out socket]
+                                                (when (.add seen-sockets socket)
+                                                  (.incrementAndGet connections))
+                                                (swap! heads conj head)
+                                                (write-ascii out "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")))
+                     px (start-server!
+                         (fn [req]
+                           (let [target (url (raw-port raw) "/tenant")
+                                 r1 (client/request req {:url target
+                                                         :host-header "tenant-a.upstream.net:8443"
+                                                         :headers {"host" "ignored.example"}})
+                                 b1 (slurp (:body r1))
+                                 r2 (client/request req {:url target
+                                                         :host-header "[::1]:8443"})
+                                 b2 (slurp (:body r2))]
+                             (edn-response {:bodies [b1 b2]}))))]
+        (is (= {:bodies ["ok" "ok"]} (fetch-edn px "/")))
+        (let [lines (mapv #(set (str/split-lines (str/lower-case %))) @heads)]
+          (is (= 2 (count lines)))
+          (is (contains? (first lines) "host: tenant-a.upstream.net:8443"))
+          (is (not (contains? (first lines) "host: ignored.example")))
+          (is (contains? (second lines) "host: [::1]:8443"))
+          (is (= 1 (.get connections)))))))
+
+  (testing "invalid :host-header fails with :invalid-option before claiming the parent upload"
+    (with-servers [up (start-upstream! echo-handler)
+                   px (start-server!
+                       (fn [req]
+                         (let [errors (vec (for [bad [:preserve "" "a\u0000b" "bad:0" "bad:65535"
+                                                      "bad:" "[not-ipv6]" "bad/path" "bad host" 123]]
+                                             (try
+                                               (client/request req {:url (url (:port up) "/u")
+                                                                    :method :post
+                                                                    :host-header bad
+                                                                    :body (:body req)})
+                                               :no-error
+                                               (catch clojure.lang.ExceptionInfo e
+                                                 (:ol.busker.client/error (ex-data e))))))
+                               body (slurp (:body req))]
+                           (edn-response {:errors errors :body body}))))]
+      (let [{:keys [errors body]} (fetch-edn px "/" :args ["-X" "POST" "--data-binary" "still-readable"])]
+        (is (every? #{:invalid-option} errors))
+        (is (= "still-readable" body))))))
+
 (deftest response-head-test
   (with-servers [raw (start-raw-upstream!
                       (fn [head out _]

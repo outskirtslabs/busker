@@ -816,15 +816,15 @@
                                                       :unset ["user-agent"]}}))
                                  :api {:match {:host "api.internal"}
                                        :proxy {:targets [(upstream-url a) (upstream-url b)]
-                                               :keepalive-timeout-ms 0
-                                               :preserve-host? true}}}})]
+                                               :keepalive-timeout-ms 0}}}})]
     (doseq [protocol protocols]
-      (testing (str "over " protocol ", the :proxy route forwards with its balancer and keeps the forward's host")
-        (let [seen (vec (repeatedly 4 #(fetch-edn protocol (:ports px) "/items")))]
+      (testing (str "over " protocol ", the :proxy route forwards with its balancer and keeps the client's original host")
+        (let [seen (vec (repeatedly 4 #(fetch-edn protocol (:ports px) "/items"
+                                                  :args ["-H" "Host: client.example"])))]
           (is (= #{:a :b} (set (map :id seen))) "round robin sends requests to both targets")
           (doseq [{:keys [uri host headers]} seen]
             (is (= "/v2/items" uri))
-            (is (= "api.internal" host))
+            (is (= "client.example" host))
             (is (= "7" (get headers "x-user")))
             (is (not (contains? headers "user-agent")))))))))
 
@@ -1049,8 +1049,7 @@
                                    :pool {:match {:host "pool.internal"}
                                           :internal? true
                                           :proxy {:targets [(upstream-url a) (upstream-url b)]
-                                                  :keepalive-timeout-ms 0
-                                                  :preserve-host? true}
+                                                  :keepalive-timeout-ms 0}
                                           :headers {:set {"x-route" "pool"}}
                                           :on-log #(swap! events_ conj %)}
                                    :priv {:match {:host "app.internal" :path "/priv"}
@@ -1107,10 +1106,11 @@
         (reset! events_ [])
         (let [before (busker/route-metrics (:server px))]
           (doseq [protocol [[:http :h1] [:https :h2] [:https :h3]]]
-            (let [seen (vec (repeatedly 4 #(fetch-edn protocol (:ports px) "/to-proxy/items")))]
+            (let [seen (vec (repeatedly 4 #(fetch-edn protocol (:ports px) "/to-proxy/items"
+                                                      :args ["-H" "Host: client.example"])))]
               (is (= #{:a :b} (set (map :id seen))) (str protocol))
               (doseq [{:keys [method uri host headers]} seen]
-                (is (= [:put "/v2/items" "pool.internal" "42"]
+                (is (= [:put "/v2/items" "client.example" "42"]
                        [method uri host (get headers "x-user")]))
                 (is (not (contains? headers "user-agent")))))
             (is (= "pool" (get-in (response-head protocol (:ports px) "/to-proxy/check")

@@ -24,6 +24,7 @@
   (:require
    [clojure.string :as str]
    [ol.busker.client-call :as client-call]
+   [ol.busker.native.proxy :as native-proxy]
    [ol.busker.response]
    [ol.busker.worker-context :as worker-context])
   (:import
@@ -144,13 +145,25 @@
     (nat-int? timeout) timeout
     :else (invalid ":timeout-ms must be a non-negative integer" {:timeout-ms timeout})))
 
+(defn- host-header
+  [host]
+  (cond
+    (nil? host) nil
+    (and (string? host)
+         (not (str/includes? host "\u0000"))
+         (= :ok (native-proxy/host-header-status host))) host
+    :else (invalid ":host-header must be a valid authority string"
+                   {:host-header host})))
+
 (defn- encode-request
   [{:keys [url method headers body] :as opts} {:keys [write-req]}]
   (when-not (and (string? url) (not (str/blank? url)))
     (invalid ":url must be an http or https URL" {:url url}))
   (let [method (method-name method)
+        host (host-header (:host-header opts))
         entries (header-entries headers)
         encoded {:url url
+                 :host-header host
                  :method method
                  :headers (header-pairs entries)
                  :timeout-ms (timeout-ms (:timeout-ms opts))}]
@@ -182,7 +195,11 @@
 
   - `:url` (required): an `http` or `https` URL, or `http://[unix:/path]/...`
     for a Unix socket. Its path and query go to the upstream, and its
-    authority becomes the `host` header.
+    authority becomes the `host` header unless `:host-header` overrides it.
+  - `:host-header`: optional authority string (for example
+    `\"tenant.example.com\"` or `\"tenant.example.com:8443\"`) to send as the
+    upstream `host` header while still dialing `:url`. Defaults to the
+    authority of `:url`.
   - `:method`: a keyword or a method name. Defaults to `:get`.
   - `:headers`: a map of header names to a string or a sequence of strings.
     Busker drops `host`, `content-length`, `expect`, `proxy-authenticate`,

@@ -367,7 +367,7 @@
 
 (def route-proxy
   {:key :ol.busker.specs.route/proxy
-   :doc "Reverse proxy of a route: :targets, :balancer, :preserve-host?, :tunnel?, :request-headers and overrides of the top-level :proxy options. ol.busker.proxy-config validates it."
+   :doc "Reverse proxy of a route: :targets, :balancer, :host-header, :tunnel?, :request-headers and overrides of the top-level :proxy options. ol.busker.proxy-config validates it."
    :default nil})
 (s/def :ol.busker.specs.route/proxy map?)
 

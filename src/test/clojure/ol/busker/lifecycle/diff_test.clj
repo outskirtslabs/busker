@@ -228,7 +228,8 @@
             [["targets" #(assoc-in % [:dispatch :api :proxy :targets] ["http://127.0.0.1:9001"])]
              ["empty targets" #(assoc-in % [:dispatch :api :proxy :targets] [])]
              ["balancer" #(assoc-in % [:dispatch :api :proxy :balancer] :least-conn)]
-             ["preserve-host?" #(assoc-in % [:dispatch :api :proxy :preserve-host?] true)]
+             ["host-header :target" #(assoc-in % [:dispatch :api :proxy :host-header] :target)]
+             ["host-header custom" #(assoc-in % [:dispatch :api :proxy :host-header] "tenant.example.com:8443")]
              ["tunnel?" #(assoc-in % [:dispatch :api :proxy :tunnel?] true)]
              ["request-headers" #(assoc-in % [:dispatch :api :proxy :request-headers] {:set {"x-a" "1"}})]
              ["connect-timeout-ms" #(assoc-in % [:dispatch :api :proxy :connect-timeout-ms] 1000)]
@@ -359,7 +360,7 @@
                                  (assoc-in proxy-base [:dispatch :api :proxy]
                                            {:targets [{:url "http://127.0.0.1:9000" :weight 1}]
                                             :balancer :round-robin
-                                            :preserve-host? false
+                                            :host-header :preserve
                                             :tunnel? false
                                             :request-headers {}}))))))
     (testing "adding explicit :tls {:ca-file nil} with default TLS updates snapshot without rebuilding pools"

@@ -1,6 +1,7 @@
 #include "proxy.h"
 #include "h2o/balancer.h"
 #include "h2o/socketpool.h"
+#include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
 #include <openssl/err.h>
@@ -14,11 +15,17 @@
 
 _Static_assert(offsetof(clj_proxy_route_t, target_urls) == 40,
                "FFM proxy route target offset");
-_Static_assert(offsetof(clj_proxy_route_t, target_count) == 80,
+_Static_assert(offsetof(clj_proxy_route_t, host_header) == 80,
+               "FFM proxy route host_header offset");
+_Static_assert(offsetof(clj_proxy_route_t, host_header_len) == 88,
+               "FFM proxy route host_header_len offset");
+_Static_assert(offsetof(clj_proxy_route_t, target_count) == 96,
                "FFM proxy route count offset");
-_Static_assert(offsetof(clj_proxy_route_t, tunnel) == 96,
+_Static_assert(offsetof(clj_proxy_route_t, tunnel) == 108,
                "FFM proxy route tunnel offset");
-_Static_assert(sizeof(clj_proxy_route_t) == 104, "FFM proxy route size");
+_Static_assert(offsetof(clj_proxy_route_t, host_mode) == 112,
+               "FFM proxy route host_mode offset");
+_Static_assert(sizeof(clj_proxy_route_t) == 120, "FFM proxy route size");
 _Static_assert(offsetof(clj_proxy_forward_t, host) == 16,
                "FFM proxy forward host offset");
 _Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 32,
@@ -103,6 +110,68 @@ clj_proxy_url_status_t clj_proxy_forward_path_check(const char *path) {
   return CLJ_PROXY_URL_OK;
 }
 
+static int unbracketed_host_char(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' ||
+         c == '~';
+}
+
+int clj_proxy_authority_valid(const char *host, size_t len) {
+  if (host == NULL || len == 0)
+    return 0;
+  size_t pos = 0;
+  if (host[0] == '[') {
+    size_t close_pos = 1;
+    while (close_pos < len && host[close_pos] != ']') {
+      unsigned char c = (unsigned char)host[close_pos];
+      if (c <= 0x20 || c >= 0x7f)
+        return 0;
+      ++close_pos;
+    }
+    if (close_pos >= len || close_pos == 1)
+      return 0;
+    size_t inner_len = close_pos - 1;
+    if (inner_len >= INET6_ADDRSTRLEN)
+      return 0;
+    char addr_buf[INET6_ADDRSTRLEN];
+    memcpy(addr_buf, host + 1, inner_len);
+    addr_buf[inner_len] = '\0';
+    struct in6_addr in6;
+    if (inet_pton(AF_INET6, addr_buf, &in6) != 1)
+      return 0;
+    pos = close_pos + 1;
+  } else {
+    while (pos < len && host[pos] != ':') {
+      if (!unbracketed_host_char((unsigned char)host[pos]))
+        return 0;
+      ++pos;
+    }
+    if (pos == 0)
+      return 0;
+  }
+  if (pos < len) {
+    if (host[pos] != ':')
+      return 0;
+    ++pos;
+    if (pos >= len)
+      return 0;
+    uint32_t port_val = 0;
+    for (; pos < len; ++pos) {
+      unsigned char c = (unsigned char)host[pos];
+      if (c < '0' || c > '9')
+        return 0;
+      port_val = port_val * 10u + (uint32_t)(c - '0');
+      if (port_val > 65534u)
+        return 0;
+    }
+    if (port_val == 0)
+      return 0;
+  }
+  h2o_iovec_t name;
+  uint16_t port;
+  return h2o_url_parse_hostport(host, len, &name, &port) == host + len;
+}
+
 static int authority_valid(const char *host, size_t len) {
   if (host == NULL || len == 0)
     return 0;
@@ -119,6 +188,12 @@ static int authority_valid(const char *host, size_t len) {
 
 clj_proxy_url_status_t clj_proxy_forward_host_check(const char *host) {
   if (host == NULL || !authority_valid(host, strlen(host)))
+    return CLJ_PROXY_URL_INVALID;
+  return CLJ_PROXY_URL_OK;
+}
+
+clj_proxy_url_status_t clj_proxy_host_header_check(const char *host) {
+  if (host == NULL || !clj_proxy_authority_valid(host, strlen(host)))
     return CLJ_PROXY_URL_INVALID;
   return CLJ_PROXY_URL_OK;
 }
@@ -265,8 +340,16 @@ static int has_tls_target(const clj_proxy_route_t *route) {
 
 static int route_valid(const clj_proxy_route_t *route, SSL_CTX *ssl_ctx) {
   if (route->timeouts.max_buffer_size == 0 ||
-      route->balancer > CLJ_PROXY_BALANCER_LEAST_CONN)
+      route->balancer > CLJ_PROXY_BALANCER_LEAST_CONN ||
+      route->host_mode > CLJ_PROXY_HOST_CUSTOM)
     return 0;
+  if (route->host_mode == CLJ_PROXY_HOST_CUSTOM) {
+    if (route->host_header == NULL || route->host_header_len == 0 ||
+        !clj_proxy_authority_valid(route->host_header, route->host_header_len))
+      return 0;
+  } else if (route->host_header != NULL || route->host_header_len != 0) {
+    return 0;
+  }
   if (route->target_count > 0 &&
       (route->target_urls == NULL || route->target_weights == NULL))
     return 0;
@@ -302,12 +385,14 @@ struct st_clj_proxy_desc_t {
   int32_t *header_cmds;
   char **header_names;
   char **header_values;
+  char *host_header;
+  size_t host_header_len;
   SSL_CTX *ssl_ctx;
   uint32_t target_count;
   uint32_t header_count;
   uint32_t balancer;
-  uint32_t preserve_host;
   uint32_t tunnel;
+  uint8_t host_mode;
 };
 
 typedef struct st_clj_proxy_rev_t {
@@ -317,10 +402,12 @@ typedef struct st_clj_proxy_rev_t {
   h2o_httpclient_ctx_t client_ctx;
   h2o_headers_command_t *headers_cmds;
   uint8_t *headers_storage;
+  char *host_header;
+  size_t host_header_len;
   uint32_t target_count;
-  uint32_t preserve_host;
   uint32_t active_refs;
   int pool_initialized;
+  uint8_t host_mode;
 } clj_proxy_rev_t;
 
 typedef struct {
@@ -369,6 +456,7 @@ void clj_proxy_desc_release(clj_proxy_desc_t *desc) {
       free(desc->header_values[i]);
     free(desc->header_values);
   }
+  free(desc->host_header);
   if (desc->ssl_ctx != NULL)
     SSL_CTX_free(desc->ssl_ctx);
   free(desc);
@@ -385,8 +473,18 @@ clj_proxy_desc_t *clj_proxy_desc_create(const clj_proxy_route_t *route,
   desc->target_count = route->target_count;
   desc->header_count = route->header_count;
   desc->balancer = route->balancer;
-  desc->preserve_host = route->preserve_host;
   desc->tunnel = route->tunnel;
+  desc->host_mode = route->host_mode;
+  if (route->host_mode == CLJ_PROXY_HOST_CUSTOM) {
+    desc->host_header = malloc(route->host_header_len + 1);
+    if (desc->host_header == NULL) {
+      clj_proxy_desc_release(desc);
+      return NULL;
+    }
+    memcpy(desc->host_header, route->host_header, route->host_header_len);
+    desc->host_header[route->host_header_len] = '\0';
+    desc->host_header_len = route->host_header_len;
+  }
 
   if (route->target_count > 0) {
     desc->target_urls = calloc(route->target_count, sizeof(char *));
@@ -487,6 +585,7 @@ static void dispose_rev(clj_proxy_rev_t *rev) {
   if (rev->pool_initialized)
     h2o_socketpool_dispose(&rev->pool);
   free(rev->headers_storage);
+  free(rev->host_header);
   free(rev);
 }
 
@@ -496,7 +595,17 @@ static clj_proxy_rev_t *create_rev(h2o_context_t *ctx,
   if (rev == NULL)
     return NULL;
   rev->target_count = desc->target_count;
-  rev->preserve_host = desc->preserve_host;
+  rev->host_mode = desc->host_mode;
+  if (desc->host_mode == CLJ_PROXY_HOST_CUSTOM) {
+    rev->host_header = malloc(desc->host_header_len + 1);
+    if (rev->host_header == NULL) {
+      dispose_rev(rev);
+      return NULL;
+    }
+    memcpy(rev->host_header, desc->host_header, desc->host_header_len);
+    rev->host_header[desc->host_header_len] = '\0';
+    rev->host_header_len = desc->host_header_len;
+  }
 
   if (desc->header_count > 0) {
     rev->headers_cmds = init_heap_headers(desc->header_count, desc->header_cmds,
@@ -678,6 +787,41 @@ static int clj_proxy_on_req(h2o_handler_t *super, h2o_req_t *req) {
         proxy_status);
   }
 
+  h2o_iovec_t effective_authority;
+  uint8_t preserve_host = 0;
+  switch (rev->host_mode) {
+  case CLJ_PROXY_HOST_PRESERVE:
+    effective_authority = req->input.authority;
+    preserve_host = 1;
+    break;
+  case CLJ_PROXY_HOST_TARGET:
+    effective_authority = req->authority;
+    preserve_host = 0;
+    break;
+  case CLJ_PROXY_HOST_CUSTOM:
+    effective_authority =
+        h2o_strdup(&req->pool, rev->host_header, rev->host_header_len);
+    preserve_host = 1;
+    break;
+  default:
+    effective_authority = req->input.authority;
+    preserve_host = 1;
+    break;
+  }
+
+  /* When proxy_preserve_host is 1, lib/core/proxy.c validates effective_authority
+   * via h2o_url_init and would send 400 without ending an unread HTTP/1.1
+   * streaming upload. Check first so unread uploads end cleanly per protocol. */
+  if (preserve_host) {
+    h2o_url_t tmp;
+    if (h2o_url_init(&tmp, req->scheme, effective_authority,
+                     h2o_iovec_init(H2O_STRLIT("/"))) != 0) {
+      return clj_h2o_send_plain_response(req, 400, "Bad Request",
+                                         "Invalid Request", 15, NULL, 0,
+                                         (h2o_iovec_t){NULL, 0});
+    }
+  }
+
   /* Allocate the pin before entering libh2o proxy. h2o_mem_clear_pool runs
    * shared destructors in LIFO order, so libh2o disposes the proxy generator
    * and cancels any upstream client before active_refs drops. */
@@ -696,14 +840,14 @@ static int clj_proxy_on_req(h2o_handler_t *super, h2o_req_t *req) {
       .proxy_expect_mode = H2O_PROXY_EXPECT_OFF,
       .proxy_client_cert_headers = H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
       .use_proxy_protocol = 0,
-      .proxy_preserve_host = rev->preserve_host != 0,
+      .proxy_preserve_host = preserve_host,
       .forward_close_connection = 0,
       .headers_cmds = rev->headers_cmds,
   };
 
   h2o_iovec_t path = h2o_build_destination(req, NULL, 0, 0);
-  h2o_reprocess_request(req, req->method, req->scheme, req->authority, path,
-                        overrides, 0);
+  h2o_reprocess_request(req, req->method, req->scheme, effective_authority,
+                        path, overrides, 0);
   return 0;
 }
 

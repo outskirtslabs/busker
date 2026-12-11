@@ -36,6 +36,12 @@ typedef enum {
   CLJ_PROXY_BALANCER_LEAST_CONN = 1
 } clj_proxy_balancer_t;
 
+typedef enum {
+  CLJ_PROXY_HOST_PRESERVE = 0,
+  CLJ_PROXY_HOST_TARGET = 1,
+  CLJ_PROXY_HOST_CUSTOM = 2
+} clj_proxy_host_mode_t;
+
 /* Milliseconds, except max_buffer_size in bytes. keepalive_timeout is how
  * long an idle upstream HTTP/1.1 connection stays in its socket pool. */
 typedef struct {
@@ -56,11 +62,13 @@ typedef struct {
   const int32_t *header_cmds;
   const char *const *header_names;
   const char *const *header_values;
+  const char *host_header;
+  size_t host_header_len;
   uint32_t target_count;
   uint32_t header_count;
   uint32_t balancer; /* clj_proxy_balancer_t */
-  uint32_t preserve_host;
   uint32_t tunnel;
+  uint8_t host_mode; /* clj_proxy_host_mode_t */
 } clj_proxy_route_t;
 
 /* Copies `route` and takes a reference on `ssl_ctx` (when an https target is
@@ -161,11 +169,17 @@ clj_proxy_url_status_t clj_proxy_forward_url_check(const char *url);
  * query. */
 clj_proxy_url_status_t clj_proxy_forward_path_check(const char *path);
 
+/* Returns 1 when `host` of `len` bytes is a valid Host authority (bracketed
+ * IPv6 literal or unbracketed host of [A-Za-z0-9._~-], with optional port
+ * 1..65534, consumed completely by h2o_url_parse_hostport), else 0. */
+int clj_proxy_authority_valid(const char *host, size_t len);
+
 /* Returns whether clj_proxy_forward_plan accepts `host` for a forward to a
- * route: printable ASCII without "/", "?", "#" or "@" that
- * h2o_url_parse_hostport reads whole, a host with an optional port below
- * 65535. */
+ * route. */
 clj_proxy_url_status_t clj_proxy_forward_host_check(const char *host);
+
+/* Returns whether `:host-header` accepts `host` as a custom authority. */
+clj_proxy_url_status_t clj_proxy_host_header_check(const char *host);
 
 /* A request that a Ring handler forwards. Exactly one of `url` and `path` is
  * set. With `url`, lib/core/proxy.c sends the request to that URL. With

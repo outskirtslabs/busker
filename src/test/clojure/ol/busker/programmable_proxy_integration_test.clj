@@ -295,8 +295,7 @@
    :pool {:match {:host "pool.internal"}
           :internal? true
           :proxy {:targets [(upstream-url a) (upstream-url b)]
-                  :keepalive-timeout-ms 0
-                  :preserve-host? true}
+                  :keepalive-timeout-ms 0}
           :headers {:set {"x-route" "pool"}}
           :on-log log}
    :ext {:match {:host "bff.example.com" :path "/ext"}
@@ -404,7 +403,7 @@
                   (let [seen (vec (repeatedly 4 #(fetch-body-edn protocol ports "bff.example.com" "/int/items")))]
                     (is (= #{:a :b} (set (map :id seen))) (str protocol))
                     (doseq [edn seen]
-                      (is (= ["/v2/items" "pool.internal" "8"]
+                      (is (= ["/v2/items" "bff.example.com" "8"]
                              [(:uri edn) (:host edn) (get-in edn [:headers "x-user"])]))
                       (is (= "pool" (get-in edn [::headers "x-route"])) "the :headers of the target route apply")))))
 
@@ -502,8 +501,7 @@
                                :headers gen}
                          :pool {:match {:host "pool.internal"}
                                 :internal? true
-                                :proxy {:targets [(upstream-url a) (upstream-url b)]
-                                        :preserve-host? true}
+                                :proxy {:targets [(upstream-url a) (upstream-url b)]}
                                 :headers gen}
                          :ext {:match {:path "/ext"}
                                :handler (fn [_]
@@ -585,7 +583,7 @@
             (let [loads {:api (traffic stop? #(ok? [:http :h1] "/api" (fn [body] (#{:a :b} (:id (edn/read-string body))))))
                          :api-h2 (traffic stop? #(ok? [:https :h2] "/api" (fn [body] (#{:a :b} (:id (edn/read-string body))))))
                          :ext (traffic stop? #(ok? [:http :h1] "/ext" (edn-ok? {:uri "/ext"})))
-                         :int (traffic stop? #(ok? [:https :h2] "/int" (edn-ok? {:uri "/int" :host "pool.internal"})))
+                         :int (traffic stop? #(ok? [:https :h2] "/int" (edn-ok? {:uri "/int" :host "localhost.examp1e.net"})))
                          :shortcut (traffic stop? #(ok? [:http :h1] "/client/shortcut"
                                                         (fn [body] (= big-sha (sha256 (.getBytes ^String body "ISO-8859-1"))))))
                          :transform (traffic stop? #(ok? [:https :h2] "/client/transform" (edn-ok? {:id :c :name "widget"})))
@@ -610,7 +608,7 @@
               (let [{:keys [status headers body]} (fetch [:http :h1] ports nil "/api")]
                 (is (= [200 (str last-n) :a "/"]
                        (into [status (headers "x-gen")] ((juxt :id :uri) (edn/read-string body))))))
-              (is (= {:query (str "gen=" last-n) :host "pool.internal"}
+              (is (= {:query (str "gen=" last-n) :host "127.0.0.1"}
                      (select-keys (edn/read-string (:body (fetch [:http :h1] ports nil "/int"))) [:query :host])))
               (is (= last-n (:gen (edn/read-string (:body (fetch [:http :h1] ports nil "/client/transform"))))))
               (dotimes [_ 3]

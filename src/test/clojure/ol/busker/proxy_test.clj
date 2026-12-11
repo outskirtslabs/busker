@@ -41,19 +41,102 @@
             (is (not (contains? headers "user-agent")))
             (is (= "127.0.0.1" (get headers "x-forwarded-for")))))))))
 
-(deftest preserve-host-test
-  (with-servers [up (start-upstream! :a)
-                 px (start-proxy!
-                     {:dispatch {:keep {:match {:path "/keep"}
-                                        :proxy {:targets (upstream-url up) :preserve-host? true}}
-                                 :replace {:match {:path "/replace"}
-                                           :proxy {:targets (upstream-url up)}}}})]
-    (testing "the upstream sees the request host with :preserve-host? true"
-      (is (= "app.example" (:host (fetch-edn [:http :h1] (:ports px) "/keep"
-                                             :args ["-H" "Host: app.example"])))))
-    (testing "the upstream sees the target host by default"
-      (is (= "127.0.0.1" (:host (fetch-edn [:http :h1] (:ports px) "/replace"
-                                           :args ["-H" "Host: app.example"])))))))
+(deftest host-header-test
+  (let [host-echo (fn [req]
+                    {:status 200
+                     :headers {"content-type" "application/edn"}
+                     :body (pr-str {:host (:server-name req)
+                                    :port (:server-port req)})})]
+    (with-servers [up (start-upstream! :a :handler host-echo)
+                   px (start-proxy!
+                       {:dispatch {:default {:match {:path "/default"}
+                                             :proxy {:targets (upstream-url up)}}
+                                   :keep {:match {:path "/keep"}
+                                          :proxy {:targets (upstream-url up) :host-header :preserve}}
+                                   :replace {:match {:path "/replace"}
+                                             :proxy {:targets (upstream-url up) :host-header :target}}
+                                   :custom {:match {:path "/custom"}
+                                            :proxy {:targets (upstream-url up)
+                                                    :host-header "tenant-42.upstream.net"}}
+                                   :custom-port {:match {:path "/custom-port"}
+                                                 :proxy {:targets (upstream-url up)
+                                                         :host-header "tenant-42.upstream.net:8443"}}
+                                   :custom-ipv6 {:match {:path "/custom-ipv6"}
+                                                 :proxy {:targets (upstream-url up)
+                                                         :host-header "[::1]:8443"}}}})]
+      (testing "the upstream sees the client host by default"
+        (is (= "app.example" (:host (fetch-edn [:http :h1] (:ports px) "/default"
+                                               :args ["-H" "Host: app.example"])))))
+      (testing "the upstream sees the client host with :host-header :preserve"
+        (is (= "app.example" (:host (fetch-edn [:http :h1] (:ports px) "/keep"
+                                               :args ["-H" "Host: app.example"])))))
+      (testing "the upstream sees the target host with :host-header :target"
+        (is (= {:host "127.0.0.1" :port (:port up)}
+               (fetch-edn [:http :h1] (:ports px) "/replace"
+                          :args ["-H" "Host: app.example"]))))
+      (testing "the upstream sees the custom authority string"
+        (is (= {:host "tenant-42.upstream.net" :port 80}
+               (fetch-edn [:http :h1] (:ports px) "/custom"
+                          :args ["-H" "Host: app.example"])))
+        (is (= {:host "tenant-42.upstream.net" :port 8443}
+               (fetch-edn [:http :h1] (:ports px) "/custom-port"
+                          :args ["-H" "Host: app.example"])))
+        (is (= {:host "::1" :port 8443}
+               (fetch-edn [:http :h1] (:ports px) "/custom-ipv6"
+                          :args ["-H" "Host: app.example"])))))))
+
+(deftest host-header-in-place-reload-test
+  (let [host-echo (fn [req]
+                    {:status 200
+                     :headers {"content-type" "application/edn"}
+                     :body (pr-str {:host (:server-name req)
+                                    :port (:server-port req)})})]
+    (with-servers [up (start-upstream! :a :handler host-echo)
+                   px (start-proxy!
+                       {:dispatch {:api {:match {:path "/api"}
+                                         :proxy {:targets (upstream-url up)}}}})]
+      (let [base-cfg (proxy-server-config (:ports px)
+                                          {:dispatch {:api {:match {:path "/api"}
+                                                            :proxy {:targets (upstream-url up)}}}})
+            server (:server px)
+            gen-before (get-in @(:busker/state server) [:active :generation-id])]
+        (is (= {:host "app.example" :port 80}
+               (fetch-edn [:http :h1] (:ports px) "/api"
+                          :args ["-H" "Host: app.example"])))
+        (is (= :activated
+               (busker/reload! server (assoc-in base-cfg [:dispatch :api :proxy :host-header] :target))))
+        (is (= gen-before (get-in @(:busker/state server) [:active :generation-id])))
+        (is (= {:host "127.0.0.1" :port (:port up)}
+               (fetch-edn [:http :h1] (:ports px) "/api"
+                          :args ["-H" "Host: app.example"])))
+        (is (= :activated
+               (busker/reload! server (assoc-in base-cfg [:dispatch :api :proxy :host-header]
+                                                "reloaded.upstream.net:8443"))))
+        (is (= gen-before (get-in @(:busker/state server) [:active :generation-id])))
+        (is (= {:host "reloaded.upstream.net" :port 8443}
+               (fetch-edn [:http :h1] (:ports px) "/api"
+                          :args ["-H" "Host: app.example"])))))))
+
+(deftest invalid-client-authority-upload-400-test
+  (testing "malformed client Host with streaming upload returns 400 cleanly under :preserve"
+    (with-servers [up (start-upstream! :a)
+                   px (start-proxy!
+                       {:dispatch {:api {:proxy {:targets (upstream-url up)}}}})]
+      (with-open [sock (Socket. "127.0.0.1" (int (:http (:ports px))))]
+        (.setSoTimeout sock 5000)
+        (let [out (.getOutputStream sock)
+              in (.getInputStream sock)
+              payload (apply str (repeat 4096 "x"))]
+          (.write out (.getBytes (str "POST /upload HTTP/1.1\r\n"
+                                      "Host: bad:host:99999\r\n"
+                                      "Content-Length: " (* 64 (count payload)) "\r\n"
+                                      "\r\n"
+                                      payload)
+                                 StandardCharsets/ISO_8859_1))
+          (.flush out)
+          (let [resp (String. (.readAllBytes in) StandardCharsets/ISO_8859_1)]
+            (is (str/starts-with? resp "HTTP/1.1 400 "))
+            (is (str/includes? resp "Invalid Request"))))))))
 
 (deftest first-byte-timeout-test
   (testing "a route answers 502 when the upstream does not answer within :first-byte-timeout-ms"

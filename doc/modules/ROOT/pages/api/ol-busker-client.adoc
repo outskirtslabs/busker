@@ -46,7 +46,11 @@ Options:
 
 - `:url` (required): an `http` or `https` URL, or `http://[unix:/path]/...`
   for a Unix socket. Its path and query go to the upstream, and its
-  authority becomes the `host` header.
+  authority becomes the `host` header unless `:host-header` overrides it.
+- `:host-header`: optional authority string (for example
+  `"tenant.example.com"` or `"tenant.example.com:8443"`) to send as the
+  upstream `host` header while still dialing `:url`. Defaults to the
+  authority of `:url`.
 - `:method`: a keyword or a method name. Defaults to `:get`.
 - `:headers`: a map of header names to a string or a sequence of strings.
   Busker drops `host`, `content-length`, `expect`, `proxy-authenticate`,
@@ -118,4 +122,4 @@ holds 32 calls or its event loop 512. A call counts until its body ends,
 fails or closes, or its request ends.
 
 [.api-source]
-link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker/client.clj#L174-L263[source,window=_blank]
+link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker/client.clj#L187-L280[source,window=_blank]

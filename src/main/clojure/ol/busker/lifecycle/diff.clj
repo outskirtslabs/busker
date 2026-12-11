@@ -34,7 +34,7 @@
 
 (def ^:private proxy-option-in-place-keys
   (into proxy-default-in-place-keys
-        #{:targets :balancer :preserve-host? :tunnel? :request-headers}))
+        #{:targets :balancer :host-header :tunnel? :request-headers}))
 
 (def ^:private proxy-tls-keys
   #{:verify? :ca-file})

@@ -30,11 +30,11 @@
   (set (keys defaults)))
 
 (def ^:private route-keys
-  (into default-keys #{:targets :balancer :preserve-host? :tunnel? :request-headers}))
+  (into default-keys #{:targets :balancer :host-header :tunnel? :request-headers}))
 
 (def ^:private prohibited-header-names
-  "Names that `h2o_headers_is_prohibited_name` rejects, and `host`, which is
-  the authority of the target unless `:preserve-host?` keeps it."
+  "Names that `h2o_headers_is_prohibited_name` rejects, and `host`, which
+  `:host-header` controls."
   #{"connection" "content-length" "transfer-encoding" "date" "server" "host"})
 
 (def ^:private local-forward-prohibited-header-names
@@ -214,6 +214,14 @@
                    (str "Proxy option " k " is not supported.")
                    (assoc where :key k)))))
 
+(defn- valid-host-header?
+  [v]
+  (or (= :preserve v)
+      (= :target v)
+      (and (string? v)
+           (not (str/includes? v "\u0000"))
+           (= :ok (native-proxy/host-header-status v)))))
+
 (defn- route-errors
   [route-id default-verify? options]
   (let [where {:route route-id}]
@@ -230,11 +238,16 @@
          [(proxy-error ::balancer-invalid
                        "Proxy :balancer must be :round-robin or :least-conn."
                        (assoc where :balancer (:balancer options)))])
-       (for [k [:preserve-host? :tunnel?]
-             :when (and (contains? options k) (not (boolean? (get options k))))]
-         (proxy-error ::option-invalid
-                      (str "Proxy " k " must be a boolean.")
-                      (assoc where :key k :value (get options k))))
+       (when (and (contains? options :host-header)
+                  (not (valid-host-header? (:host-header options))))
+         [(proxy-error ::option-invalid
+                       "Proxy :host-header must be :preserve, :target, or a valid authority string."
+                       (assoc where :key :host-header :value (:host-header options)))])
+       (when (and (contains? options :tunnel?)
+                  (not (boolean? (:tunnel? options))))
+         [(proxy-error ::option-invalid
+                       "Proxy :tunnel? must be a boolean."
+                       (assoc where :key :tunnel? :value (:tunnel? options)))])
        (when (contains? options :request-headers)
          (header-errors where (:request-headers header-rules) (:request-headers options)))))))
 
@@ -297,14 +310,14 @@
 
 (defn compile-route
   "Compiles the valid route `options` over the compiled top-level `defaults`.
-  Returns `{:targets :balancer :preserve-host? :tunnel? :headers :timeouts
+  Returns `{:targets :balancer :host-header :tunnel? :headers :timeouts
   :tls}`. `:targets` lists `{:url :weight}`. `:headers` lists `[command
   lowercase-name value]` in the order H2O runs them."
   [defaults options]
   (merge (compile-options (merge (:timeouts defaults) {:tls (:tls defaults)}) options)
          {:targets (mapv #(merge {:weight 1} %) (target-entries (:targets options)))
           :balancer (:balancer options :round-robin)
-          :preserve-host? (:preserve-host? options false)
+          :host-header (:host-header options :preserve)
           :tunnel? (:tunnel? options false)
           :headers (compile-headers (:request-headers header-rules) (:request-headers options))}))
 

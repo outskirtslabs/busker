@@ -78,6 +78,8 @@ typedef struct {
   uint64_t timeout_ms;
   const char *url;
   size_t url_len;
+  const char *host_header;
+  size_t host_header_len;
   const char *method;
   size_t method_len;
   const clj_header_t *headers;

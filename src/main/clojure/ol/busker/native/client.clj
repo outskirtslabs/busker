@@ -33,6 +33,8 @@
             [:timeout_ms :long]
             [:url :pointer]
             [:url_len :long]
+            [:host_header :pointer]
+            [:host_header_len :long]
             [:method :pointer]
             [:method_len :long]
             [:headers :pointer]
@@ -122,14 +124,16 @@
 
 (defn start!
   "Starts client call `id` of the request whose native context is
-  `req-ctx-ptr`. `request` has the `:url` and `:method` strings, the
-  `:headers` as `[name value]` pairs and the `:timeout-ms`. The body is
-  `:body` bytes or nil, `:upload` for a JVM stream, or `:parent-upload` for
-  the unread request body. Both upload modes take an optional `:length`. Returns `[pointer :ok]`, or `[nil status]` when the shim
-  refused the call. The shim copies every value."
-  [req-ctx-ptr callbacks-ptr id {:keys [url method headers ^bytes body upload parent-upload timeout-ms]}]
+  `req-ctx-ptr`. `request` has the `:url` and `:method` strings, optional
+  `:host-header` authority string, the `:headers` as `[name value]` pairs and
+  the `:timeout-ms`. The body is `:body` bytes or nil, `:upload` for a JVM
+  stream, or `:parent-upload` for the unread request body. Both upload modes
+  take an optional `:length`. Returns `[pointer :ok]`, or `[nil status]` when
+  the shim refused the call. The shim copies every value."
+  [req-ctx-ptr callbacks-ptr id {:keys [url host-header method headers ^bytes body upload parent-upload timeout-ms]}]
   (with-open [arena (ffi/confined-arena)]
     (let [url (string-bytes url)
+          host-header (when host-header (string-bytes host-header))
           method (string-bytes method)
           params (ffi/alloc arena ffi-clj-client-params-t)
           status (ffi/alloc arena (ffi/sizeof :int))]
@@ -138,6 +142,8 @@
                   :timeout_ms (if (nil? timeout-ms) -1 timeout-ms)
                   :url (bytes->segment arena url)
                   :url_len (alength url)
+                  :host_header (if host-header (bytes->segment arena host-header) ffi/null)
+                  :host_header_len (if host-header (alength host-header) 0)
                   :method (bytes->segment arena method)
                   :method_len (alength method)
                   :headers (write-headers arena headers)

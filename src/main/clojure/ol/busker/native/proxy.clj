@@ -37,6 +37,7 @@
 (defcfn forward-url-check* "clj_proxy_forward_url_check" [:string] :int)
 (defcfn forward-path-check* "clj_proxy_forward_path_check" [:string] :int)
 (defcfn forward-host-check* "clj_proxy_forward_host_check" [:string] :int)
+(defcfn host-header-check* "clj_proxy_host_header_check" [:string] :int)
 (defcfn forward* "clj_h2o_proxy_forward" [:pointer :pointer] :int)
 
 (def ^:private ffi-clj-proxy-timeouts-t
@@ -53,11 +54,13 @@
             [:header_cmds :pointer]
             [:header_names :pointer]
             [:header_values :pointer]
+            [:host_header :pointer]
+            [:host_header_len :long]
             [:target_count :uint32]
             [:header_count :uint32]
             [:balancer :uint32]
-            [:preserve_host :uint32]
-            [:tunnel :uint32]]])
+            [:tunnel :uint32]
+            [:host_mode :uint8]]])
 
 (def ^:private ffi-clj-proxy-forward-t
   [:struct [[:url :pointer]
@@ -78,6 +81,11 @@
 (def ^:private balancer-code
   {:round-robin 0
    :least-conn 1})
+
+(def ^:private host-mode-code
+  {:preserve 0
+   :target 1
+   :custom 2})
 
 (def ^:private header-cmd-code
   "The H2O_HEADERS_CMD_* values."
@@ -112,6 +120,12 @@
   at the authority `host`, a host with an optional port, else `:invalid`."
   [host]
   (url-status (forward-host-check* host) :invalid))
+
+(defn host-header-status
+  "Returns `:ok` when `:host-header` accepts `host` as a custom authority, else
+  `:invalid`."
+  [host]
+  (url-status (host-header-check* host) :invalid))
 
 (defn- create-client-ssl-ctx
   [{:keys [verify? ca-file] :as tls}]
@@ -170,8 +184,14 @@
   (write-array arena :pointer (map #(if % (ffi/string->ptr arena %) ffi/null) strings)))
 
 (defn- write-route
-  [arena {:keys [targets balancer preserve-host? tunnel? headers] :as route}]
-  (let [route-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-route-t))]
+  [arena {:keys [targets balancer host-header tunnel? headers] :as route}]
+  (let [route-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-route-t))
+        custom-host? (string? host-header)
+        host-mode (if custom-host?
+                    (:custom host-mode-code)
+                    (host-mode-code (or host-header :preserve)))
+        host-ptr (if custom-host? (ffi/string->ptr arena host-header) ffi/null)
+        host-len (if custom-host? (count ^String host-header) 0)]
     (ffi/write route-ptr ffi-clj-proxy-route-t
                {:timeouts (timeouts (:timeouts route))
                 :target_urls (write-strings arena (map :url targets))
@@ -179,11 +199,13 @@
                 :header_cmds (write-array arena :int (map (comp header-cmd-code first) headers))
                 :header_names (write-strings arena (map second headers))
                 :header_values (write-strings arena (map #(nth % 2) headers))
+                :host_header host-ptr
+                :host_header_len host-len
                 :target_count (count targets)
                 :header_count (count headers)
                 :balancer (balancer-code balancer)
-                :preserve_host (if preserve-host? 1 0)
-                :tunnel (if tunnel? 1 0)})
+                :tunnel (if tunnel? 1 0)
+                :host_mode host-mode})
     route-ptr))
 
 (defn create-desc
