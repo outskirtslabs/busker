@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +26,6 @@ _Static_assert(offsetof(clj_proxy_forward_t, header_cmds) == 32,
 _Static_assert(offsetof(clj_proxy_forward_t, header_count) == 56,
                "FFM proxy forward count offset");
 _Static_assert(sizeof(clj_proxy_forward_t) == 64, "FFM proxy forward size");
-
-#define CLJ_PROXY_MAX_RETIRING_REVS 16
-#define CLJ_PROXY_RECLAIM_INTERVAL_MS 50
 
 typedef struct {
   h2o_headers_command_arg_t arg;
@@ -586,7 +585,7 @@ static void on_reclaim_timer(h2o_timer_t *timer) {
       H2O_STRUCT_FROM_MEMBER(clj_proxy_worker_slot_t, reclaim_timer, timer);
   reclaim_retiring(slot);
   if (!h2o_linklist_is_empty(&slot->retiring)) {
-    h2o_timer_link(slot->ctx->loop, CLJ_PROXY_RECLAIM_INTERVAL_MS,
+    h2o_timer_link(slot->ctx->loop, CLJ_RECLAIM_INTERVAL_MS,
                    &slot->reclaim_timer);
   }
 }
@@ -712,14 +711,20 @@ static void clj_proxy_on_context_init(h2o_handler_t *super,
                                       h2o_context_t *ctx) {
   clj_proxy_handler_t *self =
       H2O_STRUCT_FROM_MEMBER(clj_proxy_handler_t, super, super);
-  clj_proxy_worker_slot_t *slot = h2o_mem_alloc(sizeof(*slot));
-  memset(slot, 0, sizeof(*slot));
+  clj_proxy_worker_slot_t *slot = calloc(1, sizeof(*slot));
+  if (slot == NULL) {
+    h2o_context_set_handler_context(ctx, &self->super, NULL);
+    return;
+  }
   slot->ctx = ctx;
   h2o_linklist_init_anchor(&slot->retiring);
   h2o_timer_init(&slot->reclaim_timer, on_reclaim_timer);
   slot->current = create_rev(ctx, self->initial_desc);
-  if (slot->current == NULL)
-    h2o_fatal("failed to initialize worker proxy revision");
+  if (slot->current == NULL) {
+    free(slot);
+    h2o_context_set_handler_context(ctx, &self->super, NULL);
+    return;
+  }
   h2o_context_set_handler_context(ctx, &self->super, slot);
 }
 
@@ -784,7 +789,7 @@ clj_proxy_worker_prepare(h2o_context_t *ctx, clj_proxy_handler_t *handler,
   if (slot == NULL || slot->prepared != NULL)
     return CLJ_PROXY_PREPARE_ERR;
   reclaim_retiring(slot);
-  if (slot->retiring_count >= CLJ_PROXY_MAX_RETIRING_REVS)
+  if (slot->retiring_count >= CLJ_MAX_RETIRING_REVS)
     return CLJ_PROXY_PREPARE_CAP_FULL;
   clj_proxy_rev_t *cand = create_rev(ctx, desc);
   if (cand == NULL)
@@ -812,7 +817,7 @@ void clj_proxy_worker_publish(h2o_context_t *ctx,
     reclaim_retiring(slot);
     if (!h2o_linklist_is_empty(&slot->retiring) &&
         !h2o_timer_is_linked(&slot->reclaim_timer)) {
-      h2o_timer_link(ctx->loop, CLJ_PROXY_RECLAIM_INTERVAL_MS,
+      h2o_timer_link(ctx->loop, CLJ_RECLAIM_INTERVAL_MS,
                      &slot->reclaim_timer);
     }
   }
@@ -828,6 +833,322 @@ void clj_proxy_worker_discard(h2o_context_t *ctx,
     return;
   dispose_rev(slot->prepared);
   slot->prepared = NULL;
+}
+
+struct st_clj_global_proxy_desc_t {
+  clj_proxy_timeouts_t timeouts;
+  SSL_CTX *ssl_ctx;
+};
+
+struct st_clj_global_proxy_rev_t {
+  h2o_linklist_t link;
+  h2o_socketpool_t pool;
+  h2o_httpclient_connection_pool_t connpool;
+  h2o_httpclient_ctx_t client_ctx;
+  uint32_t active_refs;
+};
+
+typedef struct {
+  clj_global_proxy_rev_t *rev;
+} clj_global_proxy_rev_pin_t;
+
+typedef struct {
+  h2o_context_t *ctx;
+  clj_global_proxy_rev_t *current;
+  clj_global_proxy_rev_t *prepared;
+  h2o_linklist_t retiring;
+  uint32_t retiring_count;
+  h2o_timer_t reclaim_timer;
+} clj_global_proxy_slot_t;
+
+clj_global_proxy_desc_t *
+clj_proxy_global_desc_create(const clj_proxy_timeouts_t *timeouts,
+                             SSL_CTX *ssl_ctx) {
+  if (timeouts == NULL || timeouts->max_buffer_size == 0)
+    return NULL;
+  clj_global_proxy_desc_t *desc = calloc(1, sizeof(*desc));
+  if (desc == NULL)
+    return NULL;
+  desc->timeouts = *timeouts;
+  if (ssl_ctx != NULL) {
+    SSL_CTX_up_ref(ssl_ctx);
+    desc->ssl_ctx = ssl_ctx;
+  }
+  return desc;
+}
+
+void clj_proxy_global_desc_release(clj_global_proxy_desc_t *desc) {
+  if (desc == NULL)
+    return;
+  if (desc->ssl_ctx != NULL)
+    SSL_CTX_free(desc->ssl_ctx);
+  free(desc);
+}
+
+static void dispose_global_rev(clj_global_proxy_rev_t *rev) {
+  if (rev == NULL)
+    return;
+  h2o_socketpool_dispose(&rev->pool);
+  free(rev);
+}
+
+static clj_global_proxy_rev_t *
+create_global_rev(h2o_context_t *ctx, const clj_proxy_timeouts_t *timeouts,
+                  SSL_CTX *ssl_ctx) {
+  clj_global_proxy_rev_t *rev = calloc(1, sizeof(*rev));
+  if (rev == NULL)
+    return NULL;
+  h2o_socketpool_init_global(&rev->pool, SIZE_MAX);
+  h2o_socketpool_set_timeout(&rev->pool, timeouts->keepalive_timeout);
+  if (ssl_ctx != NULL)
+    h2o_socketpool_set_ssl_ctx(&rev->pool, ssl_ctx);
+  h2o_socketpool_register_loop(&rev->pool, ctx->loop);
+  h2o_httpclient_connection_pool_init(&rev->connpool, &rev->pool);
+
+  rev->client_ctx = (h2o_httpclient_ctx_t){
+      .loop = ctx->loop,
+      .getaddr_receiver = &ctx->receivers.hostinfo_getaddr,
+      .io_timeout = timeouts->io_timeout,
+      .connect_timeout = timeouts->connect_timeout,
+      .first_byte_timeout = timeouts->first_byte_timeout,
+      .keepalive_timeout = timeouts->keepalive_timeout,
+      .max_buffer_size = timeouts->max_buffer_size,
+      .tunnel_enabled = 0,
+      .protocol_selector = {.ratio = {.http2 = 0, .http3 = 0}},
+      .force_cleartext_http2 = 0,
+      .http2 = {.latency_optimization =
+                    ctx->globalconf->http2.latency_optimization,
+                .max_concurrent_streams =
+                    ctx->globalconf->proxy.http2.max_concurrent_streams},
+      .http3 = NULL,
+  };
+  return rev;
+}
+
+static int global_rev_leased_zero(const clj_global_proxy_rev_t *rev) {
+  return rev->active_refs == 0 &&
+         rev->pool._shared.count == rev->pool._shared.pooled_count;
+}
+
+static void reclaim_global_retiring(clj_global_proxy_slot_t *slot) {
+  h2o_linklist_t *node = slot->retiring.next;
+  while (node != &slot->retiring) {
+    h2o_linklist_t *next = node->next;
+    clj_global_proxy_rev_t *rev =
+        H2O_STRUCT_FROM_MEMBER(clj_global_proxy_rev_t, link, node);
+    if (global_rev_leased_zero(rev)) {
+      h2o_linklist_unlink(&rev->link);
+      assert(slot->retiring_count > 0);
+      --slot->retiring_count;
+      dispose_global_rev(rev);
+    }
+    node = next;
+  }
+}
+
+static void on_global_reclaim_timer(h2o_timer_t *timer) {
+  clj_global_proxy_slot_t *slot =
+      H2O_STRUCT_FROM_MEMBER(clj_global_proxy_slot_t, reclaim_timer, timer);
+  reclaim_global_retiring(slot);
+  if (!h2o_linklist_is_empty(&slot->retiring)) {
+    h2o_timer_link(slot->ctx->loop, CLJ_RECLAIM_INTERVAL_MS,
+                   &slot->reclaim_timer);
+  }
+}
+
+static void dispose_global_proxy_slot(void *ptr) {
+  clj_global_proxy_slot_t *slot = ptr;
+  if (slot == NULL)
+    return;
+  h2o_timer_unlink(&slot->reclaim_timer);
+  dispose_global_rev(slot->prepared);
+  slot->prepared = NULL;
+  dispose_global_rev(slot->current);
+  slot->current = NULL;
+  while (!h2o_linklist_is_empty(&slot->retiring)) {
+    clj_global_proxy_rev_t *rev =
+        H2O_STRUCT_FROM_MEMBER(clj_global_proxy_rev_t, link,
+                               slot->retiring.next);
+    h2o_linklist_unlink(&rev->link);
+    dispose_global_rev(rev);
+  }
+  slot->retiring_count = 0;
+  free(slot);
+}
+
+static pthread_mutex_t global_proxy_key_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic size_t global_proxy_storage_key = SIZE_MAX;
+
+static clj_global_proxy_slot_t *find_global_proxy_slot(h2o_context_t *ctx) {
+  if (ctx == NULL)
+    return NULL;
+  size_t key =
+      atomic_load_explicit(&global_proxy_storage_key, memory_order_acquire);
+  if (key == SIZE_MAX || key >= ctx->storage.size)
+    return NULL;
+  return ctx->storage.entries[key].data;
+}
+
+static clj_global_proxy_slot_t *
+get_or_init_global_proxy_slot(h2o_context_t *ctx) {
+  clj_global_proxy_slot_t *slot = find_global_proxy_slot(ctx);
+  if (slot != NULL || ctx == NULL || ctx->globalconf == NULL)
+    return slot;
+  slot = calloc(1, sizeof(*slot));
+  if (slot == NULL)
+    return NULL;
+  slot->ctx = ctx;
+  h2o_linklist_init_anchor(&slot->retiring);
+  h2o_timer_init(&slot->reclaim_timer, on_global_reclaim_timer);
+  clj_proxy_timeouts_t timeouts = {
+      .connect_timeout = ctx->globalconf->proxy.connect_timeout,
+      .first_byte_timeout = ctx->globalconf->proxy.first_byte_timeout,
+      .io_timeout = ctx->globalconf->proxy.io_timeout,
+      .keepalive_timeout = ctx->globalconf->proxy.keepalive_timeout,
+      .max_buffer_size = ctx->globalconf->proxy.max_buffer_size,
+  };
+  slot->current = create_global_rev(
+      ctx, &timeouts, ctx->globalconf->proxy.global_socketpool._ssl_ctx);
+  if (slot->current == NULL) {
+    free(slot);
+    return NULL;
+  }
+  pthread_mutex_lock(&global_proxy_key_mutex);
+  size_t key =
+      atomic_load_explicit(&global_proxy_storage_key, memory_order_relaxed);
+  void **entry =
+      h2o_context_get_storage(ctx, &key, dispose_global_proxy_slot);
+  atomic_store_explicit(&global_proxy_storage_key, key, memory_order_release);
+  *entry = slot;
+  pthread_mutex_unlock(&global_proxy_key_mutex);
+  return slot;
+}
+
+clj_proxy_prepare_status_t
+clj_proxy_global_worker_prepare(h2o_context_t *ctx,
+                                const clj_global_proxy_desc_t *desc) {
+  if (ctx == NULL || desc == NULL)
+    return CLJ_PROXY_PREPARE_ERR;
+  clj_global_proxy_slot_t *slot = get_or_init_global_proxy_slot(ctx);
+  if (slot == NULL || slot->prepared != NULL)
+    return CLJ_PROXY_PREPARE_ERR;
+  reclaim_global_retiring(slot);
+  if (slot->retiring_count >= CLJ_MAX_RETIRING_REVS)
+    return CLJ_PROXY_PREPARE_CAP_FULL;
+  clj_global_proxy_rev_t *cand =
+      create_global_rev(ctx, &desc->timeouts, desc->ssl_ctx);
+  if (cand == NULL)
+    return CLJ_PROXY_PREPARE_ERR;
+  slot->prepared = cand;
+  return CLJ_PROXY_PREPARE_OK;
+}
+
+void clj_proxy_global_worker_publish(h2o_context_t *ctx) {
+  clj_global_proxy_slot_t *slot = find_global_proxy_slot(ctx);
+  if (slot == NULL || slot->prepared == NULL)
+    return;
+  clj_global_proxy_rev_t *old = slot->current;
+  slot->current = slot->prepared;
+  slot->prepared = NULL;
+  if (old != NULL) {
+    h2o_socketpool_set_timeout(&old->pool, 0);
+    h2o_linklist_insert(&slot->retiring, &old->link);
+    ++slot->retiring_count;
+    reclaim_global_retiring(slot);
+    if (!h2o_linklist_is_empty(&slot->retiring) &&
+        !h2o_timer_is_linked(&slot->reclaim_timer)) {
+      h2o_timer_link(ctx->loop, CLJ_RECLAIM_INTERVAL_MS,
+                     &slot->reclaim_timer);
+    }
+  }
+}
+
+void clj_proxy_global_worker_discard(h2o_context_t *ctx) {
+  clj_global_proxy_slot_t *slot = find_global_proxy_slot(ctx);
+  if (slot == NULL || slot->prepared == NULL)
+    return;
+  dispose_global_rev(slot->prepared);
+  slot->prepared = NULL;
+}
+
+static void on_global_rev_pin_dispose(void *ptr) {
+  clj_global_proxy_rev_pin_t *pin = ptr;
+  if (pin->rev != NULL) {
+    assert(pin->rev->active_refs > 0);
+    --pin->rev->active_refs;
+  }
+}
+
+clj_global_proxy_rev_t *clj_proxy_global_pin(h2o_context_t *ctx) {
+  clj_global_proxy_slot_t *slot = get_or_init_global_proxy_slot(ctx);
+  if (slot == NULL || slot->current == NULL)
+    return NULL;
+  ++slot->current->active_refs;
+  return slot->current;
+}
+
+void clj_proxy_global_unpin(clj_global_proxy_rev_t *rev) {
+  if (rev == NULL)
+    return;
+  assert(rev->active_refs > 0);
+  --rev->active_refs;
+}
+
+clj_global_proxy_rev_t *clj_proxy_global_acquire_req(h2o_req_t *req) {
+  if (req == NULL || req->conn == NULL || req->conn->ctx == NULL)
+    return NULL;
+  clj_global_proxy_slot_t *slot =
+      get_or_init_global_proxy_slot(req->conn->ctx);
+  if (slot == NULL || slot->current == NULL)
+    return NULL;
+  clj_global_proxy_rev_t *rev = slot->current;
+  clj_global_proxy_rev_pin_t *pin = h2o_mem_alloc_shared(
+      &req->pool, sizeof(*pin), on_global_rev_pin_dispose);
+  pin->rev = rev;
+  ++rev->active_refs;
+  return rev;
+}
+
+h2o_httpclient_ctx_t *clj_proxy_global_client_ctx(clj_global_proxy_rev_t *rev) {
+  return rev != NULL ? &rev->client_ctx : NULL;
+}
+
+h2o_httpclient_connection_pool_t *
+clj_proxy_global_connpool(clj_global_proxy_rev_t *rev) {
+  return rev != NULL ? &rev->connpool : NULL;
+}
+
+static int proxy_context_slots_ready(h2o_context_t *ctx) {
+  h2o_globalconf_t *conf = ctx->globalconf;
+  if (conf == NULL || conf->hosts == NULL)
+    return 1;
+  for (size_t i = 0; conf->hosts[i] != NULL; ++i) {
+    h2o_hostconf_t *hostconf = conf->hosts[i];
+    for (size_t j = 0; j < hostconf->paths.size; ++j) {
+      h2o_pathconf_t *pathconf = hostconf->paths.entries[j];
+      for (size_t k = 0; k < pathconf->handlers.size; ++k) {
+        h2o_handler_t *handler = pathconf->handlers.entries[k];
+        if (handler->on_req != clj_proxy_on_req)
+          continue;
+        if (h2o_context_get_handler_context(ctx, handler) == NULL)
+          return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+int clj_h2o_context_init(h2o_context_t *ctx, h2o_loop_t *loop,
+                         h2o_globalconf_t *conf) {
+  if (ctx == NULL || loop == NULL || conf == NULL)
+    return -1;
+  h2o_context_init(ctx, loop, conf);
+  if (!proxy_context_slots_ready(ctx) ||
+      !clj_headers_context_slots_ready(ctx)) {
+    h2o_context_dispose(ctx);
+    return -1;
+  }
+  return 0;
 }
 
 static h2o_headers_command_t *
@@ -938,9 +1259,13 @@ int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
     return -1;
   h2o_req_overrides_t *overrides =
       h2o_mem_alloc_pool(pool, h2o_req_overrides_t, 1);
-  /* NULL client_ctx and connpool select the worker's proxy client context and
-     global_socketpool. lib/core/proxy.c sets location_rewrite.match to the
-     origin, whose path is "/", so the prefix "/" keeps the slash between the
+  /* clj_h2o_proxy_forward fills client_ctx and connpool from the worker's
+     global proxy revision. proxy_preserve_host is 1 because lib/core/proxy.c
+     clears target when overrides->connpool is set unless proxy_preserve_host
+     is 1, which would pass NULL to lookup_target on a global socketpool;
+     reprocessing already sets req->scheme and req->authority to the URL's
+     authority. lib/core/proxy.c sets location_rewrite.match to the origin,
+     whose path is "/", so the prefix "/" keeps the slash between the
      authority and the path of a rewritten absolute Location. */
   *overrides = (h2o_req_overrides_t){
       .client_ctx = NULL,
@@ -951,7 +1276,7 @@ int clj_proxy_forward_plan(h2o_mem_pool_t *pool, h2o_iovec_t method,
       .proxy_expect_mode = H2O_PROXY_EXPECT_FORWARD,
       .proxy_client_cert_headers = H2O_PROXY_CLIENT_CERT_HEADERS_DROP,
       .use_proxy_protocol = 0,
-      .proxy_preserve_host = 0,
+      .proxy_preserve_host = 1,
       .forward_close_connection = 0,
       .headers_cmds = cmds,
   };
@@ -1094,6 +1419,17 @@ static void detach_queue_fence(h2o_multithread_queue_t *queue,
 }
 
 static void prepare_context_proxy_slots_drain(h2o_context_t *ctx) {
+  clj_global_proxy_slot_t *global_slot = find_global_proxy_slot(ctx);
+  if (global_slot != NULL) {
+    if (global_slot->prepared != NULL) {
+      dispose_global_rev(global_slot->prepared);
+      global_slot->prepared = NULL;
+    }
+    if (global_slot->current != NULL)
+      h2o_socketpool_set_timeout(&global_slot->current->pool, 0);
+    reclaim_global_retiring(global_slot);
+  }
+  clj_headers_prepare_context_drain(ctx);
   h2o_globalconf_t *conf = ctx->globalconf;
   if (conf == NULL || conf->hosts == NULL)
     return;
@@ -1122,6 +1458,17 @@ static void prepare_context_proxy_slots_drain(h2o_context_t *ctx) {
 }
 
 static int context_proxy_slots_drained(h2o_context_t *ctx) {
+  clj_global_proxy_slot_t *global_slot = find_global_proxy_slot(ctx);
+  if (global_slot != NULL) {
+    reclaim_global_retiring(global_slot);
+    if (!h2o_linklist_is_empty(&global_slot->retiring))
+      return 0;
+    if (global_slot->current != NULL &&
+        !global_rev_leased_zero(global_slot->current))
+      return 0;
+  }
+  if (!clj_headers_context_drained(ctx))
+    return 0;
   h2o_globalconf_t *conf = ctx->globalconf;
   if (conf == NULL || conf->hosts == NULL)
     return 1;

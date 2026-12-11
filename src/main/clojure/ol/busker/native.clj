@@ -307,15 +307,19 @@
   "Register a virtual host with the h2o configuration. Returns its native pointer."
   "h2o_config_register_host"
   [:pointer ffi-h2o-iovec-t :uint16] :pointer)
-(defcfn context-init
-  "Initialize h2o context for an event loop.
+(defcfn ^:private context-init*
+  "clj_h2o_context_init"
+  [:pointer :pointer :pointer] :int)
 
-   Parameters:
-   - context: pointer to h2o_context_t
-   - loop: pointer to h2o_evloop_t
-   - config: pointer to h2o_globalconf_t"
-  "h2o_context_init"
-  [:pointer :pointer :pointer] :void)
+(defn context-init
+  "Initialize h2o context for an event loop and verify that all Busker proxy
+  and response header filter worker slots initialized. Throws when native slot
+  initialization fails, leaving the context disposed."
+  [ctx-ptr loop-ptr config-ptr]
+  (let [rc (context-init* ctx-ptr loop-ptr config-ptr)]
+    (when-not (zero? rc)
+      (throw (ex-info "Could not initialize native worker context slots"
+                      {:code rc})))))
 
 (defcfn ^:private context-dispose*
   "clj_proxy_context_dispose"

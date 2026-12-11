@@ -1531,6 +1531,16 @@ int clj_h2o_proxy_forward(clj_req_ctx_t *ctx,
     while ((i = h2o_find_header(&req->headers, H2O_TOKEN_EXPECT, -1)) != -1)
       h2o_delete_header(&req->headers, i);
   }
+  if (plan.overrides != NULL) {
+    clj_global_proxy_rev_t *global_rev = clj_proxy_global_acquire_req(req);
+    if (global_rev == NULL) {
+      send_error_and_close(ctx, 500, "Internal Server Error",
+                           "request forward failed");
+      return CLJ_FORWARD_REJECTED;
+    }
+    plan.overrides->client_ctx = clj_proxy_global_client_ctx(global_rev);
+    plan.overrides->connpool = clj_proxy_global_connpool(global_rev);
+  }
   cleanup_request(ctx);
   if (plan.request_headers != NULL) {
     for (h2o_headers_command_t *cmd = plan.request_headers;

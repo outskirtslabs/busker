@@ -42,6 +42,7 @@
    [ol.busker.listen :as listen]
    [ol.busker.native :as h2o]
    [ol.busker.native.proxy :as native-proxy]
+   [ol.busker.native.route-path :as route-path]
    [ol.busker.request :as request]
    [ol.busker.request-dispatch :as request-dispatch]
    [ol.busker.response-queue :as rq]
@@ -88,6 +89,33 @@
                                                 module-id request-seq)]
       (f req))))
 
+(defn- fail-current-worker!
+  [cause]
+  (when-let [worker (worker-context/get-current-worker)]
+    (when-let [fail (:on-native-failure! worker)]
+      (try
+        (fail worker cause)
+        (catch Throwable _ nil)))))
+
+(defn- discard-native-slots!
+  [ctx-ptr proxies headers global-proxy?]
+  (let [first-err_ (volatile! nil)
+        try-discard! (fn [f]
+                       (try
+                         (f)
+                         (catch Throwable dt
+                           (when (nil? @first-err_)
+                             (vreset! first-err_ dt)))))]
+    (when global-proxy?
+      (try-discard! #(native-proxy/global-worker-discard! ctx-ptr)))
+    (doseq [f headers]
+      (try-discard! #(route-path/headers-worker-discard! ctx-ptr f)))
+    (doseq [h proxies]
+      (try-discard! #(native-proxy/worker-discard! ctx-ptr h)))
+    (when-let [dt @first-err_]
+      (fail-current-worker! dt))
+    @first-err_))
+
 (defn evloop-msg-processor
   [op args]
   (case op
@@ -131,53 +159,70 @@
     (let [[module-id request-seq call head] args]
       (with-live-request module-id request-seq #(client-call/start-shortcut! % call head)))
 
-    :h2o/proxy-prepare
-    (let [[ctx-ptr batch result_] args
-          prepared_ (volatile! [])]
+    :h2o/native-prepare
+    (let [[ctx-ptr {:keys [proxies headers global-proxy]} result_] args
+          prepared-proxies_ (volatile! [])
+          prepared-headers_ (volatile! [])
+          prepared-global?_ (volatile! false)
+          discard-prepared! #(discard-native-slots! ctx-ptr
+                                                    @prepared-proxies_
+                                                    @prepared-headers_
+                                                    @prepared-global?_)]
       (try
-        (let [status (loop [[[handler-ptr desc-ptr] & more] batch]
-                       (if-not handler-ptr
-                         :ok
-                         (let [st (native-proxy/worker-prepare! ctx-ptr handler-ptr desc-ptr)]
-                           (if (= :ok st)
-                             (do (vswap! prepared_ conj handler-ptr)
-                                 (recur more))
-                             st))))]
-          (if (= :ok status)
+        (let [proxy-st (loop [[[handler-ptr desc-ptr] & more] proxies]
+                         (if-not handler-ptr
+                           :ok
+                           (let [st (native-proxy/worker-prepare! ctx-ptr handler-ptr desc-ptr)]
+                             (if (= :ok st)
+                               (do (vswap! prepared-proxies_ conj handler-ptr)
+                                   (recur more))
+                               st))))
+              headers-st (if (= :ok proxy-st)
+                           (loop [[[filter-ptr desc-ptr] & more] headers]
+                             (if-not filter-ptr
+                               :ok
+                               (let [st (route-path/headers-worker-prepare! ctx-ptr filter-ptr desc-ptr)]
+                                 (if (= :ok st)
+                                   (do (vswap! prepared-headers_ conj filter-ptr)
+                                       (recur more))
+                                   st))))
+                           proxy-st)
+              final-st (if (and (= :ok headers-st) global-proxy)
+                         (let [st (native-proxy/global-worker-prepare! ctx-ptr global-proxy)]
+                           (when (= :ok st)
+                             (vreset! prepared-global?_ true))
+                           st)
+                         headers-st)]
+          (if (= :ok final-st)
             (deliver result_ {:status :ok})
-            (do
-              (doseq [h @prepared_]
-                (native-proxy/worker-discard! ctx-ptr h))
-              (deliver result_ {:status status}))))
+            (if-let [discard-err (discard-prepared!)]
+              (deliver result_ {:status :error :error discard-err})
+              (deliver result_ {:status final-st}))))
         (catch Throwable t
-          (doseq [h @prepared_]
-            (try
-              (native-proxy/worker-discard! ctx-ptr h)
-              (catch Throwable _ nil)))
-          (deliver result_ {:status :error :error t}))))
+          (let [discard-err (discard-prepared!)]
+            (when (and discard-err (not (identical? discard-err t)))
+              (.addSuppressed t discard-err))
+            (deliver result_ {:status :error :error t})))))
 
-    :h2o/proxy-publish
-    (let [[ctx-ptr handler-ptrs result_] args]
+    :h2o/native-publish
+    (let [[ctx-ptr {:keys [proxies headers global-proxy?]} result_] args]
       (try
-        (doseq [h handler-ptrs]
+        (doseq [h proxies]
           (native-proxy/worker-publish! ctx-ptr h))
+        (doseq [f headers]
+          (route-path/headers-worker-publish! ctx-ptr f))
+        (when global-proxy?
+          (native-proxy/global-worker-publish! ctx-ptr))
         (deliver result_ {:status :ok})
         (catch Throwable t
-          (when-let [worker (worker-context/get-current-worker)]
-            (when-let [fail (:on-native-failure! worker)]
-              (try
-                (fail worker t)
-                (catch Throwable _ nil))))
+          (fail-current-worker! t)
           (deliver result_ {:status :error :error t}))))
 
-    :h2o/proxy-discard
-    (let [[ctx-ptr handler-ptrs result_] args]
-      (try
-        (doseq [h handler-ptrs]
-          (native-proxy/worker-discard! ctx-ptr h))
-        (deliver result_ {:status :ok})
-        (catch Throwable t
-          (deliver result_ {:status :error :error t}))))
+    :h2o/native-discard
+    (let [[ctx-ptr {:keys [proxies headers global-proxy?]} result_] args]
+      (if-let [t (discard-native-slots! ctx-ptr proxies headers global-proxy?)]
+        (deliver result_ {:status :error :error t})
+        (deliver result_ {:status :ok})))
     nil))
 
 ;;; Worker
@@ -453,7 +498,7 @@
                                       (case op
                                         :h2o/output (rq/discard-record! st record)
                                         (:h2o/client-start :h2o/client-read :h2o/client-write) (client-call/discard! command)
-                                        (:h2o/proxy-prepare :h2o/proxy-publish :h2o/proxy-discard)
+                                        (:h2o/native-prepare :h2o/native-publish :h2o/native-discard)
                                         (deliver (nth command 3) {:status :worker-stopped})
                                         nil))
                   :response-receiver (nth response-receivers i)
@@ -756,7 +801,7 @@
         (:value result)))))
 
 (defn- rollback-submitted-prepares!
-  [handler-ptrs submitted-prepares unconsumed_ discarded?_ interrupted?_]
+  [targets submitted-prepares unconsumed_ discarded?_ interrupted?_]
   (let [discard-results
         (into []
               (keep (fn [{:keys [idx worker ctx discard res_]}]
@@ -767,24 +812,37 @@
                           (let [discard-res_ (promise)]
                             (publish-proxy-command!
                              unconsumed_ worker discard
-                             [:h2o/proxy-discard ctx handler-ptrs discard-res_])
-                            discard-res_)))))
+                             [:h2o/native-discard ctx targets discard-res_])
+                            [worker discard-res_])))))
               submitted-prepares)]
-    (doseq [res_ discard-results]
-      (deref-uninterruptibly res_ interrupted?_))))
+    (doseq [[worker res_] discard-results]
+      (let [outcome (deref-uninterruptibly res_ interrupted?_)]
+        (when-not (contains? #{:ok :worker-stopped} (:status outcome))
+          (when (nil? (.get ^AtomicReference (:native-failure_ worker)))
+            (worker-native-failure!
+             worker
+             (or (:error outcome)
+                 (ex-info "Failed to discard prepared native revision"
+                          {:worker-id (:id worker) :outcome outcome})))))))))
 
-(defn- apply-native-proxy-batch!
-  "Runs the two-phase atomic proxy revision update across all workers for
-  `changed-routes`, a vector of `[route-id compiled-route-proxy handler-ptrs]`.
-  Calls `on-commit!` immediately after sending the reserved publish commands
-  so JVM dispatch updates occur after the native commit point. Returns `:ok`
-  or `:escalate-full-generation` when a worker reports its retiring cap full."
-  [{::keys [workers contexts]} changed-routes on-commit!]
-  (let [tls-policies (into #{} (map (comp :tls second)) changed-routes)
-        descs_ (volatile! [])
+(defn- apply-native-batch!
+  "Runs ONE two-phase atomic native revision update across all workers covering
+  changed `:proxy` routes, changed route `:headers`, and changed top-level
+  `:proxy` defaults. Calls `on-commit!` immediately after sending the reserved
+  publish commands so JVM dispatch and `:on-log` updates occur after the native
+  commit point. Returns `:ok` or `:escalate-full-generation` when a worker
+  reports its retiring cap full."
+  [{::keys [workers contexts]}
+   {:keys [changed-proxies changed-headers global-proxy-defaults]}
+   on-commit!]
+  (let [tls-policies (cond-> (into #{} (map (comp :tls second)) changed-proxies)
+                       global-proxy-defaults (conj (:tls global-proxy-defaults)))
+        proxy-descs_ (volatile! [])
+        header-descs_ (volatile! [])
+        global-desc_ (volatile! nil)
         unconsumed_ (volatile! {})
         submitted-prepares_ (volatile! [])
-        handler-ptrs_ (volatile! nil)
+        targets_ (volatile! nil)
         discarded?_ (volatile! #{})
         committed?_ (volatile! false)
         interrupted?_ (volatile! false)]
@@ -792,16 +850,33 @@
      tls-policies
      (fn [ssl-ctxs]
        (try
-         (let [batch (into []
-                           (mapcat (fn [[_ route-proxy handler-ptrs]]
-                                     (let [desc-ptr (native-proxy/create-desc
-                                                     route-proxy
-                                                     (ssl-ctxs (:tls route-proxy)))]
-                                       (vswap! descs_ conj desc-ptr)
-                                       (mapv (fn [h] [h desc-ptr]) handler-ptrs))))
-                           changed-routes)
-               handler-ptrs (mapv first batch)
-               _ (vreset! handler-ptrs_ handler-ptrs)
+         (let [proxy-batch (into []
+                                 (mapcat (fn [[_ route-proxy handler-ptrs]]
+                                           (let [desc-ptr (native-proxy/create-desc
+                                                           route-proxy
+                                                           (ssl-ctxs (:tls route-proxy)))]
+                                             (vswap! proxy-descs_ conj desc-ptr)
+                                             (mapv (fn [h] [h desc-ptr]) handler-ptrs))))
+                                 changed-proxies)
+               header-batch (into []
+                                  (mapcat (fn [[_ header-cmds filter-ptrs]]
+                                            (let [desc-ptr (route-path/create-headers-desc header-cmds)]
+                                              (vswap! header-descs_ conj desc-ptr)
+                                              (mapv (fn [f] [f desc-ptr]) filter-ptrs))))
+                                  changed-headers)
+               global-desc (when global-proxy-defaults
+                             (let [desc-ptr (native-proxy/create-global-desc
+                                             global-proxy-defaults
+                                             (ssl-ctxs (:tls global-proxy-defaults)))]
+                               (vreset! global-desc_ desc-ptr)
+                               desc-ptr))
+               batch {:proxies proxy-batch
+                      :headers header-batch
+                      :global-proxy global-desc}
+               targets {:proxies (mapv first proxy-batch)
+                        :headers (mapv first header-batch)
+                        :global-proxy? (some? global-desc)}
+               _ (vreset! targets_ targets)
                permits (reserve-worker-proxy-permits! workers unconsumed_)]
            (doseq [i (range (count workers))]
              (let [{:keys [worker prepare discard]} (nth permits i)
@@ -809,7 +884,7 @@
                    res_ (promise)]
                (publish-proxy-command!
                 unconsumed_ worker prepare
-                [:h2o/proxy-prepare ctx-ptr batch res_])
+                [:h2o/native-prepare ctx-ptr batch res_])
                (vswap! submitted-prepares_ conj {:idx i
                                                  :worker worker
                                                  :ctx ctx-ptr
@@ -826,7 +901,7 @@
                              (let [res_ (promise)]
                                (publish-proxy-command!
                                 unconsumed_ worker publish
-                                [:h2o/proxy-publish (nth contexts i) handler-ptrs res_])
+                                [:h2o/native-publish (nth contexts i) targets res_])
                                (when (zero? i)
                                  (vreset! committed?_ true))
                                [worker res_]))
@@ -842,44 +917,61 @@
                          (worker-native-failure!
                           worker
                           (or (:error outcome)
-                              (ex-info "Failed to publish native proxy revision"
+                              (ex-info "Failed to publish native revision"
                                        {:worker-id (:id worker) :outcome outcome})))))))
                  :ok)
                (do
                  (rollback-submitted-prepares!
-                  handler-ptrs @submitted-prepares_ unconsumed_ discarded?_ interrupted?_)
+                  targets @submitted-prepares_ unconsumed_ discarded?_ interrupted?_)
                  (cond
                    @interrupted?_
-                   (throw (InterruptedException. "Interrupted while preparing native proxy revision"))
+                   (throw (InterruptedException. "Interrupted while preparing native revision"))
 
                    (and (some #(= :cap-full (:status %)) outcomes)
                         (every? #(contains? #{:ok :cap-full} (:status %)) outcomes))
                    :escalate-full-generation
 
                    :else
-                   (throw (ex-info "Failed to prepare native proxy revision"
+                   (throw (ex-info "Failed to prepare native revision"
                                    {:outcomes outcomes})))))))
          (finally
            (try
              (when (and (not @committed?_) (seq @submitted-prepares_))
                (rollback-submitted-prepares!
-                @handler-ptrs_ @submitted-prepares_ unconsumed_ discarded?_ interrupted?_))
+                @targets_ @submitted-prepares_ unconsumed_ discarded?_ interrupted?_))
              (finally
                (try
                  (release-unused-permits! unconsumed_)
                  (finally
-                   (doseq [desc-ptr @descs_]
+                   (doseq [desc-ptr @proxy-descs_]
                      (native-proxy/release-desc! desc-ptr))
+                   (doseq [desc-ptr @header-descs_]
+                     (route-path/release-headers-desc! desc-ptr))
+                   (when-let [desc-ptr @global-desc_]
+                     (native-proxy/release-global-desc! desc-ptr))
                    (when @interrupted?_
                      (.interrupt (Thread/currentThread)))))))))))))
+
+(defn- resolve-route-loggers
+  [route-loggers route-ids]
+  (into []
+        (mapcat (fn [route-id]
+                  (let [ls (get route-loggers route-id)]
+                    (when-not (seq ls)
+                      (throw (ex-info "In-place reload route logger mismatch"
+                                      {:route-id route-id})))
+                    ls)))
+        (sort-by str route-ids)))
 
 (defn apply-in-place!
   "Applies the in-place `plan` from `compiled-config` to the running
   `generation` without replacing workers or listeners. Validates route-id
-  order, challenge index, handler count, on-log route keys, and proxy route
-  handlers before applying native proxy revisions and publishing the new
-  `{:handlers ... :on-logs ...}` map."
-  [{::keys [config cert-runtime route-dispatch_ proxy-handlers] :as generation}
+  order, challenge index, handler count, route loggers, header filters, and
+  proxy route handlers before running one atomic native batch and publishing
+  the new `{:handlers ... :on-logs ...}` map and `:on-log` toggles."
+  [{::keys [config cert-runtime route-dispatch_ proxy-handlers headers-filters
+            route-loggers ensure-log-callback!]
+    :as generation}
    compiled-config
    {:keys [changes]}]
   (let [old-table (config/route-table config)
@@ -892,7 +984,9 @@
       (throw (ex-info "In-place reload challenge index mismatch"
                       {:old-challenge-index (:challenge-index old-table)
                        :new-challenge-index (:challenge-index new-table)})))
-    (let [{old-handlers :handlers old-on-logs :on-logs} (.get ^AtomicReference route-dispatch_)
+    (let [route-ids (:route-ids new-table)
+          route-index-by-id (zipmap route-ids (range))
+          {old-handlers :handlers old-on-logs :on-logs} (.get ^AtomicReference route-dispatch_)
           new-handlers (if (seq (:handlers changes))
                          (let [hs (build-route-handlers compiled-config cert-runtime)]
                            (when (not= (count old-handlers) (count hs))
@@ -902,30 +996,51 @@
                            hs)
                          old-handlers)
           new-on-logs (if (seq (:on-logs changes))
-                        (let [logs (build-on-logs compiled-config)]
-                          (when (not= (set (keys old-on-logs)) (set (keys logs)))
-                            (throw (ex-info "In-place reload on-log route set mismatch"
-                                            {:old-routes (set (keys old-on-logs))
-                                             :new-routes (set (keys logs))})))
-                          logs)
+                        (build-on-logs compiled-config)
                         old-on-logs)
+          disabled-log-ids (into [] (remove #(contains? new-on-logs %)) (keys old-on-logs))
+          enabled-log-ids (into [] (remove #(contains? old-on-logs %)) (keys new-on-logs))
+          disabled-loggers (resolve-route-loggers route-loggers disabled-log-ids)
+          enabled-loggers (resolve-route-loggers route-loggers enabled-log-ids)
+          log-callback (when (seq enabled-loggers)
+                         (ensure-log-callback!))
+          changed-proxies (when-let [ids (seq (:proxies changes))]
+                            (let [route-proxies (config/route-proxies compiled-config)]
+                              (mapv (fn [route-id]
+                                      (let [idx (get route-index-by-id route-id)
+                                            route-proxy (when idx (nth route-proxies idx))
+                                            handlers (get proxy-handlers route-id)]
+                                        (when-not (and route-proxy (seq handlers))
+                                          (throw (ex-info "In-place reload proxy handler mismatch"
+                                                          {:route-id route-id})))
+                                        [route-id route-proxy handlers]))
+                                    (sort-by str ids))))
+          changed-headers (when-let [ids (seq (:headers changes))]
+                            (let [route-headers (:route-headers new-table)]
+                              (mapv (fn [route-id]
+                                      (let [idx (get route-index-by-id route-id)
+                                            cmds (when idx (nth route-headers idx))
+                                            filters (get headers-filters route-id)]
+                                        (when-not (and idx (seq filters))
+                                          (throw (ex-info "In-place reload header filter mismatch"
+                                                          {:route-id route-id})))
+                                        [route-id cmds filters]))
+                                    (sort-by str ids))))
+          global-proxy-defaults (when (:global-proxy? changes)
+                                  (config/proxy-defaults compiled-config))
           commit-jvm! (fn []
+                        (doseq [logger-ptr disabled-loggers]
+                          (route-path/set-route-logger-on-log! logger-ptr mem/null))
                         (.set ^AtomicReference route-dispatch_ {:handlers new-handlers
-                                                                :on-logs new-on-logs}))]
-      (if-let [changed-proxy-ids (seq (:proxies changes))]
-        (let [route-ids (:route-ids new-table)
-              route-index-by-id (zipmap route-ids (range))
-              route-proxies (config/route-proxies compiled-config)
-              changed-routes (mapv (fn [route-id]
-                                     (let [idx (get route-index-by-id route-id)
-                                           route-proxy (when idx (nth route-proxies idx))
-                                           handlers (get proxy-handlers route-id)]
-                                       (when-not (and route-proxy (seq handlers))
-                                         (throw (ex-info "In-place reload proxy handler mismatch"
-                                                         {:route-id route-id})))
-                                       [route-id route-proxy handlers]))
-                                   (sort-by str changed-proxy-ids))]
-          (apply-native-proxy-batch! generation changed-routes commit-jvm!))
+                                                                :on-logs new-on-logs})
+                        (doseq [logger-ptr enabled-loggers]
+                          (route-path/set-route-logger-on-log! logger-ptr log-callback)))]
+      (if (or (seq changed-proxies) (seq changed-headers) global-proxy-defaults)
+        (apply-native-batch! generation
+                             {:changed-proxies changed-proxies
+                              :changed-headers changed-headers
+                              :global-proxy-defaults global-proxy-defaults}
+                             commit-jvm!)
         (do
           (commit-jvm!)
           :ok)))))

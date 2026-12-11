@@ -5,6 +5,7 @@
    allocator). The macOS statistics have not been checked on a Mac.
    Arguments: certificate and private key PEM files. */
 #include "proxy.c"
+#include "route_path.c"
 #include "shim.c"
 #include "client.c"
 

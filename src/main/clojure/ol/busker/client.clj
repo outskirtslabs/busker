@@ -24,7 +24,6 @@
   (:require
    [clojure.string :as str]
    [ol.busker.client-call :as client-call]
-   [ol.busker.config :as config]
    [ol.busker.response]
    [ol.busker.worker-context :as worker-context])
   (:import
@@ -139,14 +138,14 @@
                    {:type (class body)})))
 
 (defn- timeout-ms
-  [timeout parent-config]
+  [timeout]
   (cond
-    (nil? timeout) (get-in (config/proxy-defaults parent-config) [:timeouts :io-timeout-ms])
+    (nil? timeout) nil
     (nat-int? timeout) timeout
     :else (invalid ":timeout-ms must be a non-negative integer" {:timeout-ms timeout})))
 
 (defn- encode-request
-  [{:keys [url method headers body] :as opts} {:keys [config write-req]}]
+  [{:keys [url method headers body] :as opts} {:keys [write-req]}]
   (when-not (and (string? url) (not (str/blank? url)))
     (invalid ":url must be an http or https URL" {:url url}))
   (let [method (method-name method)
@@ -154,7 +153,7 @@
         encoded {:url url
                  :method method
                  :headers (header-pairs entries)
-                 :timeout-ms (timeout-ms (:timeout-ms opts) config)}]
+                 :timeout-ms (timeout-ms (:timeout-ms opts))}]
     (if (instance? InputStream body)
       (let [length (declared-length entries)]
         (if (and (identical? body (:input-stream write-req))

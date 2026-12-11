@@ -10,8 +10,13 @@
  * worker-local socket pool. Also the plans of ol.busker.proxy/forward for
  * h2o_reprocess_request. */
 
+#define CLJ_MAX_RETIRING_REVS 16
+#define CLJ_RECLAIM_INTERVAL_MS 50
+
 typedef struct st_clj_proxy_desc_t clj_proxy_desc_t;
 typedef struct st_clj_proxy_handler_t clj_proxy_handler_t;
+typedef struct st_clj_global_proxy_desc_t clj_global_proxy_desc_t;
+typedef struct st_clj_global_proxy_rev_t clj_global_proxy_rev_t;
 
 typedef enum {
   CLJ_PROXY_PREPARE_OK = 0,
@@ -87,6 +92,60 @@ void clj_proxy_worker_publish(h2o_context_t *ctx, clj_proxy_handler_t *handler);
 /* Discards the prepared candidate revision on `ctx`'s worker slot for
  * `handler`. Must run on `ctx`'s event loop thread. */
 void clj_proxy_worker_discard(h2o_context_t *ctx, clj_proxy_handler_t *handler);
+
+/* Copies `timeouts` and takes a reference on `ssl_ctx` (when non-NULL) into an
+ * immutable C-heap descriptor for worker-local global proxy revisions. */
+clj_global_proxy_desc_t *
+clj_proxy_global_desc_create(const clj_proxy_timeouts_t *timeouts,
+                             SSL_CTX *ssl_ctx);
+
+/* Releases a global proxy descriptor created by clj_proxy_global_desc_create. */
+void clj_proxy_global_desc_release(clj_global_proxy_desc_t *desc);
+
+/* Prepares a candidate worker-local global proxy revision from `desc` on `ctx`.
+ * Must run on `ctx`'s event loop thread. */
+clj_proxy_prepare_status_t
+clj_proxy_global_worker_prepare(h2o_context_t *ctx,
+                                const clj_global_proxy_desc_t *desc);
+
+/* Publishes the prepared worker-local global proxy revision on `ctx` and moves
+ * the previous revision to the retiring list. Must run on `ctx`'s event loop
+ * thread. */
+void clj_proxy_global_worker_publish(h2o_context_t *ctx);
+
+/* Discards the prepared worker-local global proxy revision on `ctx`. Must run
+ * on `ctx`'s event loop thread. */
+void clj_proxy_global_worker_discard(h2o_context_t *ctx);
+
+/* Pins and returns `ctx`'s current worker-local global proxy revision. Must run
+ * on `ctx`'s event loop thread. Pair with clj_proxy_global_unpin. */
+clj_global_proxy_rev_t *clj_proxy_global_pin(h2o_context_t *ctx);
+
+/* Releases one pin acquired by clj_proxy_global_pin. Must run on the worker's
+ * event loop thread. */
+void clj_proxy_global_unpin(clj_global_proxy_rev_t *rev);
+
+/* Pins `req->conn->ctx`'s current worker-local global proxy revision onto
+ * `req->pool` (LIFO destructor releases the pin after libh2o cancels any
+ * upstream client) and returns the revision, or NULL on allocation failure. */
+clj_global_proxy_rev_t *clj_proxy_global_acquire_req(h2o_req_t *req);
+
+h2o_httpclient_ctx_t *clj_proxy_global_client_ctx(clj_global_proxy_rev_t *rev);
+
+h2o_httpclient_connection_pool_t *
+clj_proxy_global_connpool(clj_global_proxy_rev_t *rev);
+
+/* Initializes `ctx` with `h2o_context_init` and verifies that every Busker
+ * proxy handler and response header filter initialized its worker slot.
+ * On allocation failure, disposes `ctx` and returns -1 without aborting. */
+int clj_h2o_context_init(h2o_context_t *ctx, h2o_loop_t *loop,
+                         h2o_globalconf_t *conf);
+
+/* Direct drain and init-check hooks implemented in route_path.c and called by
+ * proxy.c during context initialization and disposal. */
+void clj_headers_prepare_context_drain(h2o_context_t *ctx);
+int clj_headers_context_drained(h2o_context_t *ctx);
+int clj_headers_context_slots_ready(h2o_context_t *ctx);
 
 /* Returns whether H2O can use `url` as a target of a reverse proxy socket
  * pool: an http or https URL of printable ASCII without a query or fragment,

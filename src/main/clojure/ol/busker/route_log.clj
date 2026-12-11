@@ -12,7 +12,6 @@
   - [[ol.busker.native.route-path]] reads the native event.
   - [[ol.busker.generation.effects]] registers the routes."
   (:require
-   [babashka.ffi :as ffi]
    [ol.busker.native.route-path :as route-path]
    [ol.busker.request :as request]
    [taoensso.trove :as trove])
@@ -42,15 +41,19 @@
     (catch Throwable t
       (request/request-callback-failed! ::log-callback-failed t))))
 
-(defn create-callback
-  "Returns the log upcall stub in `arena` for the routes of `route-ids` with
-  an `:on-log` in `route-dispatch_` (an AtomicReference holding
-  `{:handlers [...] :on-logs {...}}`), or NULL when `:on-logs` is empty.
-  `dispatch` runs a task on a virtual thread."
+(defn create-callback-supplier
+  "Returns a thread-safe zero-argument function that lazily creates the
+  generation's single `clj_route_log_cb` upcall stub in `arena` at most once."
   [arena route-ids ^AtomicReference route-dispatch_ dispatch]
-  (if (empty? (:on-logs (.get route-dispatch_)))
-    ffi/null
-    (route-path/create-log-callback
-     arena
-     (fn route-log-callback [event-ptr]
-       (on-log-event! route-ids route-dispatch_ dispatch event-ptr)))))
+  (let [stub_ (AtomicReference. nil)
+        lock (Object.)]
+    (fn []
+      (or (.get stub_)
+          (locking lock
+            (or (.get stub_)
+                (let [stub (route-path/create-log-callback
+                            arena
+                            (fn route-log-callback [event-ptr]
+                              (on-log-event! route-ids route-dispatch_ dispatch event-ptr)))]
+                  (.set stub_ stub)
+                  stub)))))))

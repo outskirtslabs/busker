@@ -73,7 +73,8 @@
    4 :request-ended
    5 :argument-invalid
    6 :upload-refused
-   7 :write-failed})
+   7 :write-failed
+   8 :alloc-failed})
 
 (defn create-callbacks
   "Returns the native callbacks struct, in `arena`, of the upcall functions:
@@ -134,7 +135,7 @@
           status (ffi/alloc arena (ffi/sizeof :int))]
       (ffi/write params ffi-clj-client-params-t
                  {:id id
-                  :timeout_ms timeout-ms
+                  :timeout_ms (if (nil? timeout-ms) -1 timeout-ms)
                   :url (bytes->segment arena url)
                   :url_len (alength url)
                   :method (bytes->segment arena method)

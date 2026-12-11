@@ -262,16 +262,38 @@
   [defaults options]
   (let [merged (merge defaults (dissoc options :tls))
         tls (merge {:verify? true} (:tls defaults) (:tls options))
-        tls (if (:verify? tls) tls (dissoc tls :ca-file))]
+        tls (if (and (:verify? tls) (some? (:ca-file tls)))
+              tls
+              (dissoc tls :ca-file))]
     {:timeouts (select-keys merged [:connect-timeout-ms :first-byte-timeout-ms :io-timeout-ms
                                     :keepalive-timeout-ms :max-buffer-size])
      :tls tls}))
+
+(defn effective-defaults
+  "Returns the effective `{:timeouts :tls}` map of top-level `:proxy` defaults
+  `proxy-defaults` merged over Busker's built-in defaults."
+  [proxy-defaults]
+  (compile-options defaults proxy-defaults))
+
+(defn- compilable-request-headers?
+  [options]
+  (if-not (contains? options :request-headers)
+    true
+    (let [headers (:request-headers options)]
+      (and (map? headers)
+           (every? #{:unset :set :add :merge} (keys headers))
+           (every? (fn [[cmd edits]]
+                     (if (= :unset cmd)
+                       (and (sequential? edits) (every? string? edits))
+                       (and (map? edits)
+                            (every? string? (keys edits)))))
+                   headers)))))
 
 (defn compile-defaults
   "Compiles the valid top-level `:proxy` of `config` into `{:timeouts
   :tls}`. A route `:proxy` merges its options over these."
   [config]
-  (compile-options defaults (:proxy config)))
+  (effective-defaults (:proxy config)))
 
 (defn compile-route
   "Compiles the valid route `options` over the compiled top-level `defaults`.
@@ -285,6 +307,19 @@
           :preserve-host? (:preserve-host? options false)
           :tunnel? (:tunnel? options false)
           :headers (compile-headers (:request-headers header-rules) (:request-headers options))}))
+
+(defn effective-route-options
+  "Returns the compiled route proxy policy of `route-options` over the
+  compiled `eff-defaults` (from [[effective-defaults]] or [[compile-defaults]]),
+  or nil when `:targets` or `:request-headers` does not have a compilable
+  shape."
+  [eff-defaults route-options]
+  (let [entries (when (contains? route-options :targets)
+                  (target-entries (:targets route-options)))]
+    (when (and (some? entries)
+               (every? map? entries)
+               (compilable-request-headers? route-options))
+      (compile-route eff-defaults route-options))))
 
 (defn tls-policies
   "Returns the set of distinct trust policies of compiled `defaults` and

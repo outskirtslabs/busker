@@ -118,4 +118,4 @@ holds 32 calls or its event loop 512. A call counts until its body ends,
 fails or closes, or its request ends.
 
 [.api-source]
-link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker/client.clj#L175-L264[source,window=_blank]
+link:https://github.com/outskirtslabs/busker/blob/main/src/main/clojure/ol/busker/client.clj#L174-L263[source,window=_blank]

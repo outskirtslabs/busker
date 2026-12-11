@@ -77,7 +77,6 @@
   (let [base (base-user-config)
         mutations {:entrypoints {:http {:bind "127.0.0.1:8081" :tls false}}
                    :tls {:session-tickets {:disabled? true}}
-                   :proxy {:connect-timeout-ms 1000}
                    :max-connections 2048
                    :n-workers 1
                    :worker-hot-poll-micros 50
@@ -115,7 +114,7 @@
                    :compress-brotli-level 5
                    :compress-zstd-level 5
                    :unknown-future-knob true}]
-    (doseq [k (keys specs/default-config)]
+    (doseq [k (remove #{:proxy} (keys specs/default-config))]
       (is (contains? mutations k) (str "Missing mutation test case for default key " k)))
     (doseq [[k v] mutations]
       (testing (str "changing top-level " k)
@@ -156,24 +155,72 @@
       (is (= {:mode :in-place
               :changes {:on-logs #{:api}}}
              (classify-configs cfg-a cfg-b)))))
-  (testing "adding :on-log (absent -> fn) escalates to :full-generation"
+  (testing "adding :on-log (absent -> fn) classifies as :in-place"
     (let [cfg-a (update-in (base-user-config) [:dispatch :app] dissoc :on-log)
           cfg-b (assoc-in cfg-a [:dispatch :app :on-log] #'sample-log-a)]
-      (is (= {:mode :full-generation}
+      (is (= {:mode :in-place
+              :changes {:on-logs #{:app}}}
              (classify-configs cfg-a cfg-b)))))
-  (testing "removing :on-log (fn -> absent) escalates to :full-generation"
+  (testing "removing :on-log (fn -> absent) classifies as :in-place"
     (let [cfg-a (base-user-config)
           cfg-b (update-in cfg-a [:dispatch :app] dissoc :on-log)]
-      (is (= {:mode :full-generation}
+      (is (= {:mode :in-place
+              :changes {:on-logs #{:app}}}
              (classify-configs cfg-a cfg-b)))))
-  (testing "setting :on-log to nil escalates to :full-generation"
+  (testing "setting :on-log from fn to nil classifies as :in-place; absent -> nil escalates for validation"
     (let [cfg-a (base-user-config)
           cfg-b (assoc-in cfg-a [:dispatch :app :on-log] nil)
           cfg-no-log (update-in cfg-a [:dispatch :app] dissoc :on-log)]
-      (is (= {:mode :full-generation}
+      (is (= {:mode :in-place
+              :changes {:on-logs #{:app}}}
              (classify-configs cfg-a cfg-b)))
       (is (= {:mode :full-generation}
              (classify-configs cfg-no-log cfg-b))))))
+
+(deftest route-headers-changes-classify-as-in-place-test
+  (let [base (base-user-config)
+        with-hdrs (assoc-in base [:dispatch :app :headers] {:set {"x-a" "1"}})
+        edited-hdrs (assoc-in base [:dispatch :app :headers] {:set {"x-a" "2"}})]
+    (testing "adding, editing, and removing route :headers on :handler and :proxy routes"
+      (is (= {:mode :in-place :changes {:headers #{:app}}}
+             (classify-configs base with-hdrs)))
+      (is (= {:mode :in-place :changes {:headers #{:app}}}
+             (classify-configs with-hdrs edited-hdrs)))
+      (is (= {:mode :in-place :changes {:headers #{:app}}}
+             (classify-configs with-hdrs base)))
+      (is (= {:mode :in-place :changes {:headers #{:api}}}
+             (classify-configs base (assoc-in base [:dispatch :api :headers] {:add {"x-b" "1"}})))))
+    (testing "absent -> explicit nil escalates to :full-generation for validation"
+      (is (= {:mode :full-generation}
+             (classify-configs base (assoc-in base [:dispatch :app :headers] nil)))))))
+
+(deftest top-level-proxy-defaults-changes-test
+  (let [base (assoc-in (base-user-config)
+                       [:dispatch :api-override]
+                       {:match {:host "*" :path "/override"}
+                        :proxy {:targets ["http://127.0.0.1:9001"]
+                                :io-timeout-ms 10000
+                                :tls {:verify? false}}})]
+    (testing "changing top-level :proxy :io-timeout-ms updates global proxy and inheriting routes only"
+      (is (= {:mode :in-place
+              :changes {:global-proxy? true
+                        :proxies #{:api}}}
+             (classify-configs base (assoc-in base [:proxy :io-timeout-ms] 5000)))))
+    (testing "changing top-level :proxy :tls updates global proxy and inheriting routes only"
+      (is (= {:mode :in-place
+              :changes {:global-proxy? true
+                        :proxies #{:api}}}
+             (classify-configs base (assoc-in base [:proxy :tls] {:verify? false})))))
+    (testing "changing top-level :proxy with no :proxy routes emits only :global-proxy? true"
+      (let [handler-only (update base :dispatch select-keys [:app])]
+        (is (= {:mode :in-place
+                :changes {:global-proxy? true}}
+               (classify-configs handler-only (assoc-in handler-only [:proxy :connect-timeout-ms] 2000))))))
+    (testing "unknown key in top-level :proxy or :tls escalates to :full-generation"
+      (is (= {:mode :full-generation}
+             (classify-configs base (assoc-in base [:proxy :unknown] 1))))
+      (is (= {:mode :full-generation}
+             (classify-configs base (assoc-in base [:proxy :tls :unknown] true)))))))
 
 (deftest proxy-route-option-changes-classify-as-in-place-test
   (let [base (base-user-config)]
@@ -229,10 +276,6 @@
     (testing "changing :internal?"
       (is (= {:mode :full-generation}
              (classify-configs base (assoc-in base [:dispatch :app :internal?] true)))))
-    (testing "changing :headers"
-      (is (= {:mode :full-generation}
-             (classify-configs base (assoc-in base [:dispatch :app :headers]
-                                              {:set {"x-test" "1"}})))))
     (testing "switching route kind between :handler and :proxy"
       (is (= {:mode :full-generation}
              (classify-configs base (-> base
@@ -293,4 +336,57 @@
         (is (= {:mode :unchanged}
                (classify-configs cfg-a cfg-same)))
         (is (= {:mode :full-generation}
-               (classify-configs cfg-a cfg-diff)))))))
+               (classify-configs cfg-a cfg-diff)))))
+    (testing "invalid :proxy nil never classifies as :unchanged"
+      (is (= {:mode :full-generation}
+             (classify-configs base (assoc base :proxy nil)))))
+    (testing "adding an explicit route timeout equal to the inherited default updates snapshot in place without rebuilding pools"
+      (let [proxy-base (assoc-in base [:dispatch :api]
+                                 {:match {:path "/api"}
+                                  :proxy {:targets ["http://127.0.0.1:9000"]}})
+            explicit-same (assoc-in proxy-base [:dispatch :api :proxy :io-timeout-ms] 30000)]
+        (is (= {:mode :in-place :changes {}}
+               (classify-configs proxy-base explicit-same)))))
+    (testing "adding explicit route defaults equal to compiled defaults updates snapshot in place without rebuilding pools"
+      (let [proxy-base (assoc-in base [:dispatch :api]
+                                 {:match {:path "/api"}
+                                  :proxy {:targets ["http://127.0.0.1:9000"]}})]
+        (is (= {:mode :in-place :changes {}}
+               (classify-configs proxy-base
+                                 (assoc-in proxy-base [:dispatch :api :proxy :balancer] :round-robin))))
+        (is (= {:mode :in-place :changes {}}
+               (classify-configs proxy-base
+                                 (assoc-in proxy-base [:dispatch :api :proxy]
+                                           {:targets [{:url "http://127.0.0.1:9000" :weight 1}]
+                                            :balancer :round-robin
+                                            :preserve-host? false
+                                            :tunnel? false
+                                            :request-headers {}}))))))
+    (testing "adding explicit :tls {:ca-file nil} with default TLS updates snapshot without rebuilding pools"
+      (let [proxy-base (assoc-in base [:dispatch :api]
+                                 {:match {:path "/api"}
+                                  :proxy {:targets ["http://127.0.0.1:9000"]}})]
+        (is (= {:mode :in-place :changes {}}
+               (classify-configs proxy-base
+                                 (assoc-in proxy-base [:dispatch :api :proxy :tls] {:ca-file nil}))))
+        (is (= {:mode :in-place :changes {}}
+               (classify-configs proxy-base
+                                 (assoc-in proxy-base [:proxy :tls] {:ca-file nil}))))))
+    (testing "route :tls {:ca-file nil} clears an inherited top-level :ca-file"
+      (let [with-ca (-> base
+                        (assoc :proxy {:tls {:ca-file "/etc/ssl/ca.pem"}})
+                        (assoc-in [:dispatch :api]
+                                  {:match {:path "/api"}
+                                   :proxy {:targets ["http://127.0.0.1:9000"]}}))
+            cleared (assoc-in with-ca [:dispatch :api :proxy :tls] {:ca-file nil})]
+        (is (= {:mode :in-place :changes {:proxies #{:api}}}
+               (classify-configs with-ca cleared)))
+        (is (= {:mode :in-place :changes {:global-proxy? true}}
+               (classify-configs cleared (dissoc cleared :proxy))))))
+    (testing "malformed route :request-headers nil escalates to :full-generation"
+      (let [proxy-base (assoc-in base [:dispatch :api]
+                                 {:match {:path "/api"}
+                                  :proxy {:targets ["http://127.0.0.1:9000"]}})]
+        (is (= {:mode :full-generation}
+               (classify-configs proxy-base
+                                 (assoc-in proxy-base [:dispatch :api :proxy :request-headers] nil))))))))

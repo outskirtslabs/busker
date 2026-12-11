@@ -1,5 +1,6 @@
 /* Exercise slot lifetime with a real H2O final-send callback. */
 #include "proxy.c"
+#include "route_path.c"
 #include "shim.c"
 #include "client.c"
 

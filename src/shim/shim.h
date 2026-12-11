@@ -747,32 +747,48 @@ void clj_ssl_ctx_set_tickets(
 
 /* Route paths (route_path.c) */
 
-/* Returns the bytes of storage that clj_h2o_header_commands_init needs for
- * `count` commands. */
-size_t clj_h2o_header_commands_size(const clj_header_command_t *cmds,
-                                    size_t count);
+typedef struct st_clj_headers_desc_t clj_headers_desc_t;
+typedef struct st_clj_headers_filter_t clj_headers_filter_t;
 
-/* Builds in `storage` the H2O header commands of `cmds`, which apply to the
- * final response only, and returns them. The commands copy every name and
- * value. `storage` must have clj_h2o_header_commands_size(cmds, count) bytes,
- * be 16-byte aligned and stay allocated as long as the global configuration.
- * Returns NULL for an unknown command, an empty name or a name that
- * h2o_headers_is_prohibited_name rejects. */
-h2o_headers_command_t *
-clj_h2o_header_commands_init(char *storage, const clj_header_command_t *cmds,
-                             size_t count);
+/* Copies `cmds` (0 or more rules) into an immutable C-heap descriptor for
+ * dynamic per-worker response header revisions. Returns NULL for an invalid
+ * command, empty name, prohibited name, or allocation failure. */
+clj_headers_desc_t *
+clj_headers_desc_create(const clj_header_command_t *cmds, size_t count);
 
-/* Registers `path` on `hostconf` with the filters of a route: the header
- * commands `headers` from clj_h2o_header_commands_init, or none when NULL,
- * and response compression when the flat configuration enables it. When
+/* Releases a descriptor created by clj_headers_desc_create. */
+void clj_headers_desc_release(clj_headers_desc_t *desc);
+
+/* Prepares a candidate response header revision from `desc` on `ctx`'s worker
+ * slot for `filter`. Must run on `ctx`'s event loop thread. */
+clj_proxy_prepare_status_t
+clj_headers_worker_prepare(h2o_context_t *ctx, clj_headers_filter_t *filter,
+                           const clj_headers_desc_t *desc);
+
+/* Publishes the prepared response header revision on `ctx`'s worker slot for
+ * `filter` and moves the previous revision to the retiring list. Must run on
+ * `ctx`'s event loop thread. */
+void clj_headers_worker_publish(h2o_context_t *ctx,
+                                clj_headers_filter_t *filter);
+
+/* Discards the prepared response header revision on `ctx`'s worker slot for
+ * `filter`. Must run on `ctx`'s event loop thread. */
+void clj_headers_worker_discard(h2o_context_t *ctx,
+                                clj_headers_filter_t *filter);
+
+/* Registers `path` on `hostconf` with the filters of a route: when
+ * `headers_desc` or `out_headers_filter` is non-NULL, registers a dynamic
+ * response header filter (storing the filter pointer in `*out_headers_filter`
+ * when non-NULL) before response compression and any internal-only guard. When
  * `internal_only` is nonzero, registers a handler first that answers direct
  * external requests with 404 and lets reprocessed requests continue to the
  * route handler. Returns the path for the route's handler. */
 h2o_pathconf_t *
 clj_h2o_register_route_path(h2o_hostconf_t *hostconf, const char *path,
-                            h2o_headers_command_t *headers,
+                            clj_headers_desc_t *headers_desc,
                             const clj_h2o_flat_globalconf_t *flat,
-                            int internal_only);
+                            int internal_only,
+                            clj_headers_filter_t **out_headers_filter);
 
 /* The request counters of one route. Each worker of a generation adds to
  * them in its route logger. Counters only grow. */
@@ -824,7 +840,7 @@ typedef void (*clj_route_log_cb)(const clj_route_log_event_t *event);
 typedef struct {
   h2o_logger_t super; /* Must be first member for safe casting */
   clj_route_metrics_t *metrics;
-  clj_route_log_cb on_log; /* NULL for a route without a log callback */
+  _Atomic clj_route_log_cb on_log; /* NULL for a route without a log callback */
   uint32_t route_index;
   int internal_only;
 } clj_route_logger_t;
@@ -838,6 +854,11 @@ clj_route_logger_t *clj_h2o_register_route_logger(h2o_pathconf_t *pathconf,
                                                   clj_route_metrics_t *metrics,
                                                   uint32_t route_index,
                                                   clj_route_log_cb on_log);
+
+/* Atomically updates the log callback pointer of `logger` with release
+ * semantics. Setting NULL disables JVM upcalls on subsequent logged requests. */
+void clj_h2o_route_logger_set_on_log(clj_route_logger_t *logger,
+                                     clj_route_log_cb on_log);
 
 /* Returns 1 when `pathconf` is a compiled :dispatch route path rather than an
    internal non-dispatch path such as an ACME HTTP-01 challenge handler. Only

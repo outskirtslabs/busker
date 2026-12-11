@@ -575,7 +575,7 @@
             (testing "an in-flight upstream call completes across reload activation"
               (let [held (future (fetch [:http :h1] ports nil "/client/hold"))]
                 (is (true? (deref hold-entered_ 5000 :timeout)) "the request entered the upstream on generation 0")
-                (is (= :activated (busker/reload! server (config 1))))
+                (is (= :activated (busker/reload! server (config 1) {:force? true})))
                 (is (= "1" (get-in (fetch [:http :h1] ports nil "/api") [:headers "x-gen"]))
                     "new requests land on generation 1 while generation 0 drains")
                 (deliver hold-release_ :go)

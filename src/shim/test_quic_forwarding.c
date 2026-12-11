@@ -1,5 +1,6 @@
 /* Exercise the private callbacks without adding test-only shim exports. */
 #include "proxy.c"
+#include "route_path.c"
 #include "shim.c"
 #include "client.c"
 #include <dirent.h>

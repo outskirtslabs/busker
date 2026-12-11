@@ -71,7 +71,8 @@ typedef enum {
  * clj_client_write: with a Content-Length of `stream_length`, or chunked when
  * `stream_length` is UINT64_MAX. CLJ_CLIENT_REQ_BODY_PARENT streams the
  * unread body of the parent request. UINT64_MAX then uses the parent's
- * known length, or chunked framing. `timeout_ms` of 0 sets no deadline. */
+ * known length, or chunked framing. `timeout_ms` of 0 sets no deadline, and
+ * UINT64_MAX uses the worker's pinned global proxy revision io_timeout. */
 typedef struct {
   uint64_t id;
   uint64_t timeout_ms;
@@ -95,7 +96,8 @@ typedef enum {
   CLJ_CLIENT_REQUEST_ENDED = 4,
   CLJ_CLIENT_ARGUMENT_INVALID = 5,
   CLJ_CLIENT_UPLOAD_REFUSED = 6,
-  CLJ_CLIENT_WRITE_FAILED = 7
+  CLJ_CLIENT_WRITE_FAILED = 7,
+  CLJ_CLIENT_ALLOC_FAILED = 8
 } clj_client_status_t;
 
 /* Starts the call of `params` on the event loop of the request of `parent`,

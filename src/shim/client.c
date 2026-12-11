@@ -47,6 +47,8 @@ struct clj_client_req_t {
   h2o_linklist_t parent_link;
   /* The native client while H2O can call back for it */
   h2o_httpclient_t *client;
+  /* Worker-local global proxy revision pinned from call start until release */
+  clj_global_proxy_rev_t *global_rev;
   /* Scheme and authority with path "/". h2o_socketpool_connect keeps the
      first URL of an origin in the global socket pool, and lib/core/proxy.c
      puts the path of that URL in front of later forwarded paths. */
@@ -740,6 +742,8 @@ static void copy_request(clj_client_req_t *c,
                  (size_t)n);
 }
 
+static void detach_parent(clj_client_req_t *c);
+
 clj_client_req_t *clj_client_start(clj_req_ctx_t *parent,
                                    const clj_client_callbacks_t *callbacks,
                                    const clj_client_params_t *params,
@@ -776,6 +780,15 @@ clj_client_req_t *clj_client_start(clj_req_ctx_t *parent,
     free(c);
     return NULL;
   }
+  c->global_rev = clj_proxy_global_pin(c->ctx);
+  if (c->global_rev == NULL) {
+    h2o_mem_clear_pool(&c->pool);
+    free(c);
+    *status = CLJ_CLIENT_ALLOC_FAILED;
+    return NULL;
+  }
+  if (c->timeout_ms == UINT64_MAX)
+    c->timeout_ms = clj_proxy_global_client_ctx(c->global_rev)->io_timeout;
   if (c->body_kind == CLJ_CLIENT_REQ_BODY_PARENT) {
     h2o_req_t *req = parent->req;
     if (c->upload_left == UINT64_MAX)
@@ -797,9 +810,10 @@ clj_client_req_t *clj_client_start(clj_req_ctx_t *parent,
   if (parent->clients.next == NULL)
     h2o_linklist_init_anchor(&parent->clients);
   h2o_linklist_insert(&parent->clients, &c->parent_link);
-  h2o_httpclient_connect(&c->client, &c->pool, c, &c->ctx->proxy.client_ctx,
-                         &c->ctx->proxy.connpool, &c->origin, NULL,
-                         on_connect);
+  h2o_httpclient_connect(&c->client, &c->pool, c,
+                         clj_proxy_global_client_ctx(c->global_rev),
+                         clj_proxy_global_connpool(c->global_rev), &c->origin,
+                         NULL, on_connect);
   if (!c->head_done)
     rearm_deadline(c);
   return c;
@@ -916,6 +930,8 @@ void clj_client_release(clj_client_req_t *c) {
   h2o_buffer_dispose(&c->after_closed);
   h2o_buffer_dispose(&c->upload_buf);
   h2o_mem_clear_pool(&c->pool);
+  clj_proxy_global_unpin(c->global_rev);
+  c->global_rev = NULL;
   free(c);
 }
 

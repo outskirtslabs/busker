@@ -612,3 +612,35 @@
     (is (= {:reason :reload-failed :stage :activation} (ex-data e)))
     (is (identical? cause (ex-cause e)))
     (is (= initial (:state w)))))
+
+(deftest multi-surface-in-place-reload-and-escalation-test
+  (let [cfg-1 {:proxy {:io-timeout-ms 30000}
+               :dispatch {:app {:handler 'ns/a}
+                          :api {:proxy {:targets ["http://127.0.0.1:9000"]}}}}
+        cfg-2 {:proxy {:io-timeout-ms 5000}
+               :dispatch {:app {:handler 'ns/b
+                                :on-log 'ns/log-a
+                                :headers {:set {"x-v" "2"}}}
+                          :api {:proxy {:targets ["http://127.0.0.1:9000"]}}}}]
+    (testing "combined on-log toggle, route headers, and top-level proxy defaults run as one in-place plan"
+      (let [w (run-op (world (in-place-running cfg-1)
+                             :candidate (generation 2 :config cfg-2))
+                      :reload :snapshot cfg-2)]
+        (is (= {:value :activated} (:result w)))
+        (is (= 1 (get-in w [:state :active :generation-id])))
+        (is (= 1 (get-in w [:state :active :revision])))
+        (is (= {:mode :in-place
+                :changes {:handlers #{:app}
+                          :on-logs #{:app}
+                          :headers #{:app}
+                          :proxies #{:api}
+                          :global-proxy? true}}
+               (nth (first (:in-place-applies w)) 2)))))
+    (testing "cap-full escalation from :apply-in-place builds a full generation"
+      (let [w (run-op (world (in-place-running cfg-1)
+                             :candidate (generation 2 :config cfg-2)
+                             :script {:apply-in-place {:value :escalate-full-generation}})
+                      :reload :snapshot cfg-2)]
+        (is (= {:value :activated} (:result w)))
+        (is (= 2 (get-in w [:state :active :generation-id])))
+        (is (= [1] (mapv :generation-id (get-in w [:state :draining]))))))))

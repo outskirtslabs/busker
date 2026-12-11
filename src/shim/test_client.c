@@ -5,6 +5,7 @@
    on several workers that share the global socket pool. */
 #include "client.c"
 #include "proxy.c"
+#include "route_path.c"
 #include "shim.c"
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -706,7 +707,9 @@ static void check_origin_only_target(worker_t *w) {
   read_body(w, c, id);
   CHECK(events[id].ends == 1);
   clj_client_release(c);
-  h2o_socketpool_t *pool = &w->conf.proxy.global_socketpool;
+  clj_global_proxy_slot_t *slot = find_global_proxy_slot(&w->ctx);
+  CHECK(slot != NULL && slot->current != NULL);
+  h2o_socketpool_t *pool = &slot->current->pool;
   int seen = 0;
   for (size_t i = 0; i < pool->targets.size; ++i) {
     h2o_socketpool_target_t *target = pool->targets.entries[i];
@@ -2071,6 +2074,49 @@ static void check_shared_pool(void) {
   stop_upstream(&up);
 }
 
+static void check_global_proxy_revision_reload(worker_t *w) {
+  upstream_t up;
+  start_upstream(&up, UPSTREAM_RESPOND, ok_head, 0);
+  char url[64];
+  snprintf(url, sizeof(url), "http://127.0.0.1:%u/reloaded", up.port);
+
+  uint64_t id1 = fresh_id();
+  clj_client_req_t *c1 = start_call(w, id1, url, (call_opts_t){0});
+  clj_global_proxy_rev_t *rev1 = c1->global_rev;
+  CHECK(rev1 != NULL && rev1->active_refs >= 1);
+
+  clj_proxy_timeouts_t next_timeouts = timeouts;
+  next_timeouts.io_timeout = 2345;
+  SSL_CTX *ssl_ctx = clj_proxy_client_ssl_ctx_create(0, NULL);
+  CHECK(ssl_ctx != NULL);
+  clj_global_proxy_desc_t *desc =
+      clj_proxy_global_desc_create(&next_timeouts, ssl_ctx);
+  CHECK(desc != NULL);
+  clj_proxy_client_ssl_ctx_release(ssl_ctx);
+  CHECK(clj_proxy_global_worker_prepare(&w->ctx, desc) == CLJ_PROXY_PREPARE_OK);
+  clj_proxy_global_worker_publish(&w->ctx);
+  clj_proxy_global_desc_release(desc);
+
+  for (int i = 0; i < 200 && !events[id1].heads; ++i)
+    h2o_evloop_run(w->loop, 10);
+  CHECK(events[id1].heads == 1 && events[id1].status == 200);
+  clj_client_release(c1);
+  CHECK(rev1->active_refs == 0);
+
+  uint64_t id2 = fresh_id();
+  clj_client_req_t *c2 =
+      start_call(w, id2, url, (call_opts_t){.timeout_ms = UINT64_MAX});
+  CHECK(c2->global_rev != rev1);
+  CHECK(c2->global_rev->client_ctx.io_timeout == 2345);
+  CHECK(c2->timeout_ms == 2345);
+  for (int i = 0; i < 200 && !events[id2].heads; ++i)
+    h2o_evloop_run(w->loop, 10);
+  CHECK(events[id2].heads == 1 && events[id2].status == 200);
+  clj_client_release(c2);
+
+  stop_upstream(&up);
+}
+
 int main(void) {
   static worker_t w;
   start_worker(&w);
@@ -2092,6 +2138,7 @@ int main(void) {
   check_shortcut_failures(&w);
   check_shortcut_ends(&w);
   check_shortcut_disposal(&w);
+  check_global_proxy_revision_reload(&w);
   stop_worker(&w);
   check_shared_pool();
   check_heap();

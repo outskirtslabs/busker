@@ -112,19 +112,21 @@ static void test_registers_route_path(void) {
                                     .compress_args_brotli_quality = 1,
                                     .compress_args_zstd_quality = 3};
   clj_header_command_t cmd = COMMAND(H2O_HEADERS_CMD_ADD, "link", "</a>");
-  h2o_headers_command_t *commands = init_commands(&cmd, 1);
-  CHECK(commands != NULL);
+  clj_headers_desc_t *desc = clj_headers_desc_create(&cmd, 1);
+  CHECK(desc != NULL);
 
+  clj_headers_filter_t *filter = NULL;
   h2o_pathconf_t *pathconf =
-      clj_h2o_register_route_path(hostconf, "/app", commands, &flat, 0);
+      clj_h2o_register_route_path(hostconf, "/app", desc, &flat, 0, &filter);
   CHECK(pathconf != NULL);
+  CHECK(filter != NULL);
   CHECK(pathconf->handlers.size == 0);
   CHECK(pathconf->_filters.size == 2);
   clj_route_metrics_t metrics = {0};
   clj_route_logger_t *logger =
       clj_h2o_register_route_logger(pathconf, &metrics, 3, NULL);
   CHECK(logger != NULL);
-  CHECK(logger->on_log == NULL);
+  CHECK(atomic_load(&logger->on_log) == NULL);
   CHECK(pathconf->_loggers.size == 1);
   CHECK(pathconf->_loggers.entries[0] == &logger->super);
   clj_h2o_handler_t *handler =
@@ -134,14 +136,21 @@ static void test_registers_route_path(void) {
   CHECK(pathconf->handlers.entries[0] == &handler->super);
   CHECK(handler->route_index == 3);
 
+  clj_headers_filter_t *empty_filter = NULL;
+  h2o_pathconf_t *empty_hdr_path = clj_h2o_register_route_path(
+      hostconf, "/empty-hdr", NULL, &flat, 0, &empty_filter);
+  CHECK(empty_hdr_path != NULL);
+  CHECK(empty_filter != NULL);
+  CHECK(empty_hdr_path->_filters.size == 2);
+
   h2o_pathconf_t *plain =
-      clj_h2o_register_route_path(hostconf, "/plain", NULL, &flat, 0);
+      clj_h2o_register_route_path(hostconf, "/plain", NULL, &flat, 0, NULL);
   CHECK(plain->_filters.size == 1);
   flat.has_compress_args = 0;
-  CHECK(clj_h2o_register_route_path(hostconf, "/none", NULL, &flat, 0)
+  CHECK(clj_h2o_register_route_path(hostconf, "/none", NULL, &flat, 0, NULL)
             ->_filters.size == 0);
+  clj_headers_desc_release(desc);
   h2o_config_dispose(&globalconf);
-  free(commands);
 }
 
 typedef struct {
@@ -193,17 +202,15 @@ static void test_internal_only_handler(void) {
       .value = "secret",
       .value_len = strlen("secret"),
   };
-  char *hdr_storage =
-      malloc(clj_h2o_header_commands_size(&header_spec, 1));
-  CHECK(hdr_storage != NULL);
-  h2o_headers_command_t *hdr_cmds =
-      clj_h2o_header_commands_init(hdr_storage, &header_spec, 1);
-  CHECK(hdr_cmds != NULL);
+  clj_headers_desc_t *hdr_desc = clj_headers_desc_create(&header_spec, 1);
+  CHECK(hdr_desc != NULL);
   clj_route_metrics_t route_metrics = {0};
+  clj_headers_filter_t *ring_filter = NULL;
 
-  h2o_pathconf_t *ring_path =
-      clj_h2o_register_route_path(host, "/handler", hdr_cmds, &flat, 1);
+  h2o_pathconf_t *ring_path = clj_h2o_register_route_path(
+      host, "/handler", hdr_desc, &flat, 1, &ring_filter);
   CHECK(ring_path != NULL);
+  CHECK(ring_filter != NULL);
   CHECK(clj_h2o_register_route_logger(ring_path, &route_metrics, 0, NULL) !=
         NULL);
   CHECK(ring_path->handlers.size == 1);
@@ -220,9 +227,11 @@ static void test_internal_only_handler(void) {
   CHECK(path_handles_expect(ring_path));
 
   clj_route_metrics_t proxy_metrics = {0};
-  h2o_pathconf_t *proxy_path =
-      clj_h2o_register_route_path(host, "/proxy", NULL, &flat, 1);
+  clj_headers_filter_t *proxy_filter = NULL;
+  h2o_pathconf_t *proxy_path = clj_h2o_register_route_path(
+      host, "/proxy", NULL, &flat, 1, &proxy_filter);
   CHECK(proxy_path != NULL);
+  CHECK(proxy_filter != NULL);
   CHECK(clj_h2o_register_route_logger(proxy_path, &proxy_metrics, 1, NULL) !=
         NULL);
   const char *urls[] = {"http://127.0.0.1:9000"};
@@ -327,10 +336,10 @@ static void test_internal_only_handler(void) {
   h2o_dispose_request(&reprocessed_req);
   CHECK(atomic_load(&route_metrics.counters[CLJ_ROUTE_METRIC_REQUESTS]) == 1);
 
-  h2o_context_dispose(&context);
+  clj_headers_desc_release(hdr_desc);
+  CHECK(clj_proxy_context_dispose(&context) == 0);
   h2o_evloop_destroy(loop);
   h2o_config_dispose(&conf);
-  free(hdr_storage);
 }
 
 static h2o_req_t *fake_request(h2o_conn_t *conn, int status,
@@ -527,12 +536,188 @@ static void test_dispatch_path_marker(void) {
   h2o_config_dispose(&conf);
 }
 
+static _Atomic uint64_t toggle_cb_calls;
+
+static void count_toggle_event(const clj_route_log_event_t *event) {
+  (void)event;
+  atomic_fetch_add_explicit(&toggle_cb_calls, 1, memory_order_relaxed);
+}
+
+typedef struct {
+  clj_route_logger_t *logger;
+  _Atomic int *stop;
+} toggle_writer_arg_t;
+
+static void *toggle_on_log_writer(void *p) {
+  toggle_writer_arg_t *arg = p;
+  int i = 0;
+  while (!atomic_load_explicit(arg->stop, memory_order_acquire)) {
+    clj_h2o_route_logger_set_on_log(arg->logger,
+                                    (i++ & 1) ? count_toggle_event : NULL);
+  }
+  return NULL;
+}
+
+static void test_atomic_on_log_toggle(void) {
+  clj_route_metrics_t metrics = {0};
+  clj_route_logger_t logger = {.super = {.log_access = log_route_access},
+                               .metrics = &metrics};
+  atomic_init(&logger.on_log, NULL);
+  atomic_store(&toggle_cb_calls, 0);
+
+  h2o_req_t req = {.res = {.status = 200},
+                   .timestamps = {.request_begin_at = {.tv_sec = 1},
+                                  .response_end_at = {.tv_sec = 1, .tv_usec = 1}}};
+  logger.super.log_access(&logger.super, &req);
+  CHECK(atomic_load(&toggle_cb_calls) == 0);
+
+  clj_h2o_route_logger_set_on_log(&logger, count_toggle_event);
+  logger.super.log_access(&logger.super, &req);
+  CHECK(atomic_load(&toggle_cb_calls) == 1);
+
+  clj_h2o_route_logger_set_on_log(&logger, NULL);
+  logger.super.log_access(&logger.super, &req);
+  CHECK(atomic_load(&toggle_cb_calls) == 1);
+
+  _Atomic int stop = 0;
+  pthread_t writer;
+  toggle_writer_arg_t warg = {.logger = &logger, .stop = &stop};
+  CHECK(pthread_create(&writer, NULL, toggle_on_log_writer, &warg) == 0);
+
+  pthread_t threads[WORKERS];
+  worker_arg_t args[WORKERS];
+  for (int i = 0; i < WORKERS; ++i) {
+    args[i] = (worker_arg_t){.logger = &logger, .req = req};
+    CHECK(pthread_create(&threads[i], NULL, log_from_worker, &args[i]) == 0);
+  }
+  for (int i = 0; i < WORKERS; ++i)
+    CHECK(pthread_join(threads[i], NULL) == 0);
+  atomic_store_explicit(&stop, 1, memory_order_release);
+  CHECK(pthread_join(writer, NULL) == 0);
+  CHECK(counter(&metrics, CLJ_ROUTE_METRIC_REQUESTS) ==
+        3 + (uint64_t)WORKERS * REQUESTS_PER_WORKER);
+}
+
+static void test_dynamic_headers_filter_lifecycle(void) {
+  h2o_globalconf_t conf;
+  h2o_config_init(&conf);
+  h2o_hostconf_t *host = h2o_config_register_host(
+      &conf, h2o_iovec_init(H2O_STRLIT("hdr.example")), 65535);
+  clj_h2o_flat_globalconf_t flat = {0};
+  clj_headers_filter_t *filter = NULL;
+  h2o_pathconf_t *pathconf =
+      clj_h2o_register_route_path(host, "/dyn", NULL, &flat, 0, &filter);
+  CHECK(pathconf != NULL && filter != NULL);
+
+  h2o_evloop_t *loop = h2o_evloop_create();
+  h2o_context_t ctx;
+  CHECK(clj_h2o_context_init(&ctx, loop, &conf) == 0);
+  h2o_conn_t conn = {.ctx = &ctx};
+
+  clj_headers_worker_slot_t *slot =
+      h2o_context_get_filter_context(&ctx, &filter->super);
+  CHECK(slot != NULL && slot->current == NULL);
+
+  h2o_req_t req0;
+  h2o_init_request(&req0, &conn, NULL);
+  h2o_req_bind_conf(&req0, host, pathconf);
+  capture_ostream_t out = {.super = {.do_send = capture_do_send}};
+  req0._ostr_top = &out.super;
+  req0.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+  clj_h2o_send_plain_response(&req0, 200, "OK", H2O_STRLIT("ok"), NULL, 0,
+                              h2o_iovec_init(NULL, 0));
+  h2o_dispose_request(&req0);
+
+  clj_header_command_t cmds1[] = {
+      COMMAND(H2O_HEADERS_CMD_SET, "x-ver", "v1"),
+      COMMAND(H2O_HEADERS_CMD_ADD, "x-tag", "alpha"),
+  };
+  clj_headers_desc_t *desc1 = clj_headers_desc_create(cmds1, 2);
+  CHECK(desc1 != NULL);
+  CHECK(clj_headers_worker_prepare(&ctx, filter, desc1) ==
+        CLJ_PROXY_PREPARE_OK);
+  clj_headers_worker_publish(&ctx, filter);
+  clj_headers_desc_release(desc1);
+  CHECK(slot->retiring_count == 0);
+  clj_headers_rev_t *rev1 = slot->current;
+
+  h2o_req_t req1;
+  h2o_init_request(&req1, &conn, NULL);
+  h2o_req_bind_conf(&req1, host, pathconf);
+  out = (capture_ostream_t){.super = {.do_send = capture_do_send}};
+  req1._ostr_top = &out.super;
+  req1.input.method = h2o_iovec_init(H2O_STRLIT("GET"));
+  clj_h2o_send_plain_response(&req1, 200, "OK", H2O_STRLIT("ok"), NULL, 0,
+                              h2o_iovec_init(NULL, 0));
+  CHECK(rev1->active_refs == 1);
+  CHECK(header_value_is(&req1.res.headers, "x-ver", "v1"));
+  CHECK(header_value_is(&req1.res.headers, "x-tag", "alpha"));
+
+  clj_header_command_t cmds_bad = COMMAND(H2O_HEADERS_CMD_SET, "x-ver", "bad");
+  clj_headers_desc_t *desc_bad = clj_headers_desc_create(&cmds_bad, 1);
+  CHECK(desc_bad != NULL);
+  CHECK(clj_headers_worker_prepare(&ctx, filter, desc_bad) ==
+        CLJ_PROXY_PREPARE_OK);
+  clj_headers_worker_discard(&ctx, filter);
+  clj_headers_desc_release(desc_bad);
+  CHECK(slot->current == rev1 && slot->prepared == NULL);
+
+  clj_header_command_t cmds2 = COMMAND(H2O_HEADERS_CMD_SET, "x-ver", "v2");
+  clj_headers_desc_t *desc2 = clj_headers_desc_create(&cmds2, 1);
+  CHECK(desc2 != NULL);
+  CHECK(clj_headers_worker_prepare(&ctx, filter, desc2) ==
+        CLJ_PROXY_PREPARE_OK);
+  clj_headers_worker_publish(&ctx, filter);
+  clj_headers_desc_release(desc2);
+  CHECK(slot->retiring_count == 1);
+  CHECK(header_value_is(&req1.res.headers, "x-ver", "v1"));
+
+  h2o_dispose_request(&req1);
+  CHECK(rev1->active_refs == 0);
+
+  clj_headers_desc_t *desc_empty = clj_headers_desc_create(NULL, 0);
+  CHECK(desc_empty != NULL);
+  CHECK(clj_headers_worker_prepare(&ctx, filter, desc_empty) ==
+        CLJ_PROXY_PREPARE_OK);
+  CHECK(slot->retiring_count == 0);
+  clj_headers_worker_publish(&ctx, filter);
+  clj_headers_desc_release(desc_empty);
+  CHECK(slot->current->cmds == NULL);
+
+  clj_headers_desc_t *desc_cap = clj_headers_desc_create(&cmds2, 1);
+  CHECK(desc_cap != NULL);
+  clj_headers_rev_t *pinned[CLJ_MAX_RETIRING_REVS];
+  for (int i = 0; i < CLJ_MAX_RETIRING_REVS; ++i) {
+    pinned[i] = slot->current;
+    pinned[i]->active_refs = 1;
+    CHECK(clj_headers_worker_prepare(&ctx, filter, desc_cap) ==
+          CLJ_PROXY_PREPARE_OK);
+    clj_headers_worker_publish(&ctx, filter);
+  }
+  CHECK(slot->retiring_count == CLJ_MAX_RETIRING_REVS);
+  CHECK(clj_headers_worker_prepare(&ctx, filter, desc_cap) ==
+        CLJ_PROXY_PREPARE_CAP_FULL);
+  for (int i = 0; i < CLJ_MAX_RETIRING_REVS; ++i)
+    pinned[i]->active_refs = 0;
+  CHECK(clj_headers_worker_prepare(&ctx, filter, desc_cap) ==
+        CLJ_PROXY_PREPARE_OK);
+  clj_headers_worker_publish(&ctx, filter);
+  clj_headers_desc_release(desc_cap);
+  CHECK(slot->retiring_count == 0);
+
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+}
+
 int main(void) {
   test_rejects_commands();
   test_rewrites_headers();
   test_registers_route_path();
   test_internal_only_handler();
   test_dispatch_path_marker();
+  test_atomic_on_log_toggle();
+  test_dynamic_headers_filter_lifecycle();
 
   h2o_evloop_t *loop = h2o_evloop_create();
   h2o_context_t context = {.loop = loop};

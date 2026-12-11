@@ -29,6 +29,11 @@
 (defcfn worker-prepare* "clj_proxy_worker_prepare" [:pointer :pointer :pointer] :int)
 (defcfn worker-publish* "clj_proxy_worker_publish" [:pointer :pointer] :void)
 (defcfn worker-discard* "clj_proxy_worker_discard" [:pointer :pointer] :void)
+(defcfn global-desc-create* "clj_proxy_global_desc_create" [:pointer :pointer] :pointer)
+(defcfn global-desc-release "clj_proxy_global_desc_release" [:pointer] :void)
+(defcfn global-worker-prepare* "clj_proxy_global_worker_prepare" [:pointer :pointer] :int)
+(defcfn global-worker-publish* "clj_proxy_global_worker_publish" [:pointer] :void)
+(defcfn global-worker-discard* "clj_proxy_global_worker_discard" [:pointer] :void)
 (defcfn forward-url-check* "clj_proxy_forward_url_check" [:string] :int)
 (defcfn forward-path-check* "clj_proxy_forward_path_check" [:string] :int)
 (defcfn forward-host-check* "clj_proxy_forward_host_check" [:string] :int)
@@ -235,6 +240,44 @@
   Must run on that worker's event loop thread."
   [ctx-ptr handler-ptr]
   (worker-discard* ctx-ptr handler-ptr))
+
+(defn create-global-desc
+  "Allocates an immutable C-heap global proxy descriptor for compiled `defaults`
+  and `ssl-ctx`. Release with [[release-global-desc!]]."
+  [defaults ssl-ctx]
+  (with-open [arena (ffi/confined-arena)]
+    (let [timeouts-ptr (ffi/alloc arena (ffi/sizeof ffi-clj-proxy-timeouts-t))
+          _ (ffi/write timeouts-ptr ffi-clj-proxy-timeouts-t (timeouts (:timeouts defaults)))
+          desc-ptr (global-desc-create* timeouts-ptr (or ssl-ctx ffi/null))]
+      (when (or (nil? desc-ptr) (ffi/null? desc-ptr))
+        (throw (ex-info "Could not create a native global proxy descriptor"
+                        {:defaults defaults})))
+      desc-ptr)))
+
+(defn release-global-desc!
+  "Releases a native global proxy descriptor created by [[create-global-desc]]."
+  [desc-ptr]
+  (when (and desc-ptr (not (ffi/null? desc-ptr)))
+    (global-desc-release desc-ptr)))
+
+(defn global-worker-prepare!
+  "Prepares a candidate worker-local global proxy revision from `desc-ptr` on
+  `ctx-ptr`. Must run on that worker's event loop thread. Returns `:ok`,
+  `:cap-full`, or `:error`."
+  [ctx-ptr desc-ptr]
+  (prepare-status (global-worker-prepare* ctx-ptr desc-ptr) :error))
+
+(defn global-worker-publish!
+  "Publishes the prepared worker-local global proxy revision on `ctx-ptr`.
+  Must run on that worker's event loop thread."
+  [ctx-ptr]
+  (global-worker-publish* ctx-ptr))
+
+(defn global-worker-discard!
+  "Discards the prepared worker-local global proxy revision on `ctx-ptr`.
+  Must run on that worker's event loop thread."
+  [ctx-ptr]
+  (global-worker-discard* ctx-ptr))
 
 (def ^:private forward-status
   {0 :ok

@@ -9,6 +9,7 @@
    identity formatting.
    Argument: a PEM certificate file to trust. */
 #include "proxy.c"
+#include "route_path.c"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -252,7 +253,7 @@ static void check_forward_plan(void) {
                   o->location_rewrite.path_prefix.len, H2O_STRLIT("/")));
   CHECK(o->proxy_expect_mode == H2O_PROXY_EXPECT_FORWARD);
   CHECK(o->proxy_client_cert_headers == H2O_PROXY_CLIENT_CERT_HEADERS_DROP);
-  CHECK(!o->use_proxy_protocol && !o->proxy_preserve_host &&
+  CHECK(!o->use_proxy_protocol && o->proxy_preserve_host &&
         !o->forward_close_connection);
 
   h2o_headers_t headers = {NULL};
@@ -1201,8 +1202,8 @@ static void check_retiring_cap_and_rapid_updates_drain(void) {
   clj_proxy_desc_t *desc_empty = clj_proxy_desc_create(&empty_route, NULL);
   CHECK(desc_full != NULL && desc_empty != NULL);
 
-  clj_proxy_rev_t *pinned[CLJ_PROXY_MAX_RETIRING_REVS];
-  for (int i = 0; i < CLJ_PROXY_MAX_RETIRING_REVS; ++i) {
+  clj_proxy_rev_t *pinned[CLJ_MAX_RETIRING_REVS];
+  for (int i = 0; i < CLJ_MAX_RETIRING_REVS; ++i) {
     pinned[i] = slot->current;
     pinned[i]->active_refs = 1;
     CHECK(clj_proxy_worker_prepare(&ctx, handler,
@@ -1210,11 +1211,11 @@ static void check_retiring_cap_and_rapid_updates_drain(void) {
           CLJ_PROXY_PREPARE_OK);
     clj_proxy_worker_publish(&ctx, handler);
   }
-  CHECK(slot->retiring_count == CLJ_PROXY_MAX_RETIRING_REVS);
+  CHECK(slot->retiring_count == CLJ_MAX_RETIRING_REVS);
   CHECK(clj_proxy_worker_prepare(&ctx, handler, desc_full) ==
         CLJ_PROXY_PREPARE_CAP_FULL);
 
-  for (int i = 0; i < CLJ_PROXY_MAX_RETIRING_REVS; ++i)
+  for (int i = 0; i < CLJ_MAX_RETIRING_REVS; ++i)
     pinned[i]->active_refs = 0;
   CHECK(clj_proxy_worker_prepare(&ctx, handler, desc_full) ==
         CLJ_PROXY_PREPARE_OK);
@@ -1233,6 +1234,167 @@ static void check_retiring_cap_and_rapid_updates_drain(void) {
   CHECK(clj_proxy_context_dispose(&ctx) == 0);
   h2o_evloop_destroy(loop);
   h2o_config_dispose(&conf);
+}
+
+static void check_global_proxy_revision_lifecycle(void) {
+  h2o_globalconf_t conf;
+  h2o_context_t ctx;
+  h2o_config_init(&conf);
+  h2o_config_register_host(&conf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+  SSL_CTX *ssl1 = clj_proxy_client_ssl_ctx_create(1, ca_file);
+  CHECK(ssl1 != NULL);
+  int frees_before = marked_frees;
+  CHECK(SSL_CTX_set_ex_data(ssl1, marker_index, &marker) == 1);
+  clj_proxy_configure_global(&conf, &timeouts, ssl1);
+  clj_proxy_client_ssl_ctx_release(ssl1);
+
+  h2o_loop_t *loop = h2o_evloop_create();
+  CHECK(clj_h2o_context_init(&ctx, loop, &conf) == 0);
+
+  clj_global_proxy_rev_t *rev0 = clj_proxy_global_pin(&ctx);
+  CHECK(rev0 != NULL);
+  CHECK(rev0->active_refs == 1);
+  CHECK(rev0->client_ctx.io_timeout == timeouts.io_timeout);
+  CHECK(rev0->client_ctx.protocol_selector.ratio.http2 == 0);
+  CHECK(rev0->client_ctx.protocol_selector.ratio.http3 == 0);
+
+  clj_proxy_timeouts_t next_timeouts = timeouts;
+  next_timeouts.io_timeout = 1234;
+  next_timeouts.keepalive_timeout = 5678;
+  SSL_CTX *ssl2 = clj_proxy_client_ssl_ctx_create(0, NULL);
+  CHECK(ssl2 != NULL);
+  clj_global_proxy_desc_t *desc =
+      clj_proxy_global_desc_create(&next_timeouts, ssl2);
+  CHECK(desc != NULL);
+  clj_proxy_client_ssl_ctx_release(ssl2);
+
+  CHECK(clj_proxy_global_worker_prepare(&ctx, desc) == CLJ_PROXY_PREPARE_OK);
+  clj_proxy_global_worker_discard(&ctx);
+  clj_global_proxy_slot_t *slot = find_global_proxy_slot(&ctx);
+  CHECK(slot != NULL && slot->current == rev0 && slot->prepared == NULL);
+
+  CHECK(clj_proxy_global_worker_prepare(&ctx, desc) == CLJ_PROXY_PREPARE_OK);
+  clj_proxy_global_worker_publish(&ctx);
+  CHECK(slot->current != rev0);
+  CHECK(slot->current->client_ctx.io_timeout == 1234);
+  CHECK(slot->current->client_ctx.keepalive_timeout == 5678);
+  CHECK(slot->retiring_count == 1);
+  CHECK(rev0->pool.timeout == 0);
+
+  clj_proxy_global_unpin(rev0);
+  CHECK(clj_proxy_global_worker_prepare(&ctx, desc) == CLJ_PROXY_PREPARE_OK);
+  CHECK(slot->retiring_count == 0);
+  clj_proxy_global_worker_discard(&ctx);
+
+  h2o_conn_t conn = {.ctx = &ctx};
+  h2o_ostream_t dummy_ostr = {0};
+  h2o_req_t req;
+  h2o_init_request(&req, &conn, NULL);
+  req._ostr_top = &dummy_ostr;
+  clj_global_proxy_rev_t *req_rev = clj_proxy_global_acquire_req(&req);
+  CHECK(req_rev == slot->current && req_rev->active_refs == 1);
+  CHECK(clj_proxy_global_worker_prepare(&ctx, desc) == CLJ_PROXY_PREPARE_OK);
+  clj_proxy_global_worker_publish(&ctx);
+  CHECK(slot->retiring_count == 1);
+  h2o_dispose_request(&req);
+  CHECK(req_rev->active_refs == 0);
+
+  clj_global_proxy_rev_t *pinned[CLJ_MAX_RETIRING_REVS];
+  for (int i = 0; i < CLJ_MAX_RETIRING_REVS; ++i) {
+    pinned[i] = slot->current;
+    pinned[i]->active_refs = 1;
+    CHECK(clj_proxy_global_worker_prepare(&ctx, desc) == CLJ_PROXY_PREPARE_OK);
+    clj_proxy_global_worker_publish(&ctx);
+  }
+  CHECK(slot->retiring_count == CLJ_MAX_RETIRING_REVS);
+  CHECK(clj_proxy_global_worker_prepare(&ctx, desc) ==
+        CLJ_PROXY_PREPARE_CAP_FULL);
+  for (int i = 0; i < CLJ_MAX_RETIRING_REVS; ++i)
+    pinned[i]->active_refs = 0;
+
+  clj_proxy_global_desc_release(desc);
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+  CHECK(marked_frees == frees_before + 1);
+}
+
+static void check_global_proxy_retiring_with_leased_socket_and_dns(void) {
+  h2o_globalconf_t conf;
+  h2o_context_t ctx;
+  uint16_t port;
+  int upstream_fd = listen_upstream(&port);
+  char ip_url_str[64];
+  char named_url_str[64];
+  snprintf(ip_url_str, sizeof(ip_url_str), "http://127.0.0.1:%u/",
+           (unsigned)port);
+  snprintf(named_url_str, sizeof(named_url_str), "http://localhost:%u/",
+           (unsigned)port);
+
+  h2o_mem_pool_t url_pool;
+  h2o_mem_init_pool(&url_pool);
+  h2o_url_t ip_url;
+  h2o_url_t named_url;
+  CHECK(h2o_url_parse(&url_pool, ip_url_str, SIZE_MAX, &ip_url) == 0);
+  CHECK(h2o_url_parse(&url_pool, named_url_str, SIZE_MAX, &named_url) == 0);
+
+  h2o_config_init(&conf);
+  h2o_config_register_host(&conf, h2o_iovec_init(H2O_STRLIT("default")), 65535);
+  clj_proxy_configure_global(&conf, &timeouts, NULL);
+
+  h2o_loop_t *loop = h2o_evloop_create();
+  CHECK(clj_h2o_context_init(&ctx, loop, &conf) == 0);
+  clj_global_proxy_slot_t *slot = get_or_init_global_proxy_slot(&ctx);
+  CHECK(slot != NULL && slot->current != NULL);
+  clj_global_proxy_rev_t *old_rev = slot->current;
+
+  lease_state_t leased = {0};
+  h2o_socketpool_connect_request_t *creq1 = NULL;
+  h2o_socketpool_connect(&creq1, &old_rev->pool, &ip_url, ctx.loop,
+                         &ctx.receivers.hostinfo_getaddr,
+                         h2o_iovec_init(NULL, 0), on_lease_connect, &leased);
+  for (int i = 0; i < 500 && !leased.done; ++i)
+    h2o_evloop_run(ctx.loop, 10);
+  CHECK(leased.done && !leased.failed && leased.sock != NULL);
+  CHECK(old_rev->pool._shared.count == 1);
+
+  lease_state_t dns_connect = {0};
+  h2o_socketpool_connect_request_t *creq2 = NULL;
+  h2o_socketpool_connect(&creq2, &old_rev->pool, &named_url, ctx.loop,
+                         &ctx.receivers.hostinfo_getaddr,
+                         h2o_iovec_init(NULL, 0), on_lease_connect,
+                         &dns_connect);
+  CHECK(old_rev->pool._shared.count == 2);
+
+  clj_global_proxy_desc_t *desc =
+      clj_proxy_global_desc_create(&timeouts, NULL);
+  CHECK(desc != NULL);
+  CHECK(clj_proxy_global_worker_prepare(&ctx, desc) == CLJ_PROXY_PREPARE_OK);
+  clj_proxy_global_worker_publish(&ctx);
+  clj_proxy_global_desc_release(desc);
+  CHECK(slot->retiring_count == 1);
+
+  reclaim_global_retiring(slot);
+  CHECK(slot->retiring_count == 1);
+
+  if (!dns_connect.done) {
+    h2o_socketpool_cancel_connect(creq2);
+  } else if (dns_connect.sock != NULL) {
+    h2o_socket_close(dns_connect.sock);
+  }
+  h2o_socketpool_return(&old_rev->pool, leased.sock);
+  CHECK(old_rev->pool._shared.count == 0);
+
+  for (int i = 0; i < 40 && slot->retiring_count > 0; ++i)
+    h2o_evloop_run(ctx.loop, 10);
+  CHECK(slot->retiring_count == 0);
+  CHECK(h2o_linklist_is_empty(&slot->retiring));
+
+  CHECK(clj_proxy_context_dispose(&ctx) == 0);
+  h2o_evloop_destroy(loop);
+  h2o_config_dispose(&conf);
+  h2o_mem_clear_pool(&url_pool);
+  close(upstream_fd);
 }
 
 int main(int argc, char **argv) {
@@ -1259,6 +1421,8 @@ int main(int argc, char **argv) {
   check_proxy_status_identity_formatting();
   check_empty_target_503_http1_upload();
   check_retiring_cap_and_rapid_updates_drain();
+  check_global_proxy_revision_lifecycle();
+  check_global_proxy_retiring_with_leased_socket_and_dns();
 
   const char *skip = heap_skip_reason();
   if (skip != NULL) {
