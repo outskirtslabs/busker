@@ -1,0 +1,69 @@
+= Authenticate and forward requests
+
+Inspect a request in a Ring handler, rewrite headers or routing decisions in Clojure, and hand the request back to libh2o with xref:ROOT:api/ol-busker-proxy.adoc#forward[`ol.busker.proxy/forward`].
+As long as your handler does not read `(:body req)`, libh2o streams both the upload and the response directly between the client and the upstream without copying bytes into the JVM.
+
+NOTE: If you need to read or modify the request or response body, use xref:ROOT:guides/upstream-calls.adoc[Call upstream servers] (`ol.busker.client/request`) instead.
+
+== Authenticate and forward to a URL
+
+Return `proxy/forward` with `:url` and `:headers` instead of a Ring response map:
+
+[source,clojure]
+----
+(require '[ol.busker :as busker]
+         '[ol.busker.proxy :as proxy])
+
+(defn bff-handler [req]
+  (if-let [user (authorize req)]
+    (proxy/forward {:url (str "http://10.0.0.20:9000/v2" (:uri req)
+                              (some->> (:query-string req) (str "?")))
+                    :headers {:set {"x-user-id" (str (:id user))}
+                              :unset ["authorization"]}})
+    {:status 401 :body "Unauthorized"}))
+
+(def server
+  (busker/start!
+   {:entrypoints {:http {:bind ":8080" :tls false}}
+    :dispatch {:bff {:match {:path "/bff"}
+                     :handler #'bff-handler}}}))
+----
+
+When `authorize` fails, the handler returns `401` directly.
+When it succeeds, the handler thread finishes immediately and libh2o forwards the request with the edited headers.
+Do not read `(:body req)` before returning `proxy/forward`, or Busker logs an error and answers `500`.
+
+== Forward to an internal load-balanced pool
+
+`proxy/forward` with `:url` targets one upstream URL.
+To combine a Ring auth or routing check with a load-balanced `:proxy` pool, define the pool as an `:internal? true` route in `:dispatch`:
+
+[source,clojure]
+----
+{:entrypoints {:http {:bind ":8080" :tls false}}
+ :dispatch
+ {:bff {:match {:host "app.example.com" :path "/bff"}
+        :handler #'bff-handler}
+  :pool {:match {:host "pool.internal"}
+         :internal? true
+         :proxy {:targets ["http://10.0.0.20:9000"
+                           "http://10.0.0.21:9000"]}}}}
+----
+
+Then return `proxy/forward` with `:path` and `:host` from the handler:
+
+[source,clojure]
+----
+(defn bff-handler [req]
+  (if-let [user (authorize req)]
+    (proxy/forward {:path (str "/v2" (subs (:uri req) 4))
+                    :host "pool.internal"
+                    :headers {:set {"x-user-id" (str (:id user))}
+                              :unset ["authorization"]}})
+    {:status 401 :body "Unauthorized"}))
+----
+
+`:internal? true` restricts `:pool` to internal `proxy/forward` calls, so direct client requests with `Host: pool.internal` receive `404`.
+Route metrics and `:on-log` record the request under `:pool`.
+
+See xref:ROOT:ring-reference.adoc#forwarding_requests[Forwarding requests] for the exact forwarding rules, and the runnable https://github.com/outskirtslabs/busker/tree/main/examples/programmable-proxy[`programmable-proxy`] example to try these patterns in one process.

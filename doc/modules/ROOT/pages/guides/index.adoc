@@ -10,8 +10,10 @@ For individual settings and API contracts, see xref:ROOT:configuration.adoc[Conf
 == How-to guides
 
 * xref:ROOT:guides/https-http3.adoc[Serve HTTPS and HTTP/3] — add certificates and deploy a server with HTTPS and HTTP/3.
+* xref:ROOT:guides/reverse-proxy.adoc[Reverse proxy an upstream] — put Busker in front of an HTTP server with `:proxy`, header edits, and `:trusted-proxies`.
+* xref:ROOT:guides/load-balancer.adoc[Build a load balancer] — balance across weighted targets, connect over upstream TLS, and update targets live with `reload!`.
+* xref:ROOT:guides/authenticate-and-forward.adoc[Authenticate and forward requests] — check requests in a Ring handler and hand off natively with `proxy/forward`.
 * xref:ROOT:guides/upstream-calls.adoc[Call upstream servers from a handler] — pass upstream responses through, change them, retry and fan out.
-* xref:ROOT:guides/programmable-proxy.adoc[Build a programmable reverse proxy] — combine `:proxy` routes, forwards, upstream calls, access logs and route metrics in front of other servers.
 
 == Topics
 

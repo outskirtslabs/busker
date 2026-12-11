@@ -1,0 +1,73 @@
+= Reverse proxy an upstream
+
+Put Busker in front of an existing HTTP server without writing a Ring handler.
+libh2o matches the route, connects to the upstream over HTTP/1.1, and streams requests and responses directly in native code.
+
+== Route traffic to an upstream
+
+Configure a `:proxy` route in `:dispatch`:
+
+[source,clojure]
+----
+(require '[ol.busker :as busker])
+
+(def server
+  (busker/start!
+   {:entrypoints {:http {:bind ":8080" :tls false}}
+    :dispatch {:api {:match {:path "/api"}
+                     :proxy {:targets "http://127.0.0.1:9000"}}}}))
+----
+
+Busker replaces the route's `:match :path` with the target URL's path.
+With target `"http://127.0.0.1:9000"`, a request for `/api/items` reaches the upstream as `/items`.
+With target `"http://127.0.0.1:9000/v1"`, it reaches the upstream as `/v1/items`.
+
+See xref:ROOT:configuration.adoc#reverse_proxy_routes[Reverse proxy routes] for all `:proxy` options.
+
+== Control `Host` and headers
+
+By default, Busker forwards the original request authority as `Host` (`:host-header :preserve`).
+Pass `:target` to send the upstream's authority instead, or a custom authority string such as `"service.internal"`.
+Use `:request-headers` for upstream request edits and `:headers` for downstream response edits:
+
+[source,clojure]
+----
+{:api {:match {:host "api.example.com"}
+       :proxy {:targets "http://127.0.0.1:9000"
+               :host-header :target
+               :request-headers {:set {"x-proxy" "busker"}
+                                 :unset ["cookie"]}}
+       :headers {:set {"x-frame-options" "DENY"}}}}
+----
+
+== Trust an edge proxy
+
+When Busker sits behind a CDN or VPC reverse proxy, add its CIDR range to `:trusted-proxies` on the accepting entrypoint so Busker keeps incoming `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` headers instead of replacing them:
+
+[source,clojure]
+----
+{:entrypoints {:edge {:bind ":8080"
+                      :tls false
+                      :trusted-proxies ["10.0.0.0/8"]}}
+ :dispatch {:api {:proxy {:targets "http://127.0.0.1:9000"}}}}
+----
+
+See xref:ROOT:configuration.adoc#entrypoints_entrypoints[Entrypoints] for IPv6 and Unix socket rules.
+
+== Monitor requests
+
+Attach `:on-log` to any route for async access logs, or call xref:ROOT:api/ol-busker.adoc#route-metrics[`ol.busker/route-metrics`] to read libh2o's native per-route counters:
+
+[source,clojure]
+----
+(defn log-access [{:keys [route-id status request-method uri duration-ns]}]
+  (println route-id status request-method uri (quot duration-ns 1000000) "ms"))
+
+{:dispatch {:api {:proxy {:targets "http://127.0.0.1:9000"}
+                  :on-log #'log-access}}}
+
+(busker/route-metrics server)
+;; => {:api {:requests 950 :status {:2xx 945 :5xx 5} ...}}
+----
+
+See xref:ROOT:configuration.adoc#route_access_logs[Route access logs] for the full event map.

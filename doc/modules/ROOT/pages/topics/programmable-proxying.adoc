@@ -257,7 +257,9 @@ xref:ROOT:api/ol-busker.adoc#route-metrics[`ol.busker/route-metrics`] updates co
 
 == See also
 
-* xref:ROOT:guides/programmable-proxy.adoc[Build a programmable reverse proxy] — step-by-step guide combining `:proxy`, `proxy/forward`, `client/request`, `:on-log`, and `route-metrics`.
+* xref:ROOT:guides/reverse-proxy.adoc[Reverse proxy an upstream] — put Busker in front of an upstream with `:proxy`.
+* xref:ROOT:guides/load-balancer.adoc[Build a load balancer] — weighted balancing, upstream TLS, and live target reloads.
+* xref:ROOT:guides/authenticate-and-forward.adoc[Authenticate and forward requests] — Ring auth checks with native `proxy/forward`.
 * xref:ROOT:guides/upstream-calls.adoc[Call upstream servers from a handler] — recipes for `client/request` streaming, retries, and fan-out.
 * xref:ROOT:topics/runtime-model.adoc[Runtime model] — workers, virtual threads, backpressure, and live reloads.
 * xref:ROOT:configuration.adoc#reverse_proxy_routes[Reverse proxy routes] — full `:proxy` route configuration reference.

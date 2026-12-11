@@ -4,8 +4,10 @@
 * xref:guides/index.adoc[Overview]
 * xref:guides/first-server.adoc[Your first Busker server]
 * xref:guides/https-http3.adoc[Serve HTTPS and HTTP/3]
+* xref:guides/reverse-proxy.adoc[Reverse proxy an upstream]
+* xref:guides/load-balancer.adoc[Build a load balancer]
+* xref:guides/authenticate-and-forward.adoc[Authenticate and forward requests]
 * xref:guides/upstream-calls.adoc[Call upstream servers]
-* xref:guides/programmable-proxy.adoc[Build a programmable reverse proxy]
 
 .Topics
 * xref:topics/runtime-model.adoc[Runtime model]

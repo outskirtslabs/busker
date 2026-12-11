@@ -49,5 +49,6 @@ A `:proxy` route keeps idle backend connections open, and its balancer
 picks a backend only for a new connection. Repeated requests over one idle
 connection go to the same backend.
 
-See the guide "Build a programmable reverse proxy" in the Busker
-documentation for each pattern.
+See the proxy guides in the Busker documentation ("Reverse proxy an upstream",
+"Build a load balancer", "Authenticate and forward requests", and "Call
+upstream servers") for each pattern.

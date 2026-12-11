@@ -1,0 +1,60 @@
+= Build a load balancer
+
+Distribute traffic across multiple upstreams in libh2o, fail over when a backend refuses a connection, and update the backend pool live without dropping client connections.
+
+== Balance across multiple backends
+
+Pass a vector of targets to `:proxy` and pick a `:balancer` (`:round-robin` by default, or `:least-conn`).
+Use `{:url ... :weight ...}` maps to send more traffic to larger backends:
+
+[source,clojure]
+----
+(require '[ol.busker :as busker])
+
+(def config
+  {:entrypoints {:http {:bind ":8080" :tls false}}
+   :dispatch {:api {:proxy {:targets ["http://10.0.0.10:9000"
+                                      {:url "http://10.0.0.11:9000" :weight 2}]
+                            :balancer :least-conn}}}})
+
+(def server (busker/start! config))
+----
+
+When a target refuses a TCP connection, libh2o automatically tries the next target chosen by the balancer.
+Each worker balances new upstream connections independently and reuses idle HTTP/1.1 connections in its socket pool.
+
+== Connect over HTTPS to upstreams
+
+Use `https://` target URLs and configure upstream TLS trust under `:proxy :tls` (top-level for defaults, or per route):
+
+[source,clojure]
+----
+{:entrypoints {:http {:bind ":8080" :tls false}}
+ :proxy {:connect-timeout-ms 3000
+         :tls {:ca-file "/etc/busker/internal-ca.pem"}}
+ :dispatch {:api {:proxy {:targets ["https://10.0.0.10:9443"
+                                    "https://10.0.0.11:9443"]}}}}
+----
+
+See xref:ROOT:configuration.adoc#top_level_proxy_defaults[Top-level proxy defaults] for timeout and buffer settings.
+
+== Update targets live
+
+Call xref:ROOT:api/ol-busker.adoc#reload-BANG-[`ol.busker/reload!`] with an updated `:targets` vector to add or remove backends:
+
+[source,clojure]
+----
+;; Remove a backend from rotation
+(busker/reload! server
+                (assoc-in config [:dispatch :api :proxy :targets]
+                          ["http://10.0.0.10:9000"]))
+
+;; Drain all backends (Busker answers 503 until targets return)
+(busker/reload! server
+                (assoc-in config [:dispatch :api :proxy :targets] []))
+----
+
+Because only `:proxy` options changed, Busker updates the upstream pool on the same generation without closing active client connections or resetting xref:ROOT:api/ol-busker.adoc#route-metrics[`ol.busker/route-metrics`].
+In-flight upstream requests finish on the previous pool while new requests use the updated targets.
+
+See xref:ROOT:configuration.adoc#what_reloads_in_place[Reload behavior] for which changes stay on the same generation, and xref:ROOT:guides/authenticate-and-forward.adoc[Authenticate and forward requests] to put a Ring handler in front of a balanced pool.
