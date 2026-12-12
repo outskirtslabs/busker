@@ -530,6 +530,12 @@
     "com/taoensso/trove/1.1.0/trove-1.1.0.pom": {
       "sha256": "e2cca045744447a8b589f83bba8cdfdfab8bf9517464708082dff9e586f0b691"
     },
+    "com/taoensso/trove/1.2.0/trove-1.2.0.jar": {
+      "sha256": "3a4916878672fa59b163a82a325a15140288af9ae8501d7592de16ab0e71c7e8"
+    },
+    "com/taoensso/trove/1.2.0/trove-1.2.0.pom": {
+      "sha256": "f504f4002f5f63e5b2016dc0d19f64b0339adf1d0612cb29ca018432de56e4af"
+    },
     "commons-codec/commons-codec/1.15/commons-codec-1.15.jar": {
       "sha256": "b3e9f6d63a790109bf0d056611fbed1cf69055826defeb9894a71369d246ed63"
     },
