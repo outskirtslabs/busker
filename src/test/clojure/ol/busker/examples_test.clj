@@ -121,7 +121,7 @@
             repl-example? (= "first-server" example)]
         (is (= (if repl-example?
                  {:git/url "https://github.com/outskirtslabs/busker"
-                  :git/sha "5871d311fb6b2e6fa034bbcb833bc516d5c73253"}
+                  :git/sha "16141829ce02b2852df8fcb167fa96a312014a95"}
                  {:local/root "../../"})
                (get-in deps-edn [:deps 'com.outskirtslabs/busker])))
         (if repl-example?

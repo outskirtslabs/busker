@@ -109,9 +109,7 @@
                                                        :tls (if tls? {:tls-compatibility-mode :modern} false)
                                                        :http3? false}}
                              :n-workers busker-workers
-                             :dispatch (if (Boolean/getBoolean "busker.bench.local")
-                                         {:benchmark {:handler handler}}
-                                         [{:handler handler}])}
+                             :dispatch {:benchmark {:handler handler}}}
                       tls? (assoc :tls {:certificates {:load [{:type :pem :cert-file certificate
                                                                :key-file private-key}]}})))]
         #(busker/stop! server))
@@ -315,10 +313,10 @@
         origin (if (Boolean/getBoolean "busker.bench.local")
                  (local-origin "." source native resource-path)
                  (do
-                   (when-not (and revision native (= "0.0.7" (version ["com.outskirtslabs.busker" artifact])))
-                     (throw (ex-info "Benchmark requires Git Busker and native 0.0.7"
+                   (when-not (and revision native (= "0.0.8" (version ["com.outskirtslabs.busker" artifact])))
+                     (throw (ex-info "Benchmark requires Git Busker and native 0.0.8"
                                      {:source (str source) :native (str native)})))
-                   {:busker-mode :pinned :busker-revision revision :native-version "0.0.7"}))
+                   {:busker-mode :pinned :busker-revision revision :native-version "0.0.8"}))
         digest (MessageDigest/getInstance "SHA-256")]
     (with-open [in (io/input-stream native)]
       (let [buffer (byte-array 65536)]

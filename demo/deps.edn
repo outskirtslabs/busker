@@ -1,8 +1,8 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.4"}
         com.outskirtslabs/busker {:git/url "https://github.com/outskirtslabs/busker"
-                                  :git/sha "5871d311fb6b2e6fa034bbcb833bc516d5c73253"}
-        com.outskirtslabs.busker/linux-x86-64 {:mvn/version "0.0.7"}}
+                                  :git/sha "16141829ce02b2852df8fcb167fa96a312014a95"}
+        com.outskirtslabs.busker/linux-x86-64 {:mvn/version "0.0.8"}}
  :aliases {:run {:main-opts ["-m" "busker-demo.main"]
                  :jvm-opts ["--enable-native-access=ALL-UNNAMED"]}
            :test {:extra-paths ["test"]
