@@ -11,6 +11,12 @@
       "rev": "04f7bf854bcbe379df14e3f9d7221af9d0c030d6",
       "sha256": "14g41q33ydi61n1clzyqa93g1fk6n0r6xkizjlbq851vyh56zfic",
       "url": "https://github.com/outskirtslabs/clave.git"
+    },
+    "io.github.outskirtslabs/clave/b4787335395ff9dafe9c2c7c88666de879b509ad": {
+      "common_dir": "https/github.com/outskirtslabs/clave",
+      "rev": "b4787335395ff9dafe9c2c7c88666de879b509ad",
+      "sha256": "1qjfjmqcrjzlgrb7fry0qgz3arz1fszhr8ld49p7xmaldrwxj3ml",
+      "url": "https://github.com/outskirtslabs/clave.git"
     }
   },
   "maven": {
@@ -523,6 +529,12 @@
     },
     "com/taoensso/trove/1.1.0/trove-1.1.0.pom": {
       "sha256": "e2cca045744447a8b589f83bba8cdfdfab8bf9517464708082dff9e586f0b691"
+    },
+    "com/taoensso/trove/1.2.0/trove-1.2.0.jar": {
+      "sha256": "3a4916878672fa59b163a82a325a15140288af9ae8501d7592de16ab0e71c7e8"
+    },
+    "com/taoensso/trove/1.2.0/trove-1.2.0.pom": {
+      "sha256": "f504f4002f5f63e5b2016dc0d19f64b0339adf1d0612cb29ca018432de56e4af"
     },
     "commons-codec/commons-codec/1.15/commons-codec-1.15.jar": {
       "sha256": "b3e9f6d63a790109bf0d056611fbed1cf69055826defeb9894a71369d246ed63"
@@ -1828,6 +1840,12 @@
     },
     "org/babashka/json/0.1.6/json-0.1.6.pom": {
       "sha256": "b645a2e5c9138f3da84381f061c2c36f2726467972e172e525fea365d5f75575"
+    },
+    "org/babashka/json/0.1.7/json-0.1.7.jar": {
+      "sha256": "d7e9475f8bdfb1a51f5f0b05137de1aac4f2c06e119e016dcc9b67aeb07bedac"
+    },
+    "org/babashka/json/0.1.7/json-0.1.7.pom": {
+      "sha256": "2471d9fa5d2ebc8fb3382653d09155ebcb8d6c59b9442e68f1e2a91a7074c618"
     },
     "org/checkerframework/checker-qual/3.43.0/checker-qual-3.43.0.jar": {
       "sha256": "3fbc2e98f05854c3df16df9abaa955b91b15b3ecac33623208ed6424640ef0f6"
