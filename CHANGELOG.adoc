@@ -6,6 +6,13 @@ This project uses https://www.taoensso.com/break-versioning[*Break Versioning*].
 
 == Unreleased
 
+== `v0.0.8` (2026-12-12)
+
+* Added native host and path routing, static response headers, per-route metrics, and access logging.
+* Added reverse proxying with load balancing, request forwarding from Ring handlers, and an upstream HTTP client.
+* Added live reloads that update routes, handlers, and proxy backends without restarting the server.
+* Updated the bundled libh2o, BoringSSL, and Clave dependencies.
+
 == `v0.0.1` (2026-XX-XX)
 
 We haven't quite got here yet..
